@@ -381,7 +381,7 @@ struct kernel_socket_ipv6_address {
 struct kernel_socket_interface {
     char name[16];
     uint32_t index, address, netmask, mtu;
-    uint32_t peer_index, ipv4_broadcast;
+    uint32_t peer_index, ipv4_broadcast, macvlan_mode;
     uint16_t flags, hardware_type;
     uint8_t mac[6], ipv4_scope;
     uint32_t gateway;
@@ -398,6 +398,7 @@ struct kernel_socket_interface {
 };
 int kernel_socket_interface_get(const struct kernel_net_namespace *ns, const char name[16], struct kernel_socket_interface *snapshot);
 int kernel_socket_interface_index(const struct kernel_net_namespace *ns, uint32_t index, struct kernel_socket_interface *snapshot);
+int kernel_socket_ifconf_nth(const struct kernel_net_namespace *ns, uint32_t ordinal, struct kernel_socket_interface *snapshot);
 int kernel_socket_interface_nth(const struct kernel_net_namespace *ns, uint32_t ordinal, struct kernel_socket_interface *snapshot);
 int kernel_socket_interface_set_flags(const struct kernel_net_namespace *ns, const char name[16], uint16_t flags);
 int kernel_socket_interface_set_ipv4(const struct kernel_net_namespace *ns, const char name[16], uint32_t command, uint32_t value);

@@ -371,6 +371,8 @@ netif_add(struct netif *netif,
 #endif /* LWIP_IPV6 */
   NETIF_SET_CHECKSUM_CTRL(netif, NETIF_CHECKSUM_ENABLE_ALL);
   netif->mtu = 0;
+  netif->boaros_aliases = NULL;
+  netif->boaros_has_broadcast = 0;
   netif->boaros_ipv4_pmtu_count = 0;
   netif->flags = 0;
   netif->boaros_link_defer = NULL;

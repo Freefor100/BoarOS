@@ -312,6 +312,9 @@ struct netif {
   ip_addr_t netmask;
   ip_addr_t gw;
   u8_t boaros_ip4_prefix;
+  u8_t boaros_has_broadcast;
+  u32_t boaros_broadcast;
+  struct boaros_ip4_aliases *boaros_aliases;
 #endif /* LWIP_IPV4 */
 #if LWIP_IPV6
   /** Array of IPv6 addresses for this netif. */
@@ -521,6 +524,69 @@ void netif_set_gw(struct netif *netif, const ip4_addr_t *gw);
 #define netif_ip4_gw(netif)      ((const ip4_addr_t*)ip_2_ip4(&((netif)->gw)))
 /** @ingroup netif_ip4 */
 #define netif_ip_addr4(netif)    ((const ip_addr_t*)&((netif)->ip_addr))
+
+/* The protocol owner updates the address set. The primary address stays
+ * inline. One-based bucket links keep the empty table all zeroes. */
+struct boaros_ip4_alias {
+  ip_addr_t ip;
+  u32_t mask, broadcast;
+  u8_t prefix, scope, next, secondary, broadcast_next;
+};
+struct boaros_ip4_aliases {
+  struct kernel_heap *heap;
+  unsigned count, capacity;
+  u8_t bucket[64], broadcasts[64];
+  struct boaros_ip4_alias entries[];
+};
+static inline unsigned boaros_ip4_bucket(u32_t address)
+{
+  return (address ^ (address >> 8) ^ (address >> 16) ^ (address >> 24)) & 63;
+}
+static inline struct boaros_ip4_alias *
+boaros_ip4_alias_find(const struct netif *n, u32_t address)
+{
+  struct boaros_ip4_aliases *a = n->boaros_aliases;
+  if (a) {
+    unsigned k = a->bucket[boaros_ip4_bucket(address)];
+    while (k) {
+      struct boaros_ip4_alias *e = &a->entries[k-1];
+      if (ip_2_ip4(&e->ip)->addr == address) return e;
+      k = e->next;
+    }
+  }
+  return NULL;
+}
+static inline int boaros_ip4_owns(const struct netif *n, u32_t address)
+{
+  return netif_ip4_addr(n)->addr == address || boaros_ip4_alias_find(n,address);
+}
+static inline const struct boaros_ip4_alias *
+boaros_ip4_subnet(const struct netif *n, u32_t address)
+{
+  const struct boaros_ip4_aliases *a = n->boaros_aliases;
+  const struct boaros_ip4_alias *best = NULL;
+  if (a) {
+    for (unsigned i=0; i<a->count; i++) {
+      const struct boaros_ip4_alias *e = &a->entries[i];
+      if (!e->secondary && (!best || best->prefix < e->prefix) &&
+          !((address ^ ip_2_ip4(&e->ip)->addr) & e->mask)) best=e;
+    }
+  }
+  return best;
+}
+static inline const ip_addr_t *boaros_ip4_source(const struct netif *n, u32_t address)
+{
+  if (!n) return NULL;
+  if (n->boaros_aliases) {
+    const struct boaros_ip4_alias *e = boaros_ip4_alias_find(n,address);
+    if (e) return &e->ip;
+    e = boaros_ip4_subnet(n,address);
+    if (e && (e->prefix > n->boaros_ip4_prefix ||
+        ((address ^ netif_ip4_addr(n)->addr) & netif_ip4_netmask(n)->addr))) return &e->ip;
+  }
+  return netif_ip_addr4(n);
+}
+
 /** @ingroup netif_ip4 */
 #define netif_ip_netmask4(netif) ((const ip_addr_t*)&((netif)->netmask))
 /** @ingroup netif_ip4 */

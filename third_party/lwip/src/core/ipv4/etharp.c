@@ -739,9 +739,9 @@ etharp_input(struct pbuf *p, struct netif *netif)
     from_us = 0;
   } else {
     /* ARP packet directed to us? */
-    for_us = (u8_t)ip4_addr_eq(&dipaddr, netif_ip4_addr(netif));
+    for_us = (u8_t)boaros_ip4_owns(netif,dipaddr.addr);
     /* ARP packet from us? */
-    from_us = (u8_t)ip4_addr_eq(&sipaddr, netif_ip4_addr(netif));
+    from_us = (u8_t)boaros_ip4_owns(netif,sipaddr.addr);
   }
 
   /* ARP message directed to us?
@@ -766,7 +766,7 @@ etharp_input(struct pbuf *p, struct netif *netif)
         /* send ARP response */
         etharp_raw(netif,
                    (struct eth_addr *)netif->hwaddr, &hdr->shwaddr,
-                   (struct eth_addr *)netif->hwaddr, netif_ip4_addr(netif),
+                   (struct eth_addr *)netif->hwaddr, &dipaddr,
                    &hdr->shwaddr, &sipaddr,
                    ARP_REPLY);
         /* we are not configured? */
@@ -879,7 +879,7 @@ etharp_output(struct netif *netif, struct pbuf *q, const ip4_addr_t *ipaddr)
     } else if ((netif->boaros_route_namespace || netif->boaros_ipv4_redirects) &&
                boaros_netns_next_hop(netif,ipaddr,&configured_hop)) {
       dst_addr=&configured_hop;
-    } else if (!ip4_addr_net_eq(ipaddr, netif_ip4_addr(netif), netif_ip4_netmask(netif)) &&
+    } else if (!boaros_ip4_subnet(netif,ipaddr->addr) && !ip4_addr_net_eq(ipaddr, netif_ip4_addr(netif), netif_ip4_netmask(netif)) &&
         !ip4_addr_islinklocal(ipaddr)) {
 #if LWIP_AUTOIP
       struct ip_hdr *iphdr = LWIP_ALIGNMENT_CAST(struct ip_hdr *, q->payload);
@@ -1237,7 +1237,7 @@ static err_t
 etharp_request_dst(struct netif *netif, const ip4_addr_t *ipaddr, const struct eth_addr *hw_dst_addr)
 {
   return etharp_raw(netif, (struct eth_addr *)netif->hwaddr, hw_dst_addr,
-                    (struct eth_addr *)netif->hwaddr, netif_ip4_addr(netif), &ethzero,
+                    (struct eth_addr *)netif->hwaddr, ip_2_ip4(boaros_ip4_source(netif,ipaddr->addr)), &ethzero,
                     ipaddr, ARP_REQUEST);
 }
 

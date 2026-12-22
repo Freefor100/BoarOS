@@ -2195,7 +2195,7 @@ static int ipv4_source_status(uint64_t tag,const ip4_addr_t *source)
 {
     if (ip4_addr_ismulticast(source) || source->addr==PP_HTONL(0xffffffffU)) return -KERNEL_EINVAL;
     for (struct netif *n=netif_list;n;n=n->next)
-        if (n->boaros_netns==tag && (netif_ip4_addr(n)->addr==source->addr ||
+        if (n->boaros_netns==tag && (boaros_ip4_owns(n,source->addr) ||
             (ip4_addr_isloopback(source) && ip4_addr_isloopback(netif_ip4_addr(n))))) return 0;
     return -KERNEL_ENETUNREACH;
 }
@@ -5264,7 +5264,7 @@ int kernel_socket_bind(struct kernel_socket *socket,
         int found = 0;
         for (struct netif *n = netif_list; n; n = n->next) {
             if(n->boaros_netns!=socket->netns_tag)continue;
-            if (IP_IS_V4(&local) && ip4_addr_eq(ip_2_ip4(&local), netif_ip4_addr(n))) found = 1;
+            if (IP_IS_V4(&local) && boaros_ip4_owns(n,ip_2_ip4(&local)->addr)) found = 1;
             if (IP_IS_V6(&local)) for (unsigned i=0;i<LWIP_IPV6_NUM_ADDRESSES;i++)
                 if (ip6_addr_isvalid(netif_ip6_addr_state(n,i)) &&
                     ip6_addr_eq(ip_2_ip6(&local),netif_ip6_addr(n,i))) found=1;
@@ -8782,6 +8782,7 @@ static int datagram_send_owned(struct kernel_socket_write_request *request, int 
         if (!loopback_pending) request->progressed|=SOCKET_WRITE_LOOPBACK_INLINE;
     } else if (payload->boaros_loopback_transfer!=BOAROS_LOOPBACK_QUEUED)
         kernel_socket_pbuf_free(payload);
+    if (route && kernel_veth_is_interface(route))kernel_veth_assist(route);
     return failure?failure:(int)request->payload_size;
 }
 
@@ -10061,7 +10062,7 @@ int kernel_socket_ipv4_source_filter(struct kernel_socket *socket,uint32_t group
         if (!selector) interface=ipv4_multicast_route(socket->netns_tag,&group);
         else if (indexed) interface=kernel_netns_interface(socket->netns_tag,selector);
         else for (struct netif *n=netif_list;n;n=n->next)
-            if (n->boaros_netns==socket->netns_tag && ip4_addr_get_u32(netif_ip4_addr(n))==selector) {
+            if (n->boaros_netns==socket->netns_tag && boaros_ip4_owns(n,selector)) {
                 interface=n;break;
             }
         if (!interface) result=-KERNEL_ENODEV;
@@ -10093,7 +10094,7 @@ int kernel_socket_ipv4_membership(struct kernel_socket *socket,uint32_t group_ad
         ip4_addr_t local={address};
         for(struct netif *candidate=netif_list;candidate;candidate=candidate->next)
             if(candidate->boaros_netns==socket->netns_tag &&
-                (address==netif_ip4_addr(candidate)->addr ||
+                (boaros_ip4_owns(candidate,address) ||
                  (ip4_addr_isloopback(&local) && ip4_addr_isloopback(netif_ip4_addr(candidate))))) {
                 n=candidate;break;
             }
@@ -10145,6 +10146,7 @@ static void socket_ipv6_members_release(struct kernel_socket *socket)
 }
 static void socket_netif_removed(struct netif *n)
 {
+    kernel_netns_free_aliases(n);
     /* lwIP owns teardown of the device groups. Remove socket subscriptions
      * before reuse of the numeric interface index. */
     FOR_EACH_INET(s) {
@@ -10232,7 +10234,7 @@ int kernel_socket_set_multicast_interface(struct kernel_socket *socket,uint32_t 
     struct netif *interface=NULL;
     if(index && index<=255U)interface=kernel_netns_interface(socket->netns_tag,index);
     else if(!index && address)for(struct netif *n=netif_list;n;n=n->next)
-        if(n->boaros_netns==socket->netns_tag && (netif_ip4_addr(n)->addr==address ||
+        if(n->boaros_netns==socket->netns_tag && (boaros_ip4_owns(n,address) ||
            ((lwip_ntohl(address)>>24)==127 && n->name[0]=='l' && n->name[1]=='o'))) {interface=n;break;}
     int result=0;
     if((index || address) && !interface)result=-KERNEL_EADDRNOTAVAIL;
@@ -11464,6 +11466,7 @@ static void interface_snapshot(struct netif *n, struct kernel_socket_interface *
     memcpy(s->name, name, strlen(name) + 1);
     s->index=kernel_netns_interface_index(n);s->address=netif_ip4_addr(n)->addr;
     s->peer_index=kernel_netns_interface_peer(n);
+    s->macvlan_mode=kernel_netns_macvlan_mode(n);
     s->ipv4_scope=kernel_netns_interface_ipv4_scope(n);
     s->ipv4_broadcast=kernel_netns_interface_ipv4_broadcast(n);
     /* loopif的0表示不受L2 MTU限制；Linux逻辑MTU容纳完整IPv4长度范围。 */
@@ -11522,11 +11525,18 @@ static int route_snapshot(struct kernel_net_namespace *ns,struct route_workspace
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     if (!socket_initialized) kernel_socket_network_initialize();
     int error=0;
-    ws->count=0;ws->route_count=0;ws->redirect_count=0;
+    ws->alias_count=0;ws->count=0;ws->route_count=0;ws->redirect_count=0;
     for(struct netif *n=netif_list;n;n=n->next) {
         if(n->boaros_netns!=tag)continue;
         if(ws->count==ROUTE_SNAPSHOT_MAX) {error=-KERNEL_ENOBUFS;break;}
-        interface_snapshot(n,&ws->interfaces[ws->count++]);
+        struct kernel_socket_interface *s=&ws->interfaces[ws->count++];
+        interface_snapshot(n,s);
+        const struct boaros_ip4_aliases *a=n->boaros_aliases;
+        for (unsigned i=0;a && i<a->count;i++) {
+            const struct boaros_ip4_alias *e=&a->entries[i];
+            ws->aliases[ws->alias_count++]=(struct route_alias){
+                s->index,ip_2_ip4(&e->ip)->addr,e->mask,e->broadcast,e->scope,e->secondary};
+        }
     }
     if (!error && include_ipv4_routes) {
         ws->route_count=kernel_netns_routes_locked(ns,ws->routes);
@@ -11556,21 +11566,38 @@ int kernel_socket_interface_get(const struct kernel_net_namespace *ns, const cha
     }
     kernel_socket_protocol_leave(&irq); return -KERNEL_ENODEV;
 }
-int kernel_socket_interface_nth(const struct kernel_net_namespace *ns, uint32_t ordinal, struct kernel_socket_interface *s)
+static int interface_nth(const struct kernel_net_namespace *ns, uint32_t ordinal, struct kernel_socket_interface *s,int addresses)
 {
     struct kernel_socket_protocol_scope irq; kernel_socket_protocol_enter(&irq); unsigned previous = 0;
     uint64_t tag=kernel_netns_tag(ns);
-    for (uint32_t i = 0; i <= ordinal; i++) {
+    for (;;) {
         struct netif *selected = 0;
         for (struct netif *n = netif_list; n; n = n->next)
             if(n->boaros_netns==tag && kernel_netns_interface_index(n)>previous &&
                (!selected || kernel_netns_interface_index(n)<kernel_netns_interface_index(selected)))selected=n;
         if (!selected) { kernel_socket_protocol_leave(&irq); return -KERNEL_ENODEV; }
         previous=kernel_netns_interface_index(selected);
-        if (i == ordinal) { interface_snapshot(selected, s); kernel_socket_protocol_leave(&irq); return 0; }
+        const struct boaros_ip4_aliases *a=addresses ? selected->boaros_aliases : NULL;
+        unsigned count=1+(a?a->count:0);
+        if(ordinal>=count){ordinal-=count;continue;}
+        interface_snapshot(selected,s);
+        if(ordinal) {
+            const struct boaros_ip4_alias *e=&a->entries[ordinal-1];
+            s->address=ip_2_ip4(&e->ip)->addr;
+            s->netmask=e->mask;
+            s->ipv4_scope=e->scope;
+            s->ipv4_broadcast=e->broadcast;
+        }
+        kernel_socket_protocol_leave(&irq);
+        return 0;
     }
-    __builtin_trap();
 }
+int kernel_socket_interface_nth(const struct kernel_net_namespace *ns, uint32_t ordinal, struct kernel_socket_interface *s)
+{ return interface_nth(ns,ordinal,s,0); }
+
+int kernel_socket_ifconf_nth(const struct kernel_net_namespace *ns, uint32_t ordinal, struct kernel_socket_interface *s)
+{ return interface_nth(ns,ordinal,s,1); }
+
 int kernel_socket_interface_set_flags(const struct kernel_net_namespace *ns, const char name[16], uint16_t flags)
 {
     struct kernel_socket_protocol_scope irq; kernel_socket_protocol_enter(&irq);
@@ -11598,7 +11625,12 @@ int kernel_socket_interface_set_ipv4(const struct kernel_net_namespace *ns, cons
         ip4_addr_t address = {value};
         uint32_t host = lwip_ntohl(value);
         result = 0;
-        if (command == 0x8916) {
+        if (command == 0x891a) {
+            if (!netif_ip4_addr(n)->addr) {result=-KERNEL_EADDRNOTAVAIL;break;}
+            n->boaros_has_broadcast=1;
+            n->boaros_broadcast=value;
+            boaros_lwip_ipv4_path_changed();
+        } else if (command == 0x8916) {
             if ((host >> 28) == 14) { result = -KERNEL_EINVAL; break; }
             if (value != netif_ip4_addr(n)->addr) {
                 uint32_t mask = (host >> 24) == 0 || host == UINT32_MAX ? 0 :
@@ -11609,6 +11641,7 @@ int kernel_socket_interface_set_ipv4(const struct kernel_net_namespace *ns, cons
 #if BOAROS_USER_SMP
                 fast_loopback_revoke(n);
 #endif
+                n->boaros_has_broadcast=0;
                 netif_set_netmask(n, &netmask);
                 netif_set_ipaddr_preserve_pcbs(n, &address);
 #if BOAROS_USER_SMP

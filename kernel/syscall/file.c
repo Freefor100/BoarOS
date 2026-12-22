@@ -1040,6 +1040,8 @@ static int interface_ioctl_command(uint32_t command)
     case 0x8915: /* SIOCGIFADDR */
     case 0x8916: /* SIOCSIFADDR */
     case 0x8936: /* SIOCDIFADDR (IPv6) */
+    case 0x8919: /* SIOCGIFBRDADDR */
+    case 0x891a: /* SIOCSIFBRDADDR */
     case 0x891b: /* SIOCGIFNETMASK */
     case 0x891c: /* SIOCSIFNETMASK */
     case 0x8921: /* SIOCGIFMTU */
@@ -1120,7 +1122,7 @@ static int64_t interface_configuration_ioctl(const struct kernel_net_namespace *
         return -KERNEL_EFAULT;
 
     for (uint32_t ordinal = 0;; ordinal++) {
-        int result = kernel_socket_interface_nth(ns, ordinal, &snapshot);
+        int result = kernel_socket_ifconf_nth(ns, ordinal, &snapshot);
         if (result == -KERNEL_ENODEV) break;
         if (result != 0) return result;
         if (snapshot.address == 0U) continue;
@@ -1163,11 +1165,11 @@ static int64_t interface_request_ioctl(const struct kernel_net_namespace *ns,str
         copied != sizeof(interface))
         return -KERNEL_EFAULT;
     interface.name[sizeof(interface.name) - 1U] = 0;
-    if ((command == 0x8914 || command == 0x8916 || command == 0x891c ||
+    if ((command == 0x8914 || command == 0x8916 || command == 0x891a || command == 0x891c ||
          command == 0x8922) &&
         !kernel_credentials_capable(kernel_credentials_current(), KERNEL_CAP_NET_ADMIN))
         return -KERNEL_EPERM;
-    if ((command == 0x8916 || command == 0x891c) &&
+    if ((command == 0x8916 || command == 0x891a || command == 0x891c) &&
         interface.data.address.family != KERNEL_SOCKET_AF_INET)
         return -KERNEL_EINVAL;
     if (command == 0x8910) {
@@ -1196,18 +1198,20 @@ static int64_t interface_request_ioctl(const struct kernel_net_namespace *ns,str
         if (alias) return -KERNEL_EADDRNOTAVAIL;
         return kernel_socket_interface_set_flags(ns, name, interface.data.flags);
     case 0x8916:
+    case 0x891a:
     case 0x891c:
         if (alias) return -KERNEL_EOPNOTSUPP;
         return kernel_socket_interface_set_ipv4(ns, name, command, interface.data.address.address);
     case 0x8922:
         return kernel_socket_interface_set_mtu(ns, name, interface.data.value);
     case 0x8915:
+    case 0x8919:
     case 0x891b:
         if (alias || snapshot.address == 0U) return -KERNEL_EADDRNOTAVAIL;
         __builtin_memset(&interface.data.address, 0, sizeof(interface.data.address));
         interface.data.address.family = KERNEL_SOCKET_AF_INET;
         interface.data.address.address = command == 0x8915
-            ? snapshot.address : snapshot.netmask;
+            ? snapshot.address : command == 0x8919 ? snapshot.ipv4_broadcast : snapshot.netmask;
         break;
     case 0x8921:
         interface.data.value = (int32_t)snapshot.mtu;

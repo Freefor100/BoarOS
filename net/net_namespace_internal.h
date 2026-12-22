@@ -16,6 +16,8 @@ static inline uint64_t kernel_netns_tag(const struct kernel_net_namespace *ns)
 struct netif *kernel_netns_interface(uint64_t tag, unsigned index);
 const char *kernel_netns_interface_name(const struct netif *);
 unsigned kernel_netns_interface_index(const struct netif *);
+void kernel_netns_free_aliases(struct netif *);
+unsigned kernel_netns_macvlan_mode(const struct netif *);
 unsigned kernel_netns_interface_peer(const struct netif *);
 unsigned kernel_netns_interface_ipv4_scope(const struct netif *);
 unsigned kernel_netns_interface_ipv4_broadcast(const struct netif *);
@@ -29,6 +31,7 @@ int kernel_veth_pending(void);
 void kernel_veth_purge(void);
 void kernel_socket_veth_ready(void);
 unsigned kernel_veth_poll(unsigned);
+void kernel_veth_assist(const struct netif *);
 static inline int kernel_veth_is_interface(const struct netif *n)
 { return n->boaros_virtual!=NULL; }
 void kernel_socket_set_netif_up(struct netif *,int);

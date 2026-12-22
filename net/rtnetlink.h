@@ -22,7 +22,13 @@ enum {
 struct route_header { uint32_t length; uint16_t type, flags; uint32_t sequence, port; };
 struct route_output { unsigned char *data; size_t used, capacity; uint32_t port; };
 #define ROUTE_SNAPSHOT_MAX 16U
+struct route_alias {
+    uint32_t index, address, mask, broadcast;
+    uint8_t scope, secondary;
+};
 struct route_workspace {
+    struct route_alias aliases[KERNEL_IPV4_ALIAS_MAX];
+    size_t alias_count;
     struct kernel_socket_interface interfaces[ROUTE_SNAPSHOT_MAX];
     struct kernel_ipv4_route_update routes[KERNEL_IPV4_ROUTE_MAX];
     struct kernel_ipv4_redirect_snapshot redirects[KERNEL_IPV4_REDIRECT_MAX];
@@ -131,6 +137,9 @@ static int route_parse_link(const unsigned char *payload,size_t size,struct rout
             if(a.size!=sizeof(u->mac))return -KERNEL_EINVAL;
             __builtin_memcpy(u->mac,a.data,sizeof(u->mac));u->has_mac=true;
             break;
+        case ROUTE_IFLA_LINK:
+            if(route_u32(&a,&u->lower_index) || !u->lower_index)return -KERNEL_EINVAL;
+            break;
         case ROUTE_IFLA_LINKINFO:
             link->info=a;
             break;
@@ -149,7 +158,7 @@ static int route_parse_link(const unsigned char *payload,size_t size,struct rout
     return status;
 }
 
-static int route_parse_veth(const struct route_attr *info,struct route_link_input *peer)
+static int route_parse_kind(const struct route_attr *info,struct route_link_input *peer,struct kernel_link_update *link)
 {
     if(!info->data)return -KERNEL_EOPNOTSUPP;
     struct route_attributes attrs={info->data,info->size};
@@ -158,6 +167,10 @@ static int route_parse_veth(const struct route_attr *info,struct route_link_inpu
     while((status=route_next_attr(&attrs,&a))>0) {
         if(a.type==ROUTE_INFO_KIND) {
             /* Older iproute2 sends the kind without its terminating NUL. */
+            if((a.size==7 || (a.size==8 && !a.data[7])) && !__builtin_memcmp(a.data,"macvlan",7)) {
+                kind=2;
+                continue;
+            }
             if((a.size!=4 && a.size!=5) || __builtin_memcmp(a.data,"veth",4) ||
                (a.size==5 && a.data[4]))
                 return -KERNEL_EOPNOTSUPP;
@@ -167,13 +180,24 @@ static int route_parse_veth(const struct route_attr *info,struct route_link_inpu
     }
     if(status)return status;
     if(!kind)return -KERNEL_EINVAL;
+    if(kind==2) {
+        link->macvlan_mode=2; /* VEPA is the default. */
+        attrs=(struct route_attributes){data.data,data.size};
+        while((status=route_next_attr(&attrs,&a))>0) {
+            if(a.type!=1)return -KERNEL_EOPNOTSUPP;
+            if(route_u32(&a,&link->macvlan_mode))return -KERNEL_EINVAL;
+            if(link->macvlan_mode!=2 && link->macvlan_mode!=4)return -KERNEL_EOPNOTSUPP;
+        }
+        return status;
+    }
+    if(link->lower_index)return -KERNEL_EOPNOTSUPP;
     if(!data.data)return 0;
     attrs=(struct route_attributes){data.data,data.size};
     while((status=route_next_attr(&attrs,&a))>0) {
         if(a.type!=ROUTE_VETH_INFO_PEER)return -KERNEL_EOPNOTSUPP;
         int error=route_parse_link(a.data,a.size,peer);
         if(error)return error;
-        if(peer->info.data || peer->update.requested_index)return -KERNEL_EOPNOTSUPP;
+        if(peer->info.data || peer->update.requested_index || peer->update.lower_index)return -KERNEL_EOPNOTSUPP;
         peer->update.requested_index=peer->update.index;
         peer->update.index=0;
     }
@@ -204,7 +228,9 @@ static int route_link_control(struct kernel_net_namespace *ns,struct kernel_task
     struct kernel_link_update *u=&link.update;
     if(h->type==ROUTE_DELLINK) {
         if(!u->index && !u->name[0])return -KERNEL_EINVAL;
-        if(link.info.data || u->mtu || u->has_mac || link.selector_type || u->requested_index)
+        if(link.info.data && (route_parse_kind(&link.info,&peer,u) || !u->macvlan_mode))
+            return -KERNEL_EOPNOTSUPP;
+        if(u->mtu || u->has_mac || link.selector_type || u->requested_index)
             return -KERNEL_EOPNOTSUPP;
         return kernel_net_link_delete(ns,u);
     }
@@ -213,19 +239,20 @@ static int route_link_control(struct kernel_net_namespace *ns,struct kernel_task
         if(u->requested_index && u->index && u->requested_index!=u->index)return -KERNEL_EINVAL;
         if(!u->requested_index)u->requested_index=u->index;
         u->index=0;
-        error=route_parse_veth(&link.info,&peer);
+        error=route_parse_kind(&link.info,&peer,u);
         if(error)return error;
         route_link_new_name(u);
         route_link_new_name(&peer.update);
     } else {
         if(!u->index && !u->name[0])
             return h->type==ROUTE_NEWLINK ? -KERNEL_ENODEV : -KERNEL_EINVAL;
-        if(link.info.data || (u->requested_index && !link.selector_type))return -KERNEL_EOPNOTSUPP;
+        if(link.info.data || u->lower_index || (u->requested_index && !link.selector_type))return -KERNEL_EOPNOTSUPP;
         if(u->index && u->name[0])route_link_new_name(u);
     }
     error=route_link_target(&link,caller);
     if(!error && create)error=route_link_target(&peer,caller);
-    if(!error)error=create?kernel_veth_create(ns,u,&peer.update):kernel_net_link_change(ns,u);
+    if(!error && create && u->macvlan_mode)error=kernel_macvlan_create(ns,u);
+    else if(!error)error=create?kernel_veth_create(ns,u,&peer.update):kernel_net_link_change(ns,u);
     if(peer.update.target)kernel_netns_put(peer.update.target);
     if(u->target)kernel_netns_put(u->target);
     return error;
@@ -322,8 +349,12 @@ static int route_link(struct route_output *out,const struct route_header *reques
        route_attribute(out,h,6,"noqueue",8))return -KERNEL_ENOBUFS;
     if(s->peer_index) {
         const struct { uint16_t length,type; char name[8]; } veth={9,ROUTE_INFO_KIND,"veth"};
-        if(route_attribute(out,h,ROUTE_IFLA_LINK,&s->peer_index,4) ||
-           route_attribute(out,h,ROUTE_IFLA_LINKINFO,&veth,sizeof(veth)))return -KERNEL_ENOBUFS;
+        if(route_attribute(out,h,ROUTE_IFLA_LINK,&s->peer_index,4))return -KERNEL_ENOBUFS;
+        if(s->macvlan_mode) {
+            const struct {uint16_t len,type;char kind[8];uint16_t nested,data,attr,mode;uint32_t value;}
+                info={12,ROUTE_INFO_KIND,"macvlan",12,ROUTE_INFO_DATA,8,1,s->macvlan_mode};
+            if(route_attribute(out,h,ROUTE_IFLA_LINKINFO,&info,sizeof(info)))return -KERNEL_ENOBUFS;
+        } else if(route_attribute(out,h,ROUTE_IFLA_LINKINFO,&veth,sizeof(veth)))return -KERNEL_ENOBUFS;
     }
     return 0;
 }
@@ -342,7 +373,7 @@ static int route_address(struct route_output *out,const struct route_header *req
     if(family==10)__builtin_memcpy(address,slot<0?s->ipv6_address:s->ipv6_addresses[slot].address,16);else __builtin_memcpy(address,&s->address,4);
     struct { uint8_t family,prefix,flags,scope; uint32_t index; } info=
         {family,family==10?(slot<0?(s->hardware_type==772?128:64):s->ipv6_addresses[slot].prefix):route_prefix(s->netmask),
-         family==10?(slot<0?s->ipv6_flags:s->ipv6_addresses[slot].flags):128,
+         family==10?(slot<0?s->ipv6_flags:s->ipv6_addresses[slot].flags):128|(slot==1),
          s->hardware_type==772?254:family==10?(slot<0?253:0):s->ipv4_scope,s->index};
     struct route_header *h=route_message(out,20,2,request->sequence,&info,sizeof(info));
     if(!h)return -KERNEL_ENOBUFS;
@@ -520,6 +551,8 @@ static int route_lookup(struct route_output *out,const struct route_header *h,
         if(s->address==src || (s->hardware_type==772 && (src&s->netmask)==(s->address&s->netmask)))source_ok=1;
         if(s->hardware_type==772)loop=s;
     }
+    for(size_t j=0;j<workspace->alias_count;j++)
+        if(workspace->aliases[j].address==src)source_ok=1;
     if(oif && !bound)return route_error(out,h,p,size,-KERNEL_ENODEV);
     if(!source_ok)return route_error(out,h,p,size,-KERNEL_ENETUNREACH);
     if(bound && (!(bound->flags&1) || !bound->link_up || !bound->address))
@@ -541,6 +574,20 @@ static int route_lookup(struct route_output *out,const struct route_header *h,
             if(bits>prefix){selected=s;prefix=bits;}
         }
         if(s->default_route)fallback=s;
+    }
+    uint32_t alias_source=0;
+    for(size_t j=0;!local && j<workspace->alias_count;j++) {
+        const struct route_alias *a=&workspace->aliases[j];
+        if(((dst^a->address)&a->mask) || (oif && oif!=a->index))continue;
+        for(size_t i=0;i<count;i++) {
+            const struct kernel_socket_interface *s=&ifs[i];
+            if(s->index!=a->index || !(s->flags&1) || !s->link_up)continue;
+            int bits=route_prefix(a->mask);
+            if(dst==a->address || bits>prefix) {
+                selected=s;alias_source=a->address;prefix=bits;local=dst==a->address;
+            }
+            break;
+        }
     }
     const struct kernel_ipv4_route_update *routed=NULL;
     if(!local && bytes[0]!=127)for(size_t i=0;i<workspace->route_count;i++) {
@@ -572,7 +619,8 @@ static int route_lookup(struct route_output *out,const struct route_header *h,
             }
         }
     }
-    uint32_t preferred=src?src:routed && routed->source?routed->source:selected->address;
+    uint32_t preferred=src?src:routed && routed->source?routed->source:
+        alias_source && !routed?alias_source:selected->address;
     uint32_t table=(local && (flags&0x1000U))?255:254;
     unsigned char info[12]={2,32,src?32:0,0,table,0,0,local?2:1,0,2,0,local?128:0};
     struct route_header *reply=route_message(out,24,0,h->sequence,info,sizeof(info));
@@ -637,6 +685,21 @@ static int route_request(struct route_output *out,const struct route_header *h,
             }
         }
         if(error)return error;
+        if(dump && h->type!=ROUTE_GETLINK && payload[0]!=10) {
+            for(size_t j=0;j<workspace->alias_count;j++) {
+                const struct route_alias *a=&workspace->aliases[j];
+                if(a->index!=s->index)continue;
+                struct kernel_socket_interface alias=*s;
+                alias.address=a->address;alias.netmask=a->mask;
+                alias.ipv4_broadcast=a->broadcast;alias.ipv4_scope=a->scope;
+                if(h->type==ROUTE_GETADDR)error=route_address(out,h,&alias,2,a->secondary);
+                else {
+                    if(!a->secondary)error=route_entry(out,h,&alias,0);
+                    if(!error)error=route_entry(out,h,&alias,2);
+                }
+                if(error)return error;
+            }
+        }
     }
     if(!dump && !found)return route_error(out,h,payload,size,-KERNEL_ENODEV);
     if(dump && h->type==ROUTE_GETROUTE && payload[0]!=10)

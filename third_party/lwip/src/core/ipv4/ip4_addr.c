@@ -74,10 +74,16 @@ ip4_addr_isbroadcast_u32(u32_t addr, const struct netif *netif)
      * nor can we check against any broadcast addresses */
     return 0;
     /* address matches network interface address exactly? => no broadcast */
-  } else if (addr == ip4_addr_get_u32(netif_ip4_addr(netif))) {
+  } else if (boaros_ip4_owns(netif,addr)) {
     return 0;
-    /*  on the same (sub) network... */
-  } else if (ip4_addr_net_eq(&ipaddr, netif_ip4_addr(netif), netif_ip4_netmask(netif))
+  }
+  if (netif->boaros_has_broadcast && addr == netif->boaros_broadcast) return 1;
+  if (netif->boaros_aliases) {
+    const struct boaros_ip4_aliases *a = netif->boaros_aliases;
+    for (unsigned k=a->broadcasts[boaros_ip4_bucket(addr)]; k; k=a->entries[k-1].broadcast_next)
+      if (addr == a->entries[k-1].broadcast) return 1;
+  }
+  if (ip4_addr_net_eq(&ipaddr, netif_ip4_addr(netif), netif_ip4_netmask(netif))
              /* ...and host identifier bits are all ones? =>... */
              && ((addr & ~ip4_addr_get_u32(netif_ip4_netmask(netif))) ==
                  (IPADDR_BROADCAST & ~ip4_addr_get_u32(netif_ip4_netmask(netif))))) {

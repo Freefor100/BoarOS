@@ -53,7 +53,7 @@ struct kernel_net_namespace {
     struct kernel_ipv4_route_update *routes;
     struct kernel_heap *route_heap;
     struct ipv4_route_cache_entry route_cache[IPV4_ROUTE_CACHE_SIZE];
-    unsigned route_count;
+    unsigned route_count, alias_count;
     unsigned igmp_memberships, igmp_sources, igmp_version;
     int32_t tag_all, tag_default;
     uint8_t redirect_all, redirect_default;
@@ -63,13 +63,14 @@ struct veth_end {
     struct netif interface;
     struct kernel_heap *heap;
     struct veth_end *peer;
+    struct veth_end *parent, *children, *sibling;
+    uint8_t macvlan_mode;
     struct veth_end *ready_next, **ready_previous;
     struct pbuf *inline_frames[VETH_INLINE_QUEUE];
     struct pbuf **frames;
-    uint32_t broadcast;
     uint16_t head, count, queue_mask;
     uint8_t mac[6];
-    uint8_t address_scope, has_broadcast;
+    uint8_t address_scope;
     char name[16];
 };
 
@@ -127,9 +128,13 @@ unsigned kernel_netns_interface_index(const struct netif *n)
 {
     return n->boaros_netns && !n->hwaddr_len ? 1U : netif_get_index(n);
 }
+unsigned kernel_netns_macvlan_mode(const struct netif *n)
+{ return veth(n) ? veth(n)->macvlan_mode : 0; }
+
 unsigned kernel_netns_interface_peer(const struct netif *n)
 {
     struct veth_end *end=veth(n);
+    if(end && end->parent)return kernel_netns_interface_index(&end->parent->interface);
     return end && end->peer ? kernel_netns_interface_index(&end->peer->interface) : 0;
 }
 unsigned kernel_netns_interface_ipv4_scope(const struct netif *n)
@@ -139,8 +144,7 @@ unsigned kernel_netns_interface_ipv4_scope(const struct netif *n)
 }
 unsigned kernel_netns_interface_ipv4_broadcast(const struct netif *n)
 {
-    struct veth_end *end=veth(n);
-    if(end && end->has_broadcast)return end->broadcast;
+    if(n->boaros_has_broadcast)return n->boaros_broadcast;
     return netif_ip4_addr(n)->addr | ~netif_ip4_netmask(n)->addr;
 }
 struct netif *kernel_netns_interface(uint64_t tag,unsigned index)
@@ -436,8 +440,18 @@ static void routes_remove_interface(struct netif *n)
     }
     if(original!=ns->route_count)routes_publish(ns);
 }
+void kernel_netns_free_aliases(struct netif *n)
+{
+    struct boaros_ip4_aliases *a=n->boaros_aliases;
+    if (!a) return;
+    find_netns(n->boaros_netns)->alias_count-=a->count;
+    n->boaros_aliases=NULL;
+    kernel_heap_release(a->heap,a);
+}
 static void detach_interface(struct netif *n)
 {
+    kernel_netns_free_aliases(n);
+    n->boaros_has_broadcast=0;
     routes_remove_interface(n);
     flush_loopback(n);
     kernel_socket_packet_detach(n);
@@ -449,7 +463,18 @@ static void detach_interface(struct netif *n)
 }
 static void remove_pair(struct veth_end *end)
 {
+    if(end->parent) {
+        struct veth_end **slot=&end->parent->children;
+        while(*slot!=end)slot=&(*slot)->sibling;
+        *slot=end->sibling;
+        discard_ingress(end);
+        detach_interface(&end->interface);
+        kernel_heap_release(end->heap,end);
+        return;
+    }
     struct veth_end *peer=end->peer;
+    while(end->children)remove_pair(end->children);
+    while(peer->children)remove_pair(peer->children);
     end->peer=peer->peer=NULL;
     discard_ingress(end);discard_ingress(peer);
     detach_interface(&end->interface);detach_interface(&peer->interface);
@@ -463,7 +488,7 @@ void kernel_veth_purge(void)
         if(veth(n)) {
             remove_pair(veth(n));
             n=netif_list;
-        } else n=n->next;
+        } else { kernel_netns_free_aliases(n); n=n->next; }
     }
     initial.route_count=0;
     routes_publish(&initial);
@@ -549,9 +574,33 @@ static void enqueue_wire(struct veth_end *peer,struct pbuf *packet)
     queue_end(peer);
     if(wake)kernel_socket_veth_ready();
 }
+/* A unicast frame belongs to a single MAC. Group addresses need independent
+ * packet headers because ethernet_input consumes each one. */
+static struct veth_end *macvlan_forward(struct netif *n,struct veth_end *peer,
+                                       const uint8_t *dst,struct pbuf *packet,int local)
+{
+    for(struct veth_end *c=peer->children;c;c=c->sibling) {
+        if(local && (c==veth(n) || c->macvlan_mode!=4))continue;
+        if(!(dst[0]&1)) {
+            if(!memcmp(dst,c->mac,6))return c;
+        } else if(netif_is_up(&c->interface) && reserve_wire_slot(n,c)==ERR_OK) {
+            struct pbuf *clone=pbuf_clone(PBUF_RAW,PBUF_RAM,packet);
+            if(clone)enqueue_wire(c,clone);
+        }
+    }
+    return local ? NULL : peer;
+}
+
 static err_t veth_output(struct netif *n,struct pbuf *packet)
 {
     struct veth_end *peer=veth(n)->peer;
+    if(peer && (peer->children || veth(n)->macvlan_mode==4)) {
+        uint8_t dst[6];
+        if(pbuf_copy_partial(packet,dst,6,0)!=6)return ERR_ARG;
+        struct veth_end *local=veth(n)->macvlan_mode==4 ?
+            macvlan_forward(n,veth(n)->parent,dst,packet,1) : NULL;
+        peer=local ? local : macvlan_forward(n,peer,dst,packet,0);
+    }
     err_t error=reserve_wire_slot(n,peer);
     if(error)return error;
     struct pbuf *copy=pbuf_clone(PBUF_RAW,PBUF_RAM,packet);
@@ -591,6 +640,14 @@ unsigned kernel_veth_poll(unsigned budget)
     }
     return count;
 }
+/* A single datagram can queue many fragments before the worker gets CPU
+ * time. Assist only after output has unwound, never inside linkoutput. */
+void kernel_veth_assist(const struct netif *n)
+{
+    const struct veth_end *peer=veth(n)->peer;
+    if (peer && peer->count>=VETH_INLINE_QUEUE)
+        kernel_veth_poll(VETH_INLINE_QUEUE);
+}
 static err_t veth_no_ipv6(struct netif *n,struct pbuf *p,const ip6_addr_t *destination)
 { (void)n;(void)p;(void)destination;return ERR_RTE; }
 
@@ -624,6 +681,17 @@ void kernel_veth_carrier_changed(struct netif *interface)
 {
     struct veth_end *end=veth(interface);
     if(!end || !end->peer)return;
+    if(end->parent) {
+        if(netif_is_link_up(&end->parent->interface) && netif_is_up(interface))
+            netif_set_link_up(interface);
+        else {
+            discard_ingress(end);
+            etharp_cleanup_netif(interface);
+            ip4_reass_cleanup_netif(interface);
+            netif_set_link_down(interface);
+        }
+        return;
+    }
     struct netif *peer=&end->peer->interface;
     if(netif_is_up(interface) && netif_is_up(peer)) {
         netif_set_link_up(interface);netif_set_link_up(peer);
@@ -633,6 +701,8 @@ void kernel_veth_carrier_changed(struct netif *interface)
         ip4_reass_cleanup_netif(interface);ip4_reass_cleanup_netif(peer);
         netif_set_link_down(interface);netif_set_link_down(peer);
     }
+    for(struct veth_end *c=end->children;c;c=c->sibling)kernel_veth_carrier_changed(&c->interface);
+    for(struct veth_end *c=end->peer->children;c;c=c->sibling)kernel_veth_carrier_changed(&c->interface);
 }
 static int valid_attrs(const struct kernel_link_update *a)
 {
@@ -688,6 +758,42 @@ static void update_end(struct veth_end *end,const struct kernel_link_update *a)
         else netif_set_down(n);
         kernel_veth_carrier_changed(n);
     }
+}
+
+int kernel_macvlan_create(struct kernel_net_namespace *ns,const struct kernel_link_update *a)
+{
+    int error=valid_attrs(a);
+    if(error)return error;
+    if(!a->lower_index)return -KERNEL_EINVAL;
+    if(a->target && a->target!=ns)return -KERNEL_EOPNOTSUPP;
+    struct kernel_heap *heap=kernel_task_current()->files.heap;
+    struct veth_end *end;
+    error=reserve_end(heap,&end);
+    if(error)return error;
+    uint64_t tag=kernel_netns_tag(ns);
+    struct kernel_socket_protocol_scope scope;
+    kernel_socket_protocol_enter(&scope);
+    struct netif *lower=kernel_netns_interface(tag,a->lower_index);
+    if(!lower)error=-KERNEL_ENODEV;
+    else if(!veth(lower) || veth(lower)->parent)error=-KERNEL_EOPNOTSUPP;
+    else if(a->mtu>lower->mtu)error=-KERNEL_EINVAL;
+    else if(interface_count(tag,0)>=NETNS_INTERFACES)error=-KERNEL_ENOSPC;
+    else error=choose_name(end->name,tag,a->new_name,NULL);
+    if(!error && !attach_veth(end,tag))error=-KERNEL_ENOMEM;
+    if(!error) {
+        end->parent=veth(lower);
+        end->peer=end->parent->peer;
+        end->macvlan_mode=a->macvlan_mode;
+        end->sibling=end->parent->children;
+        end->parent->children=end;
+        end->interface.mtu=lower->mtu;
+        end->mac[0]=2;end->mac[1]=1;end->mac[5]=netif_get_index(&end->interface);
+        memcpy(end->interface.hwaddr,end->mac,6);
+        update_end(end,a);
+    }
+    kernel_socket_protocol_leave(&scope);
+    if(error)kernel_heap_release(heap,end);
+    return error;
 }
 
 int kernel_veth_create(struct kernel_net_namespace *ns,const struct kernel_link_update *a,
@@ -748,7 +854,9 @@ int kernel_net_link_change(struct kernel_net_namespace *ns,const struct kernel_l
         else if(a->change&1)kernel_socket_set_netif_up(n,a->flags&1);
     } else {
         struct veth_end *end=veth(n);
-        if(a->new_name[0] || target!=tag) {
+        if(target!=tag && (end->parent || end->children))error=-KERNEL_EOPNOTSUPP;
+        else if(end->parent && a->mtu>end->parent->interface.mtu)error=-KERNEL_EINVAL;
+        else if(a->new_name[0] || target!=tag) {
             const char *name=a->new_name[0]?a->new_name:end->name;
             struct netif *conflict=find_interface(target,name);
             if(conflict && conflict!=n)error=-KERNEL_EEXIST;
@@ -760,7 +868,7 @@ int kernel_net_link_change(struct kernel_net_namespace *ns,const struct kernel_l
                     detach_interface(n);
                     if(!attach_veth(end,target))__builtin_trap();
                     n->mtu=mtu;
-                    end->broadcast=end->address_scope=end->has_broadcast=0;
+                    end->address_scope=0;
                     kernel_veth_carrier_changed(n);
                 }
                 if(name!=end->name)memcpy(end->name,name,strlen(name)+1);
@@ -778,6 +886,8 @@ int kernel_net_link_delete(struct kernel_net_namespace *ns,const struct kernel_l
     kernel_socket_protocol_enter(&scope);
     struct netif *n=select_interface(kernel_netns_tag(ns),a);
     int error=!n ? -KERNEL_ENODEV : !veth(n) ? -KERNEL_EOPNOTSUPP : 0;
+    if(!error && a->macvlan_mode && !veth(n)->parent)error=-KERNEL_EINVAL;
+    if(!error && a->lower_index && kernel_netns_interface_peer(n)!=a->lower_index)error=-KERNEL_EINVAL;
     if(!error)remove_pair(veth(n));
     kernel_socket_protocol_leave(&scope);
     return error;
@@ -786,11 +896,95 @@ int kernel_net_link_delete(struct kernel_net_namespace *ns,const struct kernel_l
 static uint32_t network_mask(unsigned prefix)
 { return prefix ? lwip_htonl(UINT32_MAX<<(32-prefix)) : 0; }
 
+static void index_alias(struct boaros_ip4_aliases *a,unsigned i)
+{
+    struct boaros_ip4_alias *e=&a->entries[i];
+    unsigned bucket=boaros_ip4_bucket(ip_2_ip4(&e->ip)->addr);
+    e->next=a->bucket[bucket];
+    a->bucket[bucket]=i+1;
+    bucket=boaros_ip4_bucket(e->broadcast);
+    e->broadcast_next=a->broadcasts[bucket];
+    a->broadcasts[bucket]=i+1;
+}
+
+static void reindex_aliases(struct boaros_ip4_aliases *a)
+{
+    memset(a->bucket,0,sizeof(a->bucket));
+    memset(a->broadcasts,0,sizeof(a->broadcasts));
+    for(unsigned i=0;i<a->count;i++)index_alias(a,i);
+}
+
+/* The interface owns the storage. Grow before publishing the new index;
+ * readers borrow entries only under the socket protocol guard. */
+static int add_alias(struct kernel_net_namespace *ns,struct netif *n,
+                     const struct kernel_ipv4_address_update *u,uint32_t mask)
+{
+    if (ns->alias_count==KERNEL_IPV4_ALIAS_MAX) return -KERNEL_ENOSPC;
+    struct boaros_ip4_aliases *a=n->boaros_aliases;
+    if (!a || a->capacity==a->count) {
+        struct kernel_heap *heap=kernel_task_current()->files.heap;
+        unsigned capacity=a ? a->capacity*2 : 4;
+        struct boaros_ip4_aliases *next;
+        if (kernel_heap_allocate_nosleep(heap,sizeof(*a)+capacity*sizeof(*a->entries),(void **)&next))
+            return -KERNEL_ENOMEM;
+        if (a) {
+            memcpy(next,a,sizeof(*a)+a->count*sizeof(*a->entries));
+            kernel_heap_release(a->heap,a);
+        } else memset(next,0,sizeof(*next));
+        next->capacity=capacity;
+        next->heap=heap;
+        n->boaros_aliases=a=next;
+    }
+    struct boaros_ip4_alias *e=&a->entries[a->count];
+    *e=(struct boaros_ip4_alias){.prefix=u->prefix,.scope=u->scope,.mask=mask,
+        .broadcast=u->has_broadcast ? u->broadcast : u->address|~mask};
+    ip_addr_set_ip4_u32(&e->ip,u->address);
+    e->secondary=(mask==netif_ip4_netmask(n)->addr && !((u->address^netif_ip4_addr(n)->addr)&mask));
+    for (unsigned i=0;i<a->count && !e->secondary;i++)
+        if (a->entries[i].mask==mask && !((u->address^ip_2_ip4(&a->entries[i].ip)->addr)&mask))
+            e->secondary=1;
+    index_alias(a,a->count++);
+    ns->alias_count++;
+    return 0;
+}
+
+/* Remove the secondary addresses of a deleted subnet primary too. Keep
+ * enumeration order; if the inline address disappears, move the first
+ * surviving subnet primary into its slot. */
+static void remove_address(struct kernel_net_namespace *ns,struct netif *n,
+                           uint32_t address,uint32_t mask,int primary,int secondary)
+{
+    struct boaros_ip4_aliases *a=n->boaros_aliases;
+    unsigned kept=0;
+    ip4_addr_t replacement={0},netmask={0};
+    if (primary) {
+        n->boaros_has_broadcast=0;
+        if (veth(n)) veth(n)->address_scope=0;
+    }
+    if (a) {
+        for (unsigned i=0;i<a->count;i++) {
+            struct boaros_ip4_alias e=a->entries[i];
+            uint32_t ip=ip_2_ip4(&e.ip)->addr;
+            if (ip==address || (!secondary && e.secondary && e.mask==mask && !((ip^address)&mask)))continue;
+            if (primary && !replacement.addr) {
+                replacement.addr=ip;netmask.addr=e.mask;
+                n->boaros_has_broadcast=1;
+                n->boaros_broadcast=e.broadcast;
+                if (veth(n)) veth(n)->address_scope=e.scope;
+                continue;
+            }
+            a->entries[kept++]=e;
+        }
+        if (!kept)kernel_netns_free_aliases(n);
+        else {ns->alias_count-=a->count-kept;a->count=kept;reindex_aliases(a);}
+    }
+    if (primary)netif_set_addr(n,&replacement,&netmask,NULL);
+}
+
 int kernel_net_ipv4_address_change(struct kernel_net_namespace *ns,
     const struct kernel_ipv4_address_update *a,unsigned flags,int add)
 {
-    if(a->prefix>32 || !a->address ||
-       (lwip_ntohl(a->address)>>28)==14)return -KERNEL_EINVAL;
+    if(a->prefix>32 || !a->address || (lwip_ntohl(a->address)>>28)==14)return -KERNEL_EINVAL;
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
     struct netif *n=kernel_netns_interface(kernel_netns_tag(ns),a->index);
@@ -799,19 +993,29 @@ int kernel_net_ipv4_address_change(struct kernel_net_namespace *ns,
     else if(a->label[0] && strcmp(a->label,kernel_netns_interface_name(n)))error=-KERNEL_EOPNOTSUPP;
     else {
         uint32_t old=netif_ip4_addr(n)->addr,mask=network_mask(a->prefix);
-        if(add && old && !(flags&IPV4_ROUTE_REPLACE))
-            error=old==a->address ? -KERNEL_EEXIST : -KERNEL_EOPNOTSUPP;
-        else if(!add && (old!=a->address || netif_ip4_netmask(n)->addr!=mask))
-            error=-KERNEL_EADDRNOTAVAIL;
-        else {
-            struct veth_end *end=veth(n);
-            if(end){
-                end->has_broadcast=add && a->has_broadcast;
-                end->broadcast=a->broadcast;end->address_scope=add?a->scope:0;
+        struct boaros_ip4_alias *e=boaros_ip4_alias_find(n,a->address);
+        if(!add) {
+            if ((old!=a->address && !e) || (e ? e->mask : netif_ip4_netmask(n)->addr)!=mask)
+                error=-KERNEL_EADDRNOTAVAIL;
+            else remove_address(ns,n,a->address,mask,!e,e && e->secondary);
+        } else if ((e || old==a->address) &&
+                   (!(flags&IPV4_ROUTE_REPLACE) || (flags&IPV4_ROUTE_EXCLUSIVE)))error=-KERNEL_EEXIST;
+        else if (e) {
+            if (e->mask!=mask)error=-KERNEL_EEXIST;
+            else {
+                e->broadcast=a->has_broadcast ? a->broadcast : a->address|~mask;
+                e->scope=a->scope;
+                reindex_aliases(n->boaros_aliases);
             }
-            ip4_addr_t ip={add?a->address:0},netmask={add?mask:0},gw={0};
-            netif_set_addr(n,&ip,&netmask,&gw);
+        } else if (old && old!=a->address) error=add_alias(ns,n,a,mask);
+        else {
+            n->boaros_has_broadcast=a->has_broadcast;
+            n->boaros_broadcast=a->broadcast;
+            if (veth(n))veth(n)->address_scope=a->scope;
+            ip4_addr_t ip={a->address},netmask={mask};
+            netif_set_addr(n,&ip,&netmask,netif_ip4_gw(n));
         }
+        if (!error) boaros_lwip_ipv4_path_changed();
     }
     kernel_socket_protocol_leave(&scope);
     return error;
@@ -837,7 +1041,9 @@ static struct ipv4_route_selection route_select(struct kernel_net_namespace *ns,
     for(struct netif *n=netif_list;n;n=n->next) {
         if(n->boaros_netns!=tag || !usable_route(n))continue;
         if(n->hwaddr_len && ip4_addr_isloopback(dest))continue;
-        if(ip4_addr_cmp(dest,netif_ip4_addr(n)))return (struct ipv4_route_selection){.interface=n};
+        if(boaros_ip4_owns(n,dest->addr))return (struct ipv4_route_selection){.interface=n};
+        const struct boaros_ip4_alias *e=boaros_ip4_subnet(n,dest->addr);
+        if(e && (!chosen.interface || e->prefix>longest)) {chosen.interface=n;longest=e->prefix;}
         uint32_t mask=netif_ip4_netmask(n)->addr;
         if(mask && ((dest->addr^netif_ip4_addr(n)->addr)&mask)==0) {
             unsigned prefix=n->boaros_ip4_prefix;
@@ -878,7 +1084,7 @@ static struct ipv4_route_selection route_cached(struct kernel_net_namespace *ns,
 }
 struct netif *boaros_netns_ip4_route(uint64_t tag,const ip4_addr_t *dest)
 {
-    if(!tag && !initial.route_count)return ip4_route(dest);
+    if(!tag && !initial.route_count && !initial.alias_count)return ip4_route(dest);
     struct kernel_net_namespace *ns=find_netns(tag);
     return ns ? route_cached(ns,dest).interface : NULL;
 }
@@ -951,7 +1157,7 @@ void boaros_ipv4_redirect_update(struct netif *interface,const ip4_addr_t *desti
     if (ip4_addr_isany(&previous) || !ip4_addr_eq(sender,&previous)) return;
 
     for (struct netif *n=netif_list;n;n=n->next)
-        if (n->boaros_netns==interface->boaros_netns && ip4_addr_eq(gateway,netif_ip4_addr(n))) return;
+        if (n->boaros_netns==interface->boaros_netns && boaros_ip4_owns(n,gateway->addr)) return;
 
     /* Shared-media hosts permit a unicast neighbor learned on this link.
      * On other links both routers must be on the receiving subnet. */
@@ -1050,10 +1256,10 @@ int kernel_net_ipv4_route_change(struct kernel_net_namespace *ns,
             n=boaros_netns_ip4_route(tag,&hop);
         }
         if(!n)error=a->index ? -KERNEL_ENODEV : -KERNEL_ENETUNREACH;
-        else if(a->source && a->source!=netif_ip4_addr(n)->addr)
+        else if(a->source && !boaros_ip4_owns(n,a->source))
             error=-KERNEL_EADDRNOTAVAIL;
         else if(a->gateway &&
-            ((a->gateway^netif_ip4_addr(n)->addr)&netif_ip4_netmask(n)->addr))
+            ((a->gateway^netif_ip4_addr(n)->addr)&netif_ip4_netmask(n)->addr) && !boaros_ip4_subnet(n,a->gateway))
             error=-KERNEL_ENETUNREACH;
         else {
             updated.index=kernel_netns_interface_index(n);
