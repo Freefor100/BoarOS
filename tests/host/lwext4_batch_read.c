@@ -108,6 +108,16 @@ static void *read_while_held(void *arg)
 }
 static unsigned char expected(size_t off){return off<8*4096 || off>=12*4096 ? 1+off/4096:0;}
 static void clear(struct ext4_blockdev *d){ext4_bcache_cleanup(d->bc);width=batches=0;}
+/* The inode table can issue its own prefetch batch after cache eviction.
+ * Start counting data fragments after that metadata read completes. */
+static void prepare_data_read(struct ext4_blockdev *d, const ext4_file *file)
+{
+    struct ext4_inode_ref ref;
+    clear(d);
+    CHECK(ext4_fs_get_inode_ref_read(d->fs,file->inode,&ref)==EOK);
+    CHECK(ext4_fs_put_inode_ref(&ref)==EOK);
+    width=batches=0;
+}
 struct directory_observation { unsigned entries; bool listed[120]; };
 static int observe_directory(void *context,uint64_t offset,uint64_t next,
     uint32_t inode,uint8_t type,const char *name,size_t length)
@@ -137,7 +147,7 @@ static void directory_batches(struct ext4_blockdev *dev)
     CHECK(ext4_fs_get_inode_dblk_range(&ref,0,4,false,&range)==EOK);
     CHECK(ext4_fs_put_inode_ref(&ref)==EOK);
     CHECK(range.block && range.count==4 && !range.unwritten);
-    clear(dev);
+    prepare_data_read(dev,&directory.f);
     struct directory_observation observation={0};
     uint64_t position=0;
     CHECK(ext4_dir_iterate(&directory.f,&position,observe_directory,&observation,NULL)==EOK);
@@ -225,7 +235,7 @@ int main(int argc,char **argv)
     const struct file_read_completion completion={observe_file_read,NULL};
     snapshot_read_run(&dev, file.inode, &completion);
     file_completion=&completion;file_completed=0;
-    clear(&dev);CHECK(read_batch(&file,spans,8)==EOK && file_completed==255);
+    prepare_data_read(&dev,&file);CHECK(read_batch(&file,spans,8)==EOK && file_completed==255);
     suppress_progress=1;file_completed=0;
     CHECK(read_batch(&file,spans,8)==EOK && !file_completed);
     suppress_progress=0;
@@ -365,7 +375,7 @@ int main(int argc,char **argv)
     }
     /* One output buffer still batches the disk fragments on both sides of a
      * sparse range; output count does not limit device request width. */
-    clear(&dev);memset(out,0xcd,sizeof(out));
+    prepare_data_read(&dev,&file);memset(out,0xcd,sizeof(out));
     spans[0]=(struct file_read_span){7*4096,out,6*4096,0,0};
     CHECK(read_batch(&file,spans,1)==EOK);
     CHECK(!spans[0].error && spans[0].completed==6*4096);
