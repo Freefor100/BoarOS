@@ -7733,7 +7733,12 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
 Finish:
     kernel_lock_scope_release(&inode_guard);
     namespace_guards_release(&directories);
-    if (!result) result=sync_directory_change(&walk,parent->file.mount);
+    /* The name and its notification are final. Last-close cleanup needs
+     * the pinned victim and mount, not the parent directory writer. */
+    if (!result) {
+        kernel_vfs_namespace_guard_release(&walk.guard);
+        result=sync_changed_metadata(parent->file.mount,VFS_MS_SYNC_FLAGS);
+    }
     if (path) (void)kernel_vfs_path_release(&path);
     (void)kernel_vfs_path_release(&parent);
     return result;

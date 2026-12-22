@@ -4184,6 +4184,14 @@ int ext4_cache_flush(const char *path)
 	return ret;
 }
 
+/* The operation owns the pairs already handed to its journal buffers.
+ * Return any spare pairs before accepting or aborting the operation. */
+static void ext4_return_edit_buffers(struct jbd_trans *trans, struct jbd_create_buffers *batch)
+{
+    trans->create_buffers = NULL;
+    if (batch->count) jbd_return_merged_buffers(batch->records, batch->count);
+}
+
 struct ext4_unlink_target {
     uint32_t inode;
     bool allow_reclaim, reclaim;
@@ -4256,8 +4264,11 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
 	if (mp->fs.read_only)
 		return EROFS;
 
-	EXT4_MP_LOCK(mp);
+    if (!target) EXT4_MP_LOCK(mp);
     bool private_refs = ext4_current_trans(&mp->fs) != NULL;
+    /* Resolved removals already own the mount and, on journaled
+     * volumes, the outer transaction that retires the inode. */
+    bool caller_transaction = target && private_refs;
     bool nojournal = !mp->fs.jbd_journal;
     bool reuse_dirent = parent_inode && (private_refs || nojournal);
     bool publishing = false;
@@ -4266,10 +4277,10 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         /* The caller owns the private metadata operation and the parent
          * namespace. Resolve and keep its writable dirent through removal. */
         if (mp->fs.super_replay_required) {
-            EXT4_MP_UNLOCK(mp);
+            if (!target) EXT4_MP_UNLOCK(mp);
             return EUCLEAN;
         }
-        r = ext4_trans_start(mp);
+        r = caller_transaction ? EOK : ext4_trans_start(mp);
         if (r != EOK) goto PutRefs;
         if (target) {
             uint32_t first = parent_inode < target->inode ? parent_inode : target->inode;
@@ -4361,14 +4372,14 @@ Finish:
     if (child.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&child));
     if (parent.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
     if (r && publishing) ext4_latch_nojournal_error(&mp->fs, r);
-    r = ext4_trans_finish(mp, r);
+    if (!caller_transaction) r = ext4_trans_finish(mp, r);
     if (r && publishing) ext4_latch_nojournal_error(&mp->fs, r);
-    EXT4_MP_UNLOCK(mp);
+    if (!target) EXT4_MP_UNLOCK(mp);
     return r;
 PutRefs:
     r = ext4_result(r, ext4_fs_put_inode_ref(&child));
     r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
-    EXT4_MP_UNLOCK(mp);
+    if (!target) EXT4_MP_UNLOCK(mp);
 	return r;
 }
 
@@ -4425,7 +4436,11 @@ int ext4_unlink_child_resolved(const char *mount, uint32_t parent, const char *n
         if (result) break;
         target.reclaim = false;
         *orphan = false;
+        struct jbd_create_buffers batch;
+        struct jbd_trans *trans = ext4_current_trans(&mp->fs);
+        jbd_take_create_buffers(trans, &batch);
         result = ext4_unlink_dentry_core(mp, parent, name, NULL, orphan, directory, &target);
+        ext4_return_edit_buffers(trans, &batch);
         result = ext4_trans_finish_accept(mp, result, target.reclaim ? retire : NULL, context, NULL);
         if (result == EAGAIN && ext4_operation_resource_retry(&mp->fs)) continue;
         /* Deletion used to succeed before reporting a later retirement error.
@@ -8376,10 +8391,7 @@ static int create_missing(int type, const ext4_file *parent, const char *name,
         if (trans) jbd_take_create_buffers(trans, &batch);
         result = ext4_alloc_linked_child(mp, &directory, name, length, type, &child,
             read_parent ? &read_parent : NULL);
-        if (trans) {
-            trans->create_buffers = NULL;
-            if (batch.count) jbd_return_merged_buffers(batch.records, batch.count);
-        }
+        if (trans) ext4_return_edit_buffers(trans, &batch);
     }
     int release = ext4_fs_put_inode_ref(&directory);
     if (result) return result;
