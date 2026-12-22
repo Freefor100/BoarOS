@@ -61,7 +61,7 @@
 | **UID / GID** | 用户标识（User ID）/ 组标识（Group ID） | 标识进程所属用户与用户组，细分为真实（real）、有效（effective）、保存设置（saved set）与文件系统（fs）四类。 |
 | **PI / NUMA** | 优先级继承（Priority Inheritance）/ 非一致性内存访问（Non-Uniform Memory Access） | PI 防止高优先级线程等低优先级持锁者发生优先级反转；NUMA 指多路服务器中不同处理器访问内存延迟不同的架构（BoarOS 当前报告单节点 `0`）。 |
 | **vDSO** | 虚拟动态共享对象（Virtual Dynamic Shared Object） | 内核映射到每个用户进程的小段只读共享代码，供 C 库在用户态查询时钟、生成随机字节和从信号处理函数返回，具体入口见[时钟与共享代码](modules/kernel-time.md)。 |
-| **AIO / SQ / CQ / SQE** | 异步输入输出（Asynchronous I/O）/ 提交队列（Submission Queue）/ 完成队列（Completion Queue）/ 提交队列条目（SQ Entry） | `io_uring` 与原生 AIO 通过用户/内核共享的提交与完成环形缓冲区批量派发并收割异步请求，减少陷入次数。 |
+| **AIO / SQ / CQ / SQE** | 异步输入输出（Asynchronous I/O）/ 提交队列（Submission Queue）/ 完成队列（Completion Queue）/ 提交队列条目（Submission Queue Entry） | `io_uring` 通过共享的提交队列和完成队列传递请求与结果。原生 AIO 通过 `io_submit(ctx, nr, iocbpp)` 提交请求指针数组，内核把结果写入共享完成环。 |
 | **TTY / PTY / RTC** | 电传打字机终端（Teletypewriter）/ 伪终端（Pseudo-Terminal）/ 硬件实时时钟（Real-Time Clock） | TTY/PTY 提供行编辑、回显与会话作业控制；RTC 在断电后依靠电池维持真实墙钟时间。 |
 | **IPC / PMU** | 进程间通信（Inter-Process Communication）/ 性能监控单元（Performance Monitoring Unit） | IPC 包含消息队列、信号量与共享内存；PMU 是处理器内置的硬件事件（周期、退休指令）计数器。 |
 | **eBPF / cBPF / BTF / JIT** | 扩展/经典伯克利包过滤器（Extended/Classic Berkeley Packet Filter）/ BPF 类型格式（BPF Type Format）/ 即时编译（Just-In-Time） | 允许用户将经内核校验的小程序安全载入内核执行报文过滤与事件跟踪；BTF 描述内核数据结构供观测工具自省。 |
