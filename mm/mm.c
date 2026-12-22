@@ -192,6 +192,9 @@ struct kernel_mm_record {
     uint32_t core_remote; /* high bit: dump owner, low bits: remote writers */
     struct kernel_raw_rwlock metadata;
     uint64_t access_pins, write_pins;
+#if BOAROS_MAX_CPUS > 1
+    unsigned revocations; /* Anonymous permission reductions sharing closed admission. */
+#endif
     struct kernel_avl_node *long_pins;
     struct kernel_rwlock operations;
     struct kernel_rwlock vma_lock;
@@ -721,6 +724,9 @@ enum kernel_mm_status kernel_mm_create(
     kernel_raw_rwlock_init(&record->metadata, KERNEL_RAW_RANK_MM);
     mm_operation_locks_init(record);
     kernel_wait_queue_init(&record->range_changed);
+#if BOAROS_MAX_CPUS > 1
+    record->revocations = 0;
+#endif
     record->range_claims = 0;
     kernel_wait_queue_init(&record->pins_changed);
     kernel_wait_queue_init(&record->lazy_drained);
@@ -1975,6 +1981,9 @@ static enum kernel_mm_status mm_fork_impl(
     kernel_raw_rwlock_init(&destination_record->metadata, KERNEL_RAW_RANK_MM);
     mm_operation_locks_init(destination_record);
     kernel_wait_queue_init(&destination_record->range_changed);
+#if BOAROS_MAX_CPUS > 1
+    destination_record->revocations = 0;
+#endif
     destination_record->range_claims = 0;
     kernel_wait_queue_init(&destination_record->pins_changed);
     kernel_wait_queue_init(&destination_record->lazy_drained);
@@ -7578,10 +7587,52 @@ enum kernel_mm_status kernel_mm_munmap(struct kernel_mm *mm, uint64_t address, u
 #endif
 }
 #if BOAROS_MAX_CPUS > 1
-/* Adding anonymous access does not revoke any pin or replace a source.
- * The range claim excludes overlapping edits and fault publication, while
- * unrelated faults keep their shared MM ownership. */
-static enum kernel_mm_status mprotect_addition(struct kernel_mm *mm,uint64_t address,
+/* Only ordinary demand-zero mappings can revoke access this way. Locked
+ * mappings, for example, must serialize with in-progress population. */
+static bool plain_anonymous_range(struct kernel_mm_record *record, uint64_t start, uint64_t end)
+{
+    struct kernel_vma vma;
+    return !record->thp_active && !kernel_vma_set_lookup(record->vmas,start,&vma) &&
+        end<=vma.end && vma.kind==KERNEL_VMA_KIND_ANONYMOUS &&
+        vma.fault_policy==KERNEL_VMA_FAULT_DEMAND_ZERO &&
+        !(vma.flags & ~(KERNEL_VMA_ANON_HISTORY | KERNEL_VMA_RANDOM_READ));
+}
+
+/* Anonymous edits have a range claim until remote invalidation completes.
+ * Disjoint revocations may share closed pin admission when the MM has no
+ * outstanding pins. Any existing holder requires the normal drain path. */
+static bool join_revocations(struct kernel_mm_record *record)
+{
+    KERNEL_RAW_WRITE_SCOPE(guard,&record->metadata);
+    if (!record->revocations) {
+        if (pin_state_read(&record->access_pins) || pin_state_read(&record->write_pins))
+            return false;
+        pin_admission_close(record,0);
+    }
+    record->revocations++;
+    return true;
+}
+
+static void leave_revocations(struct kernel_mm_record *record)
+{
+    KERNEL_RAW_WRITE_SCOPE(guard,&record->metadata);
+    if (--record->revocations) return;
+    pin_admission_open(record);
+    if (!kernel_wait_queue_registrations(&record->pins_changed)) return;
+    kernel_raw_lock_release(&guard);
+    wake_pin_waiters(record);
+}
+
+static bool can_protect_anonymous(struct kernel_mm_record *record, uint64_t start,
+    uint64_t end, uint32_t permissions, int *unchanged, bool *revoke)
+{
+    *revoke=!kernel_vma_set_permission_addition(record->vmas,start,end,permissions,unchanged);
+    if (!*revoke) return true;
+    *unchanged=0;
+    return plain_anonymous_range(record,start,end);
+}
+
+static enum kernel_mm_status mprotect_anonymous(struct kernel_mm *mm,uint64_t address,
     uint64_t length,uint32_t permissions,int *handled)
 {
     struct mm_operation operation __attribute__((cleanup(mm_operation_end)))={.shared=1,.mm=mm};
@@ -7594,7 +7645,8 @@ static enum kernel_mm_status mprotect_addition(struct kernel_mm *mm,uint64_t add
     int unchanged;
     KERNEL_LOCK_SCOPE(vma);
     kernel_rwlock_read(&record->vma_lock,&vma);
-    if (!kernel_vma_set_permission_addition(record->vmas,address,end,permissions,&unchanged))
+    bool revoke;
+    if (!can_protect_anonymous(record,address,end,permissions,&unchanged,&revoke))
         return KERNEL_MM_STATUS_OK;
     if (unchanged) { *handled=1;return KERNEL_MM_STATUS_OK; }
 
@@ -7610,7 +7662,7 @@ static enum kernel_mm_status mprotect_addition(struct kernel_mm *mm,uint64_t add
         if (status) { *handled=1;return status; }
         kernel_rwlock_write(&record->vma_lock,&vma);
         if (kernel_vma_set_generation(record->vmas)!=generation &&
-            !kernel_vma_set_permission_addition(record->vmas,address,end,permissions,&unchanged))
+            !can_protect_anonymous(record,address,end,permissions,&unchanged,&revoke))
             return KERNEL_MM_STATUS_OK;
     }
     *handled=1;
@@ -7624,12 +7676,16 @@ static enum kernel_mm_status mprotect_addition(struct kernel_mm *mm,uint64_t add
         *handled=0;
         return KERNEL_MM_STATUS_OK;
     }
-    if (edit.set && kernel_vma_set_commit_edit(record->vmas,&edit)) __builtin_trap();
-    kernel_lock_release(&vma);
-    if (edit.set) {
-        enum kernel_mm_status published=protect_vma_pages(record,&edit);
-        if (published) return published;
+    if (!edit.set) return status;
+    if (revoke && !join_revocations(record)) {
+        *handled=0;
+        return KERNEL_MM_STATUS_OK;
     }
+    if (kernel_vma_set_commit_edit(record->vmas,&edit)) __builtin_trap();
+    kernel_lock_release(&vma);
+    enum kernel_mm_status published=protect_vma_pages(record,&edit);
+    if (revoke) leave_revocations(record);
+    if (published) return published;
     return status;
 }
 #endif
@@ -7685,7 +7741,7 @@ enum kernel_mm_status kernel_mm_mprotect_personality(struct kernel_mm *mm,
 #if BOAROS_MAX_CPUS > 1
     if (!read_implies_exec || !(permissions & KERNEL_MM_READ) || (permissions & KERNEL_MM_EXECUTE)) {
         int handled=0;
-        enum kernel_mm_status status=mprotect_addition(mm,address,aligned_length,normalized,&handled);
+        enum kernel_mm_status status=mprotect_anonymous(mm,address,aligned_length,normalized,&handled);
         if (handled) return status;
     }
 #endif
@@ -9437,8 +9493,10 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
             if (shared || !write ||
                 !fault_cow_source(record,address,&leaf,force,&cookie,&old))
                 return KERNEL_MM_STATUS_ADDRESS_SPACE;
-            uint32_t references=physical_page_cow_borrow(allocator,old);
-            if (references == 1) {
+            /* The MM itself pins the immutable zero template. Only a real
+             * copy source needs a transient reference while metadata is open. */
+            bool template_page=old==__atomic_load_n(&record->anonymous_zero_page,__ATOMIC_RELAXED);
+            if (!template_page && physical_page_cow_borrow(allocator,old)==1) {
                 if (arch_mmu_user_cow_upgrade(&record->space,cow_slot,cookie,
                     backend_permissions_from_mm(vma->permissions)) != ARCH_MMU_STATUS_OK)
                     __builtin_trap();
@@ -9475,8 +9533,7 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
                 return KERNEL_MM_STATUS_OK;
             }
             /* COW旧页为只读快照；实际引用覆盖解锁后的复制和竞争者提交。 */
-            if (old != __atomic_load_n(&record->anonymous_zero_page, __ATOMIC_RELAXED) &&
-                physical_page_map_owned(allocator, old, &old_pointer) != PHYSICAL_PAGE_STATUS_OK) {
+            if (!template_page && physical_page_map_owned(allocator, old, &old_pointer) != PHYSICAL_PAGE_STATUS_OK) {
                 physical_page_release(allocator, old);
                 return KERNEL_MM_STATUS_PAGE_ACCESS;
             }
@@ -9522,8 +9579,8 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
         source_owner = vma->backing_owner;
         if (!source_owner || __atomic_fetch_add(&source_owner->faults, 1, __ATOMIC_RELAXED) == UINT32_MAX) __builtin_trap();
     }
-    /* The source COW reference covers the copy; a nonblocking allocation
-     * keeps the original gate on the single-core anonymous path. */
+    /* A copy source remains pinned. A nonblocking allocation can retain
+     * the original gate on the single-core anonymous path. */
 #if BOAROS_MAX_CPUS > 1
     int keep_gate = operation->shared;
 #else
@@ -9599,7 +9656,7 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
 #if BOAROS_USER_SMP
             /* The per-CPU spare already owns base pages. A miss still takes
              * the ordinary allocator path, and a charge failure stays final. */
-            bool spare = cookie && old_pointer && vma->kind == KERNEL_VMA_KIND_ANONYMOUS;
+            bool spare = cookie && vma->kind == KERNEL_VMA_KIND_ANONYMOUS;
 #if defined(__riscv) || defined(BOAROS_ARCH_LOONGARCH)
             spare |= track_anonymous && !zero_alias;
 #endif
@@ -9794,11 +9851,10 @@ prepare_memory_tables:
 memory_tables_changed:
 #if defined(BOAROS_ARCH_AARCH64) || defined(BOAROS_ARCH_LOONGARCH)
     if (cow_synchronized) {
-        /* The existing anonymous leaf needed no tables or backing object.
-         * Invalidation has completed, so return its detached mapping owner
-         * and the copy-source reference together, outside metadata. */
+        /* The detached leaf always owns a reference. A copied page also
+         * has a source borrow, while the zero template stays with the MM. */
         uint64_t references[2] = {old, old};
-        physical_page_release_batch(allocator, references, 2);
+        physical_page_release_batch(allocator, references, old_pointer ? 2 : 1);
         return KERNEL_MM_STATUS_OK;
     }
 #endif
@@ -9821,7 +9877,7 @@ memory_tables_changed:
                     (vma->permissions&KERNEL_MM_EXECUTE)!=0);
             }
         }
-        if (cookie) kernel_mm_retirement_add(&batch, old, 0);
+        if (cookie && old_pointer) kernel_mm_retirement_add(&batch, old, 0);
         /* Without Svvptc a new non-leaf needs full walk-cache invalidation;
          * replaced COW owners always remain until actual sync completes. */
         int nonleaf = missing != 0;
@@ -9864,7 +9920,7 @@ memory_tables_changed:
     if (object) kernel_memory_object_release(&object);
     if (source_owner && !__atomic_fetch_sub(&source_owner->faults, 1, __ATOMIC_RELEASE)) __builtin_trap();
     for (unsigned i = 0; i < 2; i++) if (prepared.tables[i] != KERNEL_MM_NO_PAGE) physical_page_release(allocator, prepared.tables[i]);
-    if (cookie && status != KERNEL_MM_STATUS_OK) physical_page_release(allocator, old);
+    if (cookie && old_pointer && status != KERNEL_MM_STATUS_OK) physical_page_release(allocator, old);
     return status;
 }
 
@@ -12023,6 +12079,24 @@ int kernel_mm_madvise(struct kernel_mm *mm, uint64_t address, uint64_t length, i
     uint64_t end = address + rounded;
     if (populate) return kernel_mm_populate(mm,address,end,
         advice==KERNEL_MM_ADVICE_POPULATE_WRITE ? KERNEL_MM_WRITE : KERNEL_MM_READ);
+#if BOAROS_MAX_CPUS > 1
+    /* Discard leaves the VMA intact. Claim the range while the descriptor
+     * is stable and keep it until every stale translation is gone. */
+    if (advice==KERNEL_MM_ADVICE_DONTNEED && kernel_cpu_get_boot_count()>1 &&
+        address>=BOAROS_PAGE_SIZE && end<=ARCH_MMU_USER_LIMIT) {
+        struct mm_operation discard __attribute__((cleanup(mm_operation_end)))={.shared=1};
+        if (mm_operation_begin(mm,&discard)) return -KERNEL_EAGAIN;
+        struct kernel_mm_record *r=discard.record;
+        KERNEL_LOCK_SCOPE(area);
+        kernel_rwlock_read(&r->vma_lock,&area);
+        if (plain_anonymous_range(r,address,end) &&
+            mm_range_claim_try_acquire(r,&discard.claim,address,end)) {
+            discard.range_claimed=1;
+            kernel_lock_release(&area);
+            return unmap_space_range_mode(r,address,end,0) ? -KERNEL_ENOMEM : 0;
+        }
+    }
+#endif
     struct mm_operation operation __attribute__((cleanup(mm_operation_end))) = {0};
     if (mm_operation_begin(mm, &operation)) return -KERNEL_EAGAIN;
     struct kernel_mm_record *record = operation.record;

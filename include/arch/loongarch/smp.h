@@ -11,6 +11,7 @@
 void la_smp_discover(const void *dtb);
 void la_smp_start(uint32_t frequency);
 void la_smp_handle_ipi(void);
+void la_smp_poll_fences(void);
 void la_smp_timer_seen(void);
 void la_smp_idle(void);
 void la_smp_stop(void);

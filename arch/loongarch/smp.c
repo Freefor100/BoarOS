@@ -25,13 +25,13 @@ static uint32_t frequency;
 void la_secondary_entry(void);
 void la_trap_initialize(void);
 /* Each sender owns one payload until every named receiver releases its bit.
- * The short lock protects snapshots and acknowledgements, never a TLB flush. */
+ * The sender cannot reuse it while a receiver still owns a pending bit.
+ * Each inbox publication releases the immutable payload to that CPU. */
 static struct tlb_request {
-    struct kernel_raw_lock lock;
     uint64_t generation,address,size;
-    unsigned instructions,targets,pending;
+    unsigned instructions,pending;
     const void *borrowed_record;
-} fences[BOAROS_MAX_CPUS];
+} __attribute__((aligned(64))) fences[BOAROS_MAX_CPUS];
 /* Publish a sender bit to the actual receiver before requesting its IPI.
  * The bit selects an existing payload; its pending bit still owns lifetime. */
 static struct tlb_inbox {
@@ -119,18 +119,13 @@ static void consume_fences(struct kernel_cpu *cpu)
             failure("ordinary IPI scanned fence",cpu->hardware_id);
 #endif
         struct tlb_request *r=&fences[i];
-        uint64_t generation,address,size;unsigned instructions;
-        const void *borrowed_record;
-        {
-            KERNEL_RAW_SCOPE(guard,&r->lock);
-            if(!(__atomic_load_n(&r->pending,__ATOMIC_RELAXED)&bit) || !(r->targets&bit))__builtin_trap();
-            generation=r->generation;address=r->address;size=r->size;instructions=r->instructions;
-            borrowed_record=r->borrowed_record;
-        }
+        /* Only an acquired source bit selects a request. A delayed hardware
+         * interrupt without a publication cannot acknowledge any request. */
+        const void *borrowed_record=r->borrowed_record;
         if (borrowed_record) kernel_mm_drop_borrowed_context(borrowed_record);
         else {
-            la_mmu_flush_range(address,size);
-            if(instructions)arch_mmu_sync_instructions();
+            la_mmu_flush_range(r->address,r->size);
+            if(r->instructions)arch_mmu_sync_instructions();
         }
 #if BOAROS_LA_SMP_TEST == 4
         if(cpu->logical_id==topology.count-1)continue;
@@ -144,15 +139,18 @@ static void consume_fences(struct kernel_cpu *cpu)
             continue;
         }
 #endif
-        {
-            KERNEL_RAW_SCOPE(guard,&r->lock);
-            /* This bit keeps the payload alive across the unlocked flush. A
-             * delayed IPI may inspect a new generation but cannot ack the old one. */
-            unsigned pending=__atomic_load_n(&r->pending,__ATOMIC_RELAXED);
-            if(r->generation!=generation || !(r->targets&bit) || !(pending&bit))__builtin_trap();
-            __atomic_store_n(&r->pending,pending&~bit,__ATOMIC_RELEASE);
-        }
+        /* Complete the invalidation before the sender can retire its pages. */
+        if (!(__atomic_fetch_and(&r->pending,~bit,__ATOMIC_ACQ_REL)&bit)) __builtin_trap();
     }
+}
+/* A syscall waiting for a sleepable lock may have interrupts masked.
+ * Service the translation request without acknowledging other IPI causes.
+ * The normal interrupt handler can clear the hardware notification later. */
+void la_smp_poll_fences(void)
+{
+    struct kernel_cpu *cpu=kernel_cpu_current();
+    __atomic_fetch_and(&cpu->events,~LA_IPI_TLB,__ATOMIC_ACQ_REL);
+    consume_fences(cpu);
 }
 static void consume(int interrupt)
 {
@@ -249,7 +247,6 @@ void la_smp_start(uint32_t hz)
 {
     if(!topology.count || cpus[0] || !hz)failure("start input",0);
     frequency=hz;cpus[0]=kernel_cpu_current();cpus[0]->logical_id=0;cpus[0]->state=KERNEL_CPU_ONLINE;
-    for(unsigned i=0;i<topology.count;i++)kernel_raw_lock_init(&fences[i].lock,KERNEL_RAW_RANK_MM);
     la_iocsr_write(0x100c,UINT32_MAX);la_iocsr_write(0x1004,UINT32_MAX);
     uint64_t ipi=1U<<12;__asm__ volatile("csrxchg %0,%1,4":"+r"(ipi):"r"(ipi):"memory");
     for(unsigned i=1;i<topology.count;i++) {
@@ -326,13 +323,11 @@ static void sync_targets(uint32_t targets,uint64_t address,uint64_t size,int ins
         for(unsigned i=0;i<topology.count;i++)if((remote&(1U<<i)) && !kernel_cpu_online(cpus[i]))
             failure("inactive TLB target",cpus[i]->hardware_id);
         struct tlb_request *r=&fences[cpu->logical_id];
-        {
-            KERNEL_RAW_SCOPE(guard,&r->lock);
-            if(r->pending || r->generation==UINT64_MAX)__builtin_trap();
-            r->address=address;r->size=size;r->instructions=instructions;r->targets=remote;r->generation++;
-            r->borrowed_record=borrowed_record;
-            __atomic_store_n(&r->pending,remote,__ATOMIC_RELEASE);
-        }
+        if(__atomic_load_n(&r->pending,__ATOMIC_ACQUIRE) || r->generation==UINT64_MAX)
+            __builtin_trap();
+        r->address=address;r->size=size;r->instructions=instructions;r->generation++;
+        r->borrowed_record=borrowed_record;
+        __atomic_store_n(&r->pending,remote,__ATOMIC_RELEASE);
         /* IRQ-masked peers can service the request even before its IPI is sent. */
         for(unsigned i=0;i<topology.count;i++)if(remote&(1U<<i))
             __atomic_fetch_or(&incoming_fences[i].sources,1U<<cpu->logical_id,__ATOMIC_RELEASE);
@@ -356,7 +351,10 @@ static void sync_targets(uint32_t targets,uint64_t address,uint64_t size,int ins
         }
         uint64_t end=arch_time_read()+(uint64_t)frequency*5;
         while(__atomic_load_n(&r->pending,__ATOMIC_ACQUIRE)) {
-            consume(0);
+            /* Only touch the I/O registers for pending notifications.
+             * A peer may have published its fence before sending the IPI. */
+            if (__atomic_load_n(&cpu->events, __ATOMIC_ACQUIRE)) consume(0);
+            else consume_fences(cpu);
 #if BOAROS_LA_SMP_TEST == 1
             if(!cpu->logical_id && (phase==2 || phase==3) &&
                 __atomic_load_n(&held_target,__ATOMIC_ACQUIRE) &&
