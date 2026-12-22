@@ -233,7 +233,7 @@ struct kernel_socket {
     uint32_t retired_info_ms;
     uint8_t nodelay, cork;
 #if BOAROS_USER_SMP
-    uint8_t tcp_unstarted, pending_handoff;
+    uint8_t tcp_unstarted, pending_handoff, tcp_before_write;
 #endif
     uint8_t broadcast, ipv4_ttl, multicast_ttl, oobinline, dont_route;
     uint8_t ipv4_multicast_loop, ipv4_multicast_all, ipv4_control, ipv4_hdrincl, ipv4_mtu_discover;
@@ -3197,7 +3197,10 @@ static struct tcp_pcb *tcp_reclaim_remote_timewait(void)
             if (pass && !(busy & (1U<<cpu))) continue;
             struct socket_tcp_owner *owner=tcp_owner_at(cpu);
             if (!__atomic_load_n(&owner->timewait_count,__ATOMIC_RELAXED)) continue;
-            if (!ip && !(ip=boaros_lwip_ip_drop_current())) return 0;
+            if (!ip && !(ip=boaros_lwip_ip_drop_current())) {
+                struct kernel_lock_guard *outer=kernel_io_context_current()->locks;
+                if (!outer || outer->lock!=&protocol_mutex.lock) return 0;
+            }
             struct kernel_socket_protocol_scope scope;
             if (!tcp_owner_lock(&scope,owner,!pass)) {
                 busy |= 1U<<cpu;
@@ -3342,7 +3345,6 @@ static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protoco
     uint32_t hash=tcp_pcb_hash(pcb);
     unsigned peers;
     unsigned cpu=tcp_pick_owner(pcb,count,hash,&peers);
-    bool opening=pcb->state==SYN_SENT;
     struct socket_tcp_owner *owner=tcp_owner_at(cpu);
     boaros_lwip_ip_unlock(&scope->ip_guard);
     struct kernel_lock_guard guard={0};
@@ -3375,7 +3377,7 @@ static int tcp_promote(struct kernel_socket *socket,struct kernel_socket_protoco
         tcp_publish_owner(socket,owner,hash,rearm);
     }
     kernel_lock_release(&guard);
-    if (!opening || !moved) boaros_lwip_ip_lock(&scope->ip_guard);
+    if (!moved) boaros_lwip_ip_lock(&scope->ip_guard);
     return moved;
 }
 #endif
@@ -4222,6 +4224,10 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
         if (pcb != 0) tcp_abort(pcb);
         return ERR_ABRT;
     }
+#if BOAROS_USER_SMP
+    struct kernel_lock_guard *ip __attribute__((cleanup(boaros_lwip_ip_restore))) =
+        pcb->boaros_path4.generation ? boaros_lwip_ip_drop_current() : NULL;
+#endif
     status = kernel_heap_allocate_zeroed(listener->heap, 1U, sizeof(*child),
                                          (void **)&child);
     if (status == KERNEL_HEAP_STATUS_EMPTY) {
@@ -4281,6 +4287,9 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     pcb->boaros_cork = child->cork;
     child->connected = 1U;
     child->tcp_loopback=pcb->boaros_loopback;
+#if BOAROS_USER_SMP
+    child->tcp_before_write=boaros_lwip_parallel_enabled();
+#endif
     address_export(child, &pcb->local_ip, pcb->local_port, &child->saved_local);
     address_export(child, &pcb->remote_ip, pcb->remote_port, &child->saved_peer);
     kernel_wait_queue_init(&child->wait);kernel_wait_queue_init(&child->async_events);
@@ -8328,6 +8337,15 @@ static int stream_copy_owned(struct kernel_socket_write_request *request,
     int result;
     { KERNEL_IRQ_LOCK_SCOPE(endpoint,socket_endpoint_lock(socket));
       result = tcp_write_state(socket, flags, !request->progressed, request->task);
+#if BOAROS_USER_SMP
+      /* The first sender already holds both the shard and endpoint. Consume
+       * the option here before publishing any data that might need a push. */
+      if (!result && socket->tcp_before_write) {
+          if (socket->nodelay) tcp_nagle_disable(socket->tcp);
+          else tcp_nagle_enable(socket->tcp);
+          __atomic_store_n(&socket->tcp_before_write,0,__ATOMIC_RELAXED);
+      }
+#endif
       if (socket->tx_reserved < (uint64_t)completed_reservations + request->reserved) __builtin_trap();
       uint32_t others = socket->tx_reserved - completed_reservations - request->reserved;
       uint32_t budget = result ? 0 : tcp_protocol_budget(socket);
@@ -9457,11 +9475,13 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
     enum kernel_socket_option option, int value)
 {
 #if BOAROS_USER_SMP
-    /* Before connect there is nothing to flush. The endpoint lock serializes
-     * this policy change with the handoff to connect or listen. */
-    if (option==KERNEL_SOCKET_NODELAY && __atomic_load_n(&socket->tcp_unstarted,__ATOMIC_RELAXED)) {
+    /* Before connect or the accepted child's first send there is no
+     * queued user data. The endpoint lock serializes the policy handoff. */
+    if (option==KERNEL_SOCKET_NODELAY &&
+        (__atomic_load_n(&socket->tcp_unstarted,__ATOMIC_RELAXED) ||
+         __atomic_load_n(&socket->tcp_before_write,__ATOMIC_RELAXED))) {
         SOCKET_ENDPOINT(state,socket);
-        if (__atomic_load_n(&socket->tcp_unstarted,__ATOMIC_RELAXED)) {
+        if (__atomic_load_n(&socket->tcp_unstarted,__ATOMIC_RELAXED) || socket->tcp_before_write) {
             socket->nodelay=value!=0;
             return 0;
         }
@@ -10698,7 +10718,12 @@ static unsigned service_ready_socket(unsigned budget,struct socket_work_queue *q
                 wake_socket(listener);
             }
         }
-        if (moved) return 1;
+        if (moved) {
+            /* Publication and the listener wake need no IP state. Resume
+             * the default worker's IP scope only for subsequent work. */
+            boaros_lwip_ip_lock(&scope->ip_guard);
+            return 1;
+        }
         kernel_irq_lock_acquire(&socket_state_lock,&irq);
         socket->work_flags |= SOCKET_WORK_OUTPUT | SOCKET_WORK_REAP;
     }

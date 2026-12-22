@@ -1349,6 +1349,13 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb,
 #else
     LWIP_UNUSED_ARG(tw_owner);
 #endif
+#if BOAROS_USER_SMP
+    /* Once the SYN has passed IP checks, only the default TCP owner is
+     * needed for the listener, its backlog and the private child. */
+    struct kernel_lock_guard *ip __attribute__((cleanup(boaros_lwip_ip_restore))) =
+        rx->inp->boaros_link_submit && IP_IS_V4(rx->dst) && boaros_lwip_parallel_enabled()
+        ? boaros_lwip_ip_drop_current() : NULL;
+#endif
     npcb = tcp_alloc(pcb->prio);
     /* If a new PCB could not be created (probably due to lack of memory),
        we don't do anything, but rely on the sender will retransmit the
@@ -1415,8 +1422,21 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb,
     npcb->snd_wnd_max = npcb->snd_wnd;
 
 #if TCP_CALCULATE_EFF_SEND_MSS
+#if BOAROS_USER_SMP
+    /* Only the default TCP context owns listeners. Reuse the link snapshot
+     * from a previous SYN reply while the addresses, interface and route
+     * generation match. The transmit path revalidates it before use. */
+    static struct boaros_ipv4_path recent;
+    if (ip && recent.interface==rx->inp && !npcb->netif_idx && !npcb->boaros_netns &&
+        !ip_get_option(npcb,SOF_DONTROUTE) && npcb->boaros_ipv4_mtu_discover==BOAROS_IPV4_PMTUDISC_WANT &&
+        recent.generation && recent.generation==boaros_lwip_ipv4_path_generation() &&
+        ip4_addr_eq(&recent.destination,ip_2_ip4(rx->src)) &&
+        ip4_addr_eq(&recent.source,ip_2_ip4(rx->dst))) npcb->boaros_path4=recent;
+    npcb->mss = boaros_lwip_tcp_handshake_mss(npcb);
+#else
     npcb->mss = tcp_eff_send_mss_netif(npcb->mss,
         boaros_netns_ip_route(npcb->boaros_netns, &npcb->local_ip, &npcb->remote_ip), &npcb->remote_ip);
+#endif
 #endif /* TCP_CALCULATE_EFF_SEND_MSS */
 
     MIB2_STATS_INC(mib2.tcppassiveopens);
@@ -1436,6 +1456,12 @@ tcp_listen_input(struct tcp_input_state *rx, struct tcp_pcb_listen *pcb,
     }
 #ifdef LWIP_HOOK_TCP_OUTPUT_PENDING
     LWIP_HOOK_TCP_OUTPUT_PENDING(npcb);
+#if BOAROS_USER_SMP && TCP_CALCULATE_EFF_SEND_MSS
+    if (ip && !npcb->netif_idx && !npcb->boaros_netns && npcb->boaros_path4.generation &&
+        !ip_get_option(npcb,SOF_DONTROUTE) &&
+        npcb->boaros_ipv4_mtu_discover==BOAROS_IPV4_PMTUDISC_WANT)
+      recent=npcb->boaros_path4;
+#endif
 #else
     tcp_output(npcb);
 #endif

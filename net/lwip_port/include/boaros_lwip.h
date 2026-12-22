@@ -140,6 +140,10 @@ static inline void boaros_lwip_ip_lock(struct kernel_lock_guard *guard)
 {
     if (boaros_lwip_parallel_enabled()) boaros_lwip_ip_lock_shared(guard);
 }
+static inline void boaros_lwip_ip_restore(struct kernel_lock_guard **guard)
+{
+    if (*guard) boaros_lwip_ip_lock(*guard);
+}
 #define BOAROS_LWIP_IP_SCOPE(name) \
     struct kernel_lock_guard name __attribute__((cleanup(kernel_lock_scope_release))) = {0}; \
     boaros_lwip_ip_lock(&name)

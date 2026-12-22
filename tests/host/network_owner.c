@@ -2992,6 +2992,20 @@ static void tcp_shard_local_send(void)
     tcp_drain_local_input(owner);
     CHECK(owner->count==1 && !owner->waiting);
 
+    while (owner->count) tcp_lookup_test_drain(owner);
+    kernel_socket_protocol_leave(&scope);
+    /* The accepted side has only received traffic. Its first write must
+     * consume the latest option before the first segment is queued. */
+    CHECK(server->tcp_before_write && !tcp_nagle_disabled(server->tcp));
+    CHECK(!kernel_socket_set_option(server,KERNEL_SOCKET_NODELAY,1));
+    CHECK(!kernel_socket_set_option(server,KERNEL_SOCKET_NODELAY,0));
+    CHECK(!kernel_socket_set_option(server,KERNEL_SOCKET_NODELAY,1));
+    CHECK(server->nodelay && !tcp_nagle_disabled(server->tcp));
+    CHECK(write_buffer(server,"s",1,0)==1);
+    CHECK(!server->tcp_before_write && tcp_nagle_disabled(server->tcp));
+    CHECK(!kernel_socket_set_option(server,KERNEL_SOCKET_NODELAY,0));
+    CHECK(!tcp_nagle_disabled(server->tcp));
+    CHECK(tcp_owner_lock(&scope,owner,0));
     tcp_abandon(client->tcp,0);
     tcp_abandon(server->tcp,0);
     while (owner->count) tcp_lookup_test_drain(owner);
