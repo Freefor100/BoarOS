@@ -79,7 +79,7 @@ IOzone 和 lmbench 调整了调度或采样参数，复核性能时要保留这�
 
 ### 工具分区提供什么
 
-工具分区（`/boaros-tools`）的所有工具均由仓库 `third_party/sources/` 中的上游源码在构建期交叉静态编译（`libgcc_s.so.1` 取自对应架构交叉工具链，来源清单见[第三方来源与许可](../third-party.md)），并由[单项启动脚本](../../tests/oscomp/ltp-case.sh)按需注入 `PATH`：
+[制盘程序](../../tests/oscomp/local_disks.py)将交叉编译的命令行工具和交叉工具链提供的运行库放入只读分区 `/boaros-tools`。[单项启动脚本](../../tests/oscomp/ltp-case.sh)按需调整命令搜索路径，动态链接程序则通过启动时建立的装载器链接找到对应的运行库。
 
 | 上游组件与版本 | 交付产物 | 服务的官方测试场景 |
 | :--- | :--- | :--- |
@@ -89,6 +89,7 @@ IOzone 和 lmbench 调整了调度或采样参数，复核性能时要保留这�
 | **Binutils 2.43.1、GNU Awk 5.3.1、file 5.45** | `ar`、`nm`、`readelf`、`gawk`、`file` 与魔数库 | `ar01.sh`、`nm01.sh`、`file01.sh` 的归档、符号与格式识别验证 |
 | **Shadow 4.16.0** | `useradd`、`userdel`、`groupdel` | `add_key05` 临时账户创建、密钥环配额验证与清理 |
 | **iproute2 6.1.0** | `ss` | `sendfile01.sh` 经 `NETLINK_SOCK_DIAG` 核对监听套接字与 `/proc/<pid>/fd` |
+| **RISC-V musl 交叉工具链** | `ld-musl-riscv64.so.1` | 为双精度硬浮点程序提供匹配的动态装载器和 C 库，避免[浮点返回值传递错误](../learning/oscomp-test-issues.md#52-缺失工具缺失共享库与精简版-busybox-命令能力不足) |
 | **工具链运行库** | `libgcc_s.so.1` | 补齐发布盘 `/glibc/lib/` 缺省导致的 `pthread_cancel` 栈展开失败 |
 
 <a id="32-最小化临时脚本适配与基于-pidfd-的单项监督器"></a>

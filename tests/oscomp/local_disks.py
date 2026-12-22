@@ -262,6 +262,15 @@ def write_delivery(work, destination, arch, host, target, libgcc_s, fat):
         files['archive-support/' + name] = target / name
     if arch == 'loongarch':
         files['dash'] = target / 'dash'
+    elif arch == 'riscv':
+        gcc = INPUTS['architectures'][arch]['tools_prefix'] + 'gcc'
+        libc = Path(subprocess.check_output([gcc, '-print-file-name=libc.so'], text=True).strip())
+        # RISC-V e_flags encodes the floating-point calling convention in bits 1–2.
+        with libc.open('rb') as stream:
+            header = stream.read(64)
+        if header[:4] != b'\x7fELF' or header[48] & 6 != 4:
+            raise RuntimeError(f'RISC-V musl requires the LP64D runtime: {libc}')
+        files['ld-musl-riscv64.so.1'] = libc
 
     tree = work / 'tools'
     tree.mkdir()

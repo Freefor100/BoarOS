@@ -84,7 +84,10 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn('BOAROS_EVAL_GROUPS=busybox', json.loads(la.read_text())['envp'])
         self.assertIn('BOAROS_LTP_CASE_TIMEOUT=300', json.loads(before)['envp'])
         self.assertIn('BOAROS_LTP_CASE_TIMEOUT=300', json.loads(la.read_text())['envp'])
-        self.assertIn('/lib/ld-linux-riscv64-lp64d.so.1', json.loads(before)['argv'][3])
+        script = json.loads(before)['argv'][3]
+        self.assertIn('/lib/ld-linux-riscv64-lp64d.so.1', script)
+        self.assertIn('ln -s /boaros-tools/ld-musl-riscv64.so.1 /lib/ld-musl-riscv64.so.1', script)
+        self.assertIn('ln -s /musl/lib/libc.so /lib/ld-musl-riscv64-sf.so.1', script)
 
     def test_wrong_architecture_helper_is_rejected_before_output(self):
         result, target = self.generate('loongarch', 243)

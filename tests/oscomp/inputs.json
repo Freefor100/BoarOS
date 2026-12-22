@@ -93,7 +93,7 @@
           "/lib/ld-linux-riscv64-lp64d.so.1"
         ],
         [
-          "/musl/lib/libc.so",
+          "/boaros-tools/ld-musl-riscv64.so.1",
           "/lib/ld-musl-riscv64.so.1"
         ],
         [

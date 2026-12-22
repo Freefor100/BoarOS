@@ -432,6 +432,16 @@ BusyBox 提供了许多基础命令，具体支持哪些选项取决于构建配
    - **共享测试分区 `$LTP_DEV`**。初赛引导配置把辅助盘的第三分区（2 GiB，默认格式为 ext4）交给需要独立测试盘的测例，设置 `LTP_DEV=/dev/vdb3` 和 `LTP_DEV_FS_TYPE=ext4`。测例负责挂载和卸载。收到此分区的释放请求时，`ltp-device.sh` 检查挂载表，确认已经卸载后直接结束释放流程，避免对固定分区执行回环设备解绑。[引导配置](../../tests/oscomp/prepare.py) · [设备释放脚本](../../tests/oscomp/ltp-device.sh)
    - **未注入的缺失工具**：测试盘同时缺少 `quotacheck`（且内核未配置磁盘配额）、`ldd`、`cut` 与 `locale`，依赖这些命令的测例自行检查后以 `TCONF` 退出。
 
+6. **RISC-V 的 musl 浮点返回值为什么会出错**
+
+   发布盘的 `/musl/lib/libc.so` 采用软浮点调用约定，`lftest` 等程序采用双精度硬浮点调用约定。调用约定是应用二进制接口（Application Binary Interface，ABI）的一部分，规定了函数从哪些寄存器接收参数、把结果放到哪里。用 `readelf -h` 查看两份文件的 `Flags` 字段，可以分别看到 `soft-float ABI` 和 `double-float ABI`。
+
+   例如，设置 `LTP_TIMEOUT_MUL=3` 时，测试框架调用 `strtod("3", &end)` 将字符串转换为双精度浮点数。软浮点库把结果放入整数寄存器 `a0`，而硬浮点程序从浮点寄存器 `fa0` 取值。此时 `fa0` 仍保存着先前传入的单精度下限 `0.099`，高 32 位全为 1。测试程序将这 64 位解释为双精度数时，得到的是非数（Not a Number，NaN）。乘以 30 后结果仍是非数，RISC-V 的 `fcvt.wu.s` 指令将它转换为 32 位无符号整数时得到最大值 4,294,967,295。
+
+   用同一份 `lftest` 在 Linux 和 BoarOS 上都能复现异常的 `1193046h 28m 15s`。装载匹配的库后，两边都按 30 秒乘以 3 得到 90 秒。
+
+   初赛启动脚本按程序请求的动态装载器路径选择运行库。`/lib/ld-musl-riscv64.so.1` 指向工具盘中的硬浮点库，`/lib/ld-musl-riscv64-sf.so.1` 继续指向发布盘的软浮点库。可以用 `readelf -l` 查看程序请求的路径。
+
 ### 5.3 内核配置查询（`/proc/config.gz`）
 
 启动脚本挂载 `/proc` 后，LTP 可以通过 `zcat /proc/config.gz` 查看这份内核的构建配置。以 [`userns02`](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/ltp-full-20240524/testcases/kernel/containers/userns/userns02.c) 为例，`CONFIG_USER_NS=y` 是进入测试的前提。父进程创建处于新用户命名空间的子进程，写入用户和组编号映射，再通知子进程继续执行。子进程分别检查 `geteuid()` 和 `getegid()` 是否返回 100。[进程文件系统](../modules/procfs.md)
