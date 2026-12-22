@@ -386,6 +386,9 @@ int jbd_trans_set_block_dirty_range(struct jbd_trans *trans,
  * reserves standalone credits; a serial writer reserves its bound group's
  * delta. Failure or a lost group requires abort before preparing again. */
 int jbd_trans_prepare_operation(struct jbd_trans *trans);
+/* The grouped caller consumes *held with ext4_fs_state_unlock after
+ * acceptance. No state guard crosses an allocation or an ordered flush. */
+int jbd_trans_prepare_accept(struct jbd_trans *trans, struct ext4_fs **held);
 int jbd_journal_accept(struct jbd_journal *journal, struct jbd_trans *operation,
 	uint64_t now_ns);
 /* Caller-owned until the outer transaction finishes. No buffer pointer

@@ -616,6 +616,42 @@ static void *parallel_fault(void *argument)
     __atomic_store_n(&done[id], 1, __ATOMIC_RELEASE);
     return 0;
 }
+static void *parallel_revoke(void *argument)
+{
+    unsigned id = (unsigned)(uintptr_t)argument;
+    mm_test_attach(id); mm_test_context = context;
+    assert(!kernel_mm_mprotect(&mm[id], parallel_address[id], BOAROS_PAGE_SIZE, KERNEL_MM_READ));
+    __atomic_store_n(&done[id], 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* The first publisher still owns its invalidation. The second must be able
+ * to finish independently without reopening pin admission for the first. */
+static void parallel_revocation(void)
+{
+    pthread_t one, two;
+    done[1] = done[2] = fence_entered = fence_release = 0;
+    hold_fence = 1;
+    assert(!pthread_create(&one, 0, parallel_revoke, (void *)(uintptr_t)1));
+    while (!__atomic_load_n(&fence_entered, __ATOMIC_ACQUIRE)) sched_yield();
+    park_before[2] = mm_test_parked(2);
+    assert(!pthread_create(&two, 0, parallel_revoke, (void *)(uintptr_t)2));
+    while (!__atomic_load_n(&done[2], __ATOMIC_ACQUIRE) &&
+           mm_test_parked(2) == park_before[2]) sched_yield();
+    assert(__atomic_load_n(&done[2], __ATOMIC_ACQUIRE) && !done[1]);
+    struct kernel_mm_user_pin pin = {0};
+    assert(kernel_mm_try_pin_user_page(&mm[0], parallel_address[1], KERNEL_MM_READ, &pin)
+           == KERNEL_MM_STATUS_CONFLICT);
+    __atomic_store_n(&fence_release, 1, __ATOMIC_RELEASE);
+    assert(!pthread_join(one, 0) && !pthread_join(two, 0));
+    hold_fence = 0;
+    for (unsigned i = 1; i <= 2; i++) {
+        assert(!kernel_mm_try_pin_user_page(&mm[0], parallel_address[i], KERNEL_MM_READ, &pin));
+        kernel_mm_unpin_user_page(&pin);
+        assert(kernel_mm_pin_user_page(&mm[0], parallel_address[i], KERNEL_MM_WRITE, &pin)
+               == KERNEL_MM_STATUS_ACCESS);
+    }
+}
 static void parallel_publication(void)
 {
     uint64_t mapped;
@@ -659,6 +695,7 @@ static void parallel_publication(void)
         hold_fence = 0;
         if (cow) { assert(!kernel_mm_release(&child)); child = (struct kernel_mm){0}; }
     }
+    parallel_revocation();
     assert(!kernel_mm_munmap(&mm[0], start, 2 * BOAROS_PAGE_SIZE));
     struct kernel_mm_concurrency_state state;
     kernel_mm_get_concurrency_state(&mm[0], &state);

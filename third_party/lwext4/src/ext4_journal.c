@@ -70,7 +70,7 @@ static struct jbd_state_guard jbd_state_read_enter(const struct jbd_journal *jou
     return (struct jbd_state_guard){fs};
 }
 static void jbd_state_leave(struct jbd_state_guard *guard)
-{ ext4_fs_state_unlock(guard->fs); }
+{ if (guard->fs) ext4_fs_state_unlock(guard->fs); }
 #define JBD_STATE_SCOPE(journal) \
     struct jbd_state_guard state_guard __attribute__((cleanup(jbd_state_leave))) = jbd_state_enter(journal)
 #define JBD_STATE_READ_SCOPE(journal) \
@@ -3546,7 +3546,7 @@ static int jbd_release_ordered_after_flush(struct jbd_trans *trans)
     {
         JBD_STATE_SCOPE(journal);
         trans->ordered_count=0;
-        journal->ordered_release_sequence=trans->sequence;
+        __atomic_store_n(&journal->ordered_release_sequence, trans->sequence, __ATOMIC_RELEASE);
     }
     journal->ordered_released(journal->ordered_release_context);
     return jbd_journal_error(journal);
@@ -3876,6 +3876,12 @@ int jbd_journal_new_trans(struct jbd_journal *journal, struct jbd_trans **out)
 
 int jbd_trans_prepare_operation(struct jbd_trans *trans)
 {
+    return jbd_trans_prepare_accept(trans, NULL);
+}
+
+int jbd_trans_prepare_accept(struct jbd_trans *trans, struct ext4_fs **held)
+{
+    if (held) *held = NULL;
     struct jbd_journal *journal = trans->journal;
     if (jbd_journal_error(journal) || trans->error)
         return jbd_journal_error(journal) ? jbd_journal_error(journal) : trans->error;
@@ -3908,9 +3914,19 @@ int jbd_trans_prepare_operation(struct jbd_trans *trans)
                 checked_ordered=true;
             }
             if (!result && !flush) {
-                TAILQ_FOREACH(jb,&trans->buf_queue,buf_node)
+                bool missing = false;
+                TAILQ_FOREACH(jb,&trans->buf_queue,buf_node) {
                     if (!jb->block_rec) jb->block_rec=jbd_borrow_block_rec(journal,jb->block.lb_id);
+                    if (!jb->block_rec) missing = true;
+                }
                 result=jbd_reserve_logs(trans,serial_writer);
+                /* When all home records are already pinned, acceptance is
+                 * the next state operation. Reuse the reservation guard. */
+                if (!result && held && journal->grouped && !missing) {
+                    *held = state_guard.fs;
+                    state_guard.fs = NULL;
+                    return EOK;
+                }
                 start=journal->start;
             }
         }
@@ -4147,7 +4163,7 @@ int jbd_journal_freeze(struct jbd_journal *journal)
 	journal->running = NULL;
 	TAILQ_INSERT_TAIL(&journal->sealed_queue, trans, trans_node);
 	journal->sealed_count++;
-	journal->sealed_sequence = trans->sequence;
+	__atomic_store_n(&journal->sealed_sequence, trans->sequence, __ATOMIC_RELEASE);
 	journal->alloc_trans_id++;
 	return EOK;
 }
@@ -4315,7 +4331,7 @@ static void jbd_group_release(struct jbd_journal *journal, struct jbd_trans *tra
 static void jbd_checkpoint_retire_state_held(struct jbd_journal *journal)
 {
     struct jbd_trans *last=journal->checkpoint_last;
-    journal->checkpoint_sequence=last->sequence;
+    __atomic_store_n(&journal->checkpoint_sequence, last->sequence, __ATOMIC_RELEASE);
     journal->start=last->start_iblock+last->alloc_blocks;
     wrap(&journal->jbd_fs->sb,journal->start);
     journal->trans_id=last->trans_id+1;
@@ -4372,7 +4388,7 @@ int jbd_journal_retire_stage(struct jbd_journal *journal,
          * released. The completed commit still owns recovery metadata. */
         if (jbd_journal_error(journal)) return jbd_journal_error(journal);
         journal->committed_id=trans->trans_id;
-        journal->durable_sequence=trans->sequence;
+        __atomic_store_n(&journal->durable_sequence, trans->sequence, __ATOMIC_RELEASE);
         jbd_release_committed_file_blocks(journal, trans);
         ext4_fs_retire_inode_goals(journal->jbd_fs->inode_ref.fs,journal->durable_sequence);
         journal->committing=NULL;
@@ -4613,15 +4629,13 @@ int jbd_trans_claim_blocks(struct ext4_block_group_ref *bg,struct ext4_block *bl
     if (!range) { if (fresh) jbd_free(group);return ENOMEM; }
     *length=0; *contended=false;
     int result;
+    /* The private edits already retain the accepted versions they started
+     * from. Take another pair only if a commit has since replaced either. */
+    struct ext4_block_payload *desc_snapshot=descriptor->block.payload;
+    struct ext4_block_payload *bitmap_snapshot=bitmap->block.payload;
+    bool borrowed=false;
     for (;;) {
-        struct ext4_block_payload *desc_snapshot,*bitmap_snapshot;
-        {
-            JBD_STATE_READ_SCOPE(journal);
-            desc_snapshot=descriptor->block.buf->current_payload;
-            bitmap_snapshot=bitmap->block.buf->current_payload;
-            ext4_block_payload_get(desc_snapshot);
-            ext4_block_payload_get(bitmap_snapshot);
-        }
+        struct ext4_block_payload *next_desc=NULL,*next_bitmap=NULL;
         /* Checksum work does not hold STATE. If another operation publishes
          * before this candidate is claimed, retry against its new pair. */
         struct ext4_bgroup *accepted=(void *)((uint8_t *)desc_snapshot->data+offset);
@@ -4635,7 +4649,12 @@ int jbd_trans_claim_blocks(struct ext4_block_group_ref *bg,struct ext4_block *bl
             JBD_STATE_SCOPE(journal);
             changed=descriptor->block.buf->current_payload!=desc_snapshot ||
                 bitmap->block.buf->current_payload!=bitmap_snapshot;
-            if (!changed) {
+            if (changed) {
+                next_desc=descriptor->block.buf->current_payload;
+                next_bitmap=bitmap->block.buf->current_payload;
+                ext4_block_payload_get(next_desc);
+                ext4_block_payload_get(next_bitmap);
+            } else {
                 result=jbd_journal_error(journal);
                 if (!result && !valid) result=EUCLEAN;
                 if (!result && ext4_bg_get_free_blocks_count(accepted,sb)) {
@@ -4670,9 +4689,14 @@ int jbd_trans_claim_blocks(struct ext4_block_group_ref *bg,struct ext4_block *bl
                 }
             }
         }
-        ext4_block_payload_put(bitmap_snapshot);
-        ext4_block_payload_put(desc_snapshot);
+        if (borrowed) {
+            ext4_block_payload_put(bitmap_snapshot);
+            ext4_block_payload_put(desc_snapshot);
+        }
         if (!changed) break;
+        desc_snapshot=next_desc;
+        bitmap_snapshot=next_bitmap;
+        borrowed=true;
     }
     if (range) {
         jbd_free(range);

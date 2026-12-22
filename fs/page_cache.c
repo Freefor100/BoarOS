@@ -1500,12 +1500,16 @@ static void dirty_mark(struct kernel_page_cache_entry *entry, size_t begin, size
 {
     dirty_mark_entry(entry, begin, end, true);
 }
-static void dirty_clear(struct kernel_page_cache_entry *entry)
+static inline void dirty_uncharge(struct kernel_page_cache_record *r,
+    const struct kernel_vfs_node *node, size_t pages)
 {
-    if (!entry->dirty_indexed) {
-        if (entry->dirty_end) __builtin_trap();
-        return;
-    }
+    struct kernel_writeback_domain *domain=node->instance->writeback.domain;
+    if (domain) domain_charge(&domain->dirty_bytes,pages * BOAROS_PAGE_SIZE,0);
+    if (r->group) __atomic_fetch_sub(&r->group->dirty,pages,__ATOMIC_RELAXED);
+}
+
+static void dirty_remove_indexed(struct kernel_page_cache_entry *entry)
+{
     struct kernel_page_cache_record *r=entry->cache->record;
     struct kernel_page_cache_dirty *dirty=kernel_vfs_node_dirty_pages(entry->node);
 #if BOAROS_MAX_CPUS > 1
@@ -1523,9 +1527,6 @@ static void dirty_clear(struct kernel_page_cache_entry *entry)
         if (r->started && !r->stopping) cache_wake(&r->work);
     }
 #endif
-    struct kernel_writeback_domain *domain=entry->node->instance->writeback.domain;
-    if (domain) domain_charge(&domain->dirty_bytes,BOAROS_PAGE_SIZE,0);
-    if (r->group) __atomic_fetch_sub(&r->group->dirty,1,__ATOMIC_RELAXED);
     if (!dirty->count) {
         if (!RB_EMPTY(&dirty->tree)) __builtin_trap();
         if (r->dirty_cursor==dirty) {r->dirty_cursor=dirty->queue_next;r->dirty_scan_index=0;}
@@ -1536,11 +1537,22 @@ static void dirty_clear(struct kernel_page_cache_entry *entry)
         dirty->queue_next=dirty->queue_previous=NULL;
     }
     entry->dirty_begin=entry->dirty_end=0;
-    publish_cache_page_state(entry);
 #if BOAROS_PAGE_CACHE_DIRTY_BLOCKS
     entry->dirty_blocks=0;
 #endif
 }
+
+static void dirty_clear(struct kernel_page_cache_entry *entry)
+{
+    if (!entry->dirty_indexed) {
+        if (entry->dirty_end) __builtin_trap();
+        return;
+    }
+    dirty_remove_indexed(entry);
+    dirty_uncharge(entry->cache->record,entry->node,1);
+    publish_cache_page_state(entry);
+}
+
 static void dirty_round_begin(struct kernel_page_cache_record *r)
 {
     if (r->dirty_cursor && r->dirty_remaining) return;
@@ -3296,27 +3308,34 @@ static void readahead_remove(struct kernel_page_cache_record *r, struct readahea
 
 /* Queue slots own one node pin. Callers only mark cancellation; the CPU0
  * worker clears the slot under cache protection and releases its pin outside. */
+/* The queue lock serializes cancellation with worker selection. Active
+ * jobs check their own cancellation bit. Only a queued job can give a
+ * sleeping worker something to retire. */
+static void cancel_readahead_locked(struct kernel_page_cache_record *r,
+    const struct kernel_vfs_node *node,uint64_t cookie)
+{
+    bool pending=false;
+    for (uint32_t mask=r->readahead_occupied; mask; mask&=mask-1) {
+        struct readahead_job *job=&r->readahead_jobs[kernel_first_set_u64(mask)];
+        if ((node && job->node!=node) || (cookie && job->cookie!=cookie) ||
+            readahead_job_cancelled(job)) continue;
+        readahead_mark_cancelled(job);
+        if (!job->active) pending=true;
+    }
+    if (pending && r->readahead_started) cache_wake(&r->readahead_work);
+}
+
 static void readahead_cancel_node(struct kernel_page_cache *cache, struct kernel_vfs_node *node)
 {
     READAHEAD_SCOPE(cancel, cache);
-    struct kernel_page_cache_record *r = cache->record;
-    for (uint32_t mask=r->readahead_occupied; mask; mask&=mask-1) {
-        struct readahead_job *job=&r->readahead_jobs[kernel_first_set_u64(mask)];
-        if (!node || job->node==node) readahead_mark_cancelled(job);
-    }
-    if (r->readahead_started) cache_wake(&r->readahead_work);
+    cancel_readahead_locked(cache->record,node,0);
 }
 
 void kernel_page_cache_cancel_readahead(struct kernel_page_cache *cache, uint64_t cookie)
 {
     if (!cache_live(cache) || !cookie) return;
     READAHEAD_SCOPE(cancel, cache);
-    struct kernel_page_cache_record *r = cache->record;
-    for (uint32_t mask=r->readahead_occupied; mask; mask&=mask-1) {
-        struct readahead_job *job=&r->readahead_jobs[kernel_first_set_u64(mask)];
-        if (job->cookie==cookie) readahead_mark_cancelled(job);
-    }
-    if (r->readahead_started) cache_wake(&r->readahead_work);
+    cancel_readahead_locked(cache->record,NULL,cookie);
 }
 
 static unsigned readahead_resident_prefix(struct kernel_vfs_node *node,uint64_t first,unsigned pages)
@@ -3342,11 +3361,7 @@ static struct kernel_page_cache_prediction publish_readahead_locked(struct kerne
     if (nonblocking && r->readahead_pending==r->readahead_slots) return none;
     uint64_t size=kernel_vfs_node_size(node);
     if (!r->readahead_started || r->stopping || physical_page_available(cache->allocator)<=r->low) {
-        for (uint32_t mask=cookie?r->readahead_occupied:0; mask; mask&=mask-1) {
-            struct readahead_job *job=&r->readahead_jobs[kernel_first_set_u64(mask)];
-            if (job->cookie==cookie) readahead_mark_cancelled(job);
-        }
-        if (cookie && r->readahead_started) cache_wake(&r->readahead_work);
+        if (cookie) cancel_readahead_locked(r,NULL,cookie);
         return none;
     }
     /* A successor at EOF has no pages. Earlier queued windows still own
@@ -5901,9 +5916,9 @@ static __attribute__((noinline)) unsigned copy_cached_user_ready(
 }
 #endif
 
-/* The VFS write-operation owner fixes the append position. The candidates
- * remain private through allocation, user access and the final index check. */
-static __attribute__((noinline)) size_t copy_cached_append_batch(
+/* Full pages need no old data. The write-operation owner keeps EOF fixed;
+ * extending across a partial last page still requires resize preparation. */
+static __attribute__((noinline)) size_t copy_uncached_write_batch(
     struct kernel_page_cache *cache, struct kernel_vfs_node *node, uint64_t offset,
     struct kernel_vfs_write_source *source, size_t limit,
     struct file_write_reservation *ticket)
@@ -5988,7 +6003,8 @@ static __attribute__((noinline)) size_t copy_cached_append_batch(
     if (complete) {
         KERNEL_LOCK_SCOPE(io);
         kernel_vfs_node_lock(node, &io, 1);
-        if (kernel_vfs_node_size(node) == offset) {
+        uint64_t eof = kernel_vfs_node_size(node);
+        if (offset == eof || (ticket->owner && !(eof & BOAROS_PAGE_MASK))) {
             {
                 CACHE_SCOPE(guard, cache);
                 {
@@ -6904,8 +6920,9 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
 #if BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1
         if (batch_write && ready >= 2 * BOAROS_PAGE_SIZE) {
             size_t copied = 0;
-            if (offset == kernel_vfs_node_size(node))
-                copied = copy_cached_append_batch(cache, node, offset, source, ready, ticket);
+            uint64_t eof = kernel_vfs_node_size(node);
+            if (offset == eof || (ticket->owner && !(eof & BOAROS_PAGE_MASK)))
+                copied = copy_uncached_write_batch(cache, node, offset, source, ready, ticket);
             else if (batch_overwrite && !ticket->owner)
                 copied = copy_cached_overwrite_batch(cache, node, offset, source, ready);
             if (copied) {
@@ -8100,7 +8117,7 @@ struct range_writeback {
     struct range_writeback *next;
     struct foreground_writeback window;
     uint64_t first, sequence, next_bypass_page;
-    bool collect;
+    bool collect, promoted;
 };
 
 /* The caller holds cache metadata and either an inode I/O read guard or the
@@ -8111,7 +8128,7 @@ static bool can_writeback_mapped(struct kernel_page_cache_entry *entry, uint64_t
         __atomic_load_n(&entry->writes, __ATOMIC_RELAXED)) return false;
     size_t block = entry->node->instance->writeback_block_size;
     uint64_t start = entry->page_index << BOAROS_PAGE_SHIFT;
-    if (!block || entry->dirty_begin % block || entry->dirty_end % block ||
+    if (!block || start >= limit || entry->dirty_begin % block || entry->dirty_end % block ||
         entry->dirty_end > limit - start) return false;
 #if BOAROS_PAGE_CACHE_DIRTY_BLOCKS
     if (dirty_block_size(entry) &&
@@ -8157,10 +8174,58 @@ static int submit_mapped_writeback(struct kernel_vfs_node *node,
     return result;
 }
 
+/* A successful mapped submission has completed every selected span of
+ * one inode. The I/O reader and the closed write gates still pin these
+ * versions. Publish clean and not-in-writeback together before reopening. */
+static void complete_mapped_batch(struct kernel_page_cache_record *record,
+    struct kernel_page_cache_entry **entries, const struct file_write_span *spans,
+    size_t count, bool keep_borrows)
+{
+    struct kernel_vfs_node *node = entries[0]->node;
+    (void)spans; /* Used only by writeback accounting diagnostics. */
+    size_t cleaned = 0;
+    if (record->writeback_active < count) __builtin_trap();
+    record->writeback_active -= count;
+    for (size_t first = 0; first < count;) {
+        size_t end = first + PHYSICAL_PAGE_REFERENCE_BATCH_MAX;
+        if (end > count) end = count;
+        {
+            CACHE_INDEX_SCOPE(index, node);
+            for (size_t i = first; i < end; i++) {
+                struct kernel_page_cache_entry *entry = entries[i];
+                if (!entry->writeback) __builtin_trap();
+                if (!entry_retired(entry) && entry->dirty_indexed) {
+                    dirty_remove_indexed(entry);
+                    cleaned++;
+                }
+                entry->retry_blocked = 0;
+                entry->writeback_error = 0;
+                entry->writeback = 0;
+                publish_cache_page_state(entry);
+                __atomic_store_n(&entry->writes, 0, __ATOMIC_RELEASE);
+            }
+        }
+        for (size_t i = first; i < end; i++) {
+            struct kernel_page_cache_entry *entry = entries[i];
+            COST_ADD(WRITEBACK_ACCEPTED, spans[i].written);
+            if (__atomic_load_n(&entry->ready.registrations, __ATOMIC_RELAXED))
+                cache_wake(&entry->ready);
+            if (!keep_borrows) entry_return_locked(entry);
+        }
+        first = end;
+    }
+    if (cleaned) dirty_uncharge(record, node, cleaned);
+    if (!keep_borrows) entry_borrows_sub(record, count);
+}
+
 static void finish_mapped_writeback(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry **entries, const struct file_write_span *spans,
     size_t count, int result, bool not_submitted, bool keep_borrows)
 {
+    if (!result) {
+        complete_mapped_batch(cache->record, entries, spans, count, keep_borrows);
+        return;
+    }
     for (size_t i = 0; i < count; i++) {
         struct kernel_page_cache_entry *entry = entries[i];
         entry->retry_blocked = 0;
@@ -8182,12 +8247,14 @@ static size_t select_writeback_window(struct foreground_writeback *request, bool
 {
     struct kernel_page_cache_record *record = request->cache->record;
     struct kernel_page_cache_entry *entry = dirty_at_or_after(request->node, request->cursor);
+    uint64_t limit = *mapped && request->fresh_candidate ?
+        kernel_vfs_node_size(request->node) : request->end;
     size_t count = 0;
     while (entry && entry->page_index <= request->last && count < request->capacity) {
         request->selected[count++] = entry;
         entry_borrow_indexed(entry);
         COST_ADD(WRITEBACK_VISITS,1);
-        if (*mapped && !can_writeback_mapped(entry, request->end)) *mapped = false;
+        if (*mapped && !can_writeback_mapped(entry, limit)) *mapped = false;
         entry = RB_NEXT(kernel_page_cache_dirty_tree,
             &kernel_vfs_node_dirty_pages(request->node)->tree, entry);
     }
@@ -8195,6 +8262,7 @@ static size_t select_writeback_window(struct foreground_writeback *request, bool
         entry_borrows_add(record, count);
         request->cursor = request->selected[count-1]->page_index + 1;
     }
+    if (request->fresh_candidate && count == 1) *mapped = false;
     if (*mapped) close_mapped_writers(record, request->selected, count);
     return count;
 }
@@ -8205,7 +8273,13 @@ static void writeback_window(void *argument)
     struct kernel_page_cache *cache = request->cache;
     size_t count, used;
     KERNEL_LOCK_SCOPE(io);
-    bool mapped = request->mapped_candidate && kernel_vfs_node_writeback_allowed(request->node);
+    /* Growth uses the same stable entries as mapped overwrites. Qualify
+     * them during selection and return the borrows at completion. Only a
+     * device conflict requires dropping the inode and trying again. */
+    const struct kernel_vfs_backend *ops = request->node->instance->ops;
+    bool fresh = request->fresh_candidate && ops->writeback_mapped && ops->wait_writeback;
+    bool mapped = (request->mapped_candidate || fresh) &&
+        kernel_vfs_node_writeback_allowed(request->node);
     if (mapped) kernel_vfs_node_lock(request->node, &io, 0);
     {
         CACHE_SCOPE(guard,cache);
@@ -8218,11 +8292,11 @@ static void writeback_window(void *argument)
     struct file_write_span single_span;
     while (mapped && count) {
         struct file_write_span *spans = request->workspace ? request->workspace->spans : &single_span;
-        result = submit_mapped_writeback(request->node, request->selected, spans, count, false);
+        result = submit_mapped_writeback(request->node, request->selected, spans, count, fresh);
         bool completed_batch = !result;
         {
             CACHE_SCOPE(guard,cache);
-            bool fallback = result == -KERNEL_EOPNOTSUPP;
+            bool fallback = result == -KERNEL_EOPNOTSUPP || (fresh && result == -KERNEL_EAGAIN);
             finish_mapped_writeback(cache, request->selected, spans, count, result, fallback, fallback);
             /* Finish the current batch and qualify the next with one
              * acquisition. Keep the inode borrow bounded to four batches. */
@@ -8235,18 +8309,20 @@ static void writeback_window(void *argument)
         if (completed_batch) group_returned(cache->record->group);
     }
     kernel_lock_scope_release(&io);
-    if (result == -KERNEL_EOPNOTSUPP) {
+    if (result == -KERNEL_EOPNOTSUPP || (fresh && result == -KERNEL_EAGAIN)) {
         size_t limit = count;
         if (request->mapped_candidate && !request->wide_phase) {
             limit = BOAROS_PAGE_CACHE_WRITEBACK_PAGES;
             request->capacity = limit;
         }
         request->mapped_candidate = false;
-        /* A fresh extent can write straight from the selected pages until
-         * device completion. Other extents still use stable snapshots. */
-        if (request->fresh_candidate && count > 1)
-            result = writeback_resident_pages(cache, request->selected, count,
+        if (result == -KERNEL_EAGAIN) {
+            struct file_writeback_wait wait = {.device_phase = true};
+            result = ops->wait_writeback(request->node->instance, &wait);
+            if (result) kernel_vfs_record_writeback_error(request->node, result);
+            else result = writeback_resident_pages(cache, request->selected, count,
                 request->workspace->spans);
+        }
         if (result == -KERNEL_EOPNOTSUPP) {
             result = 0;
             for (size_t first = 0; first < count && !result; first += limit) {
@@ -8268,6 +8344,22 @@ static void writeback_window(void *argument)
 static void cache_yield(void);
 static __attribute__((noinline)) void writeback_mount_pause(void);
 
+#if BOAROS_MAX_CPUS > 1
+enum { SYNC_SCAN_IDLE, SYNC_SCAN_ACTIVE, SYNC_SCAN_WAITING };
+static void wait_range_progress(struct kernel_wait_token *token);
+/* One full-file scan owns the dirty cursor. A waiter selects pages again
+ * after the scan, including any redirtied pages. Metadata sync and error
+ * reporting still belong to each caller. */
+static void finish_sync_scan(struct kernel_page_cache *cache,struct kernel_page_cache_dirty *owner)
+{
+    if (!owner) return;
+    CACHE_SCOPE(guard,cache);
+    unsigned state=owner->sync_active;
+    owner->sync_active=SYNC_SCAN_IDLE;
+    if (state==SYNC_SCAN_WAITING) cache_wake(&cache->record->range_progress);
+}
+#endif
+
 int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node,uint64_t start,uint64_t end,
     const struct kernel_lock_guard *borrowed, bool prefer_mapped_for_sync)
@@ -8287,9 +8379,28 @@ int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
         kernel_page_cache_needs_cpu0(cache);
 #if BOAROS_MAX_CPUS == 1
     bool several_dirty_files;
+#else
+    struct kernel_page_cache_dirty *scan=NULL;
+    /* A caller with an outer lock must never wait for another scan. */
+    bool join=prefer_mapped_for_sync && !start && end==UINT64_MAX &&
+        !dispatch && !borrowed && !kernel_io_context_current()->locks;
+retry_sync:
 #endif
     {
         CACHE_SCOPE(guard,cache);
+#if BOAROS_MAX_CPUS > 1
+        if (join) {
+            struct kernel_page_cache_dirty *pages=kernel_vfs_node_dirty_pages(node);
+            if (pages->sync_active) {
+                struct kernel_wait_token token={0};
+                pages->sync_active=SYNC_SCAN_WAITING;
+                if (kernel_wait_prepare(&r->range_progress,0,0,&token)) __builtin_trap();
+                kernel_lock_scope_release(&guard);
+                wait_range_progress(&token);
+                goto retry_sync;
+            }
+        }
+#endif
         struct kernel_page_cache_entry *entry=dirty_at_or_after(node,cursor);
         if (!entry || entry->page_index>last) return 0;
         struct kernel_page_cache_entry *tail=kernel_vfs_node_dirty_pages(node)->tree.last;
@@ -8313,6 +8424,11 @@ int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
         }
 #if BOAROS_MAX_CPUS == 1
         several_dirty_files=r->dirty_head!=r->dirty_tail;
+#else
+        if (join && multiple) {
+            scan=kernel_vfs_node_dirty_pages(node);
+            scan->sync_active=SYNC_SCAN_ACTIVE;
+        }
 #endif
         request_borrow(r);
     }
@@ -8367,6 +8483,9 @@ int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
     if (multiple && !large) {
         lease=foreground_workspace_take(cache);
         if (!lease) {
+#if BOAROS_MAX_CPUS > 1
+            finish_sync_scan(cache,scan);
+#endif
             request_return(r);
             return -KERNEL_ENOMEM;
         }
@@ -8397,6 +8516,9 @@ int kernel_page_cache_writeback_range_borrowing(struct kernel_page_cache *cache,
     if (join_sync) node->instance->ops->sync_file_data(node->instance, false);
     if (lease) foreground_workspace_put(cache,lease);
     if (large) writeback_workspace_release(cache,&work);
+#if BOAROS_MAX_CPUS > 1
+    finish_sync_scan(cache,scan);
+#endif
     request_return(r);
     return request.result;
 }
@@ -8472,8 +8594,14 @@ static size_t writeback_files(struct kernel_page_cache *cache,
         }
         order[j]=i;
     }
-    for (;locked<count;locked++)
-        if (!kernel_vfs_node_try_read(nodes[order[locked]],&guards[locked])) goto Release;
+    for (;locked<count;locked++) {
+        struct kernel_vfs_node *node=nodes[order[locked]];
+        /* Serialize size and delayed-allocation changes for this small set
+         * only. Never wait for a second writer with cache pages borrowed. */
+        if (node->instance->namespace_parallel) {
+            if (!kernel_rwlock_try_write(&node->io_lock,&guards[locked])) goto Release;
+        } else if (!kernel_vfs_node_try_read(node,&guards[locked])) goto Release;
+    }
     capture_writeback(cache,entries,prepared,pages,UINT64_MAX);
     struct file_write_span *spans=work->spans;
     for (size_t i=0;i<pages;i++) {
@@ -8523,7 +8651,8 @@ int kernel_page_cache_writeback_mount(struct kernel_page_cache *cache,
     union foreground_workspace *lease=NULL;
     struct writeback_workspace work;
     bool batch=count>1 && nodes[0]->instance->ops->writeback_files &&
-        !nodes[0]->instance->namespace_parallel && !kernel_page_cache_needs_cpu0(cache);
+        (nodes[0]->instance->ops->file_operation_execution!=KERNEL_VFS_EXECUTION_CPU0 ||
+         !kernel_page_cache_needs_cpu0(cache));
     for (size_t i=0;i<count;) {
         size_t attempted=1;
         if (batch && !lease && count-i>1) {
@@ -8762,8 +8891,10 @@ static void advance_range_request(struct kernel_page_cache *cache,
             pages -= needed;
             picked++;
         }
-        if (picked)
+        if (picked) {
+            record->range_head->promoted=true;
             request->next_bypass_page = request->first + picked * record->writeback_capacity;
+        }
     }
     cache_wake(&record->range_progress);
 }
@@ -9156,23 +9287,43 @@ void kernel_page_cache_resize_finish(struct kernel_page_cache_resize *token,uint
 
 
 
-/* The inode writer excludes new writes and writeback capture. Count only
- * idle dirty entries, which cannot be evicted before the unlink decision.
- * A later background selection rechecks retirement under the inode lock. */
-unsigned kernel_page_cache_unlink_pins(struct kernel_vfs_node *node)
+/* The inode writer excludes new writes and writeback capture. Hold cache
+ * metadata until the caller has compared node references with cache and
+ * timestamp owners. Even clean pages cannot be evicted during this check. */
+unsigned kernel_page_cache_unlink_pins(struct kernel_vfs_node *node, struct kernel_lock_guard *guard)
 {
-    struct kernel_page_cache *cache = node->instance->page_cache;
-    CACHE_SCOPE(guard,cache);
+    kernel_mutex_lock(&node->instance->page_cache->record->metadata,guard);
     CACHE_INDEX_SCOPE(index,node);
     unsigned count = 0;
     struct kernel_page_cache_entry *entry;
     RB_FOREACH(entry,kernel_page_cache_tree,&node->cache_pages) {
-        if (count == BOAROS_PAGE_CACHE_WRITEBACK_PAGES || !entry->dirty_indexed ||
+        if (count == BOAROS_PAGE_CACHE_WRITEBACK_PAGES ||
             entry->writeback || entry_users(entry) || entry->aliases || entry_loading(entry) ||
             __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE)) return 0;
         count++;
     }
     return count;
+}
+
+/* Every entry in the private batch owns one page reference. The caller
+ * has an independent file or dentry pin, so releasing these cache pins
+ * cannot close the backend. */
+static __attribute__((noinline)) void release_detached_pages(struct kernel_page_cache *cache,
+    struct kernel_vfs_node *node, void **retired,unsigned count)
+{
+    enum { reference_batch=PHYSICAL_PAGE_REFERENCE_BATCH_MAX };
+    for (unsigned start=0;start<count;start+=reference_batch) {
+        uint64_t pages[reference_batch];
+        unsigned limit=count-start;
+        if (limit>reference_batch) limit=reference_batch;
+        for (unsigned i=0;i<limit;i++) {
+            const struct kernel_page_cache_entry *entry=retired[start+i];
+            pages[i]=entry->physical_address;
+        }
+        physical_page_release_batch(cache->allocator,pages,limit);
+        kernel_heap_release_small_batch(cache->heap,retired+start,limit);
+    }
+    kernel_vfs_node_release_pinned_refs(node,count);
 }
 
 void kernel_page_cache_truncate(struct kernel_page_cache *cache,
@@ -9181,6 +9332,9 @@ void kernel_page_cache_truncate(struct kernel_page_cache *cache,
     if (cache_live(cache)) readahead_cancel_node(cache, node);
     {
         uint64_t cancelled = 0;
+        void *retired[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+        unsigned count=0;
+        bool drain;
         {
             CACHE_SCOPE(guard,cache);
             uint64_t first=(size>>BOAROS_PAGE_SHIFT)+!!(size&BOAROS_PAGE_MASK);
@@ -9192,11 +9346,21 @@ void kernel_page_cache_truncate(struct kernel_page_cache *cache,
                 if (entry->dirty_indexed) cancelled += BOAROS_PAGE_SIZE;
                 remove_entry(cache,entry);
                 cache_wake(&entry->ready);
+                if (count<PHYSICAL_PAGE_REFERENCE_BATCH_MAX &&
+                    entry->page_references_owned==1 && entry_cleanup_ready(entry)) {
+                    cache->record->cleanup_entries=entry->cleanup_next;
+                    retired[count++]=entry;
+                }
                 entry=next;
             }
+            drain=cache->record->cleanup_entries!=NULL;
         }
         if (cancelled) kernel_task_account_cancelled_write(cancelled);
-        uint64_t released=0; (void)drain_entries(cache,&released);
+        if (count) release_detached_pages(cache,node,retired,count);
+        if (drain) {
+            uint64_t released=0;
+            (void)drain_entries(cache,&released);
+        }
         return;
     }
 }
@@ -9335,20 +9499,7 @@ void kernel_page_cache_dontneed(struct kernel_page_cache *cache,struct kernel_vf
             for (unsigned i=0;i<count;i++) unpublish_retired_entry(cache,retired[i]);
         }
         if (count) {
-            /* All controls are private after unlink. The open file keeps the
-             * inode alive while these page-cache references are returned. */
-            for (unsigned start=0;start<count;start+=reference_batch) {
-                uint64_t pages[reference_batch];
-                unsigned limit=count-start;
-                if (limit>reference_batch) limit=reference_batch;
-                for (unsigned i=0;i<limit;i++) {
-                    const struct kernel_page_cache_entry *entry=retired[start+i];
-                    pages[i]=entry->physical_address;
-                }
-                physical_page_release_batch(cache->allocator,pages,limit);
-                kernel_heap_release_small_batch(cache->heap,retired+start,limit);
-            }
-            kernel_vfs_node_release_pinned_refs(node,count);
+            release_detached_pages(cache,node,retired,count);
             released+=count;
         }
         if (done) break;
@@ -9839,9 +9990,15 @@ static void page_cache_worker(void *argument)
             if (r->range_collect_until && !stopping && !r->requested &&
                 kernel_time_deadline_from_monotonic(r->range_collect_until, &deadline) != KERNEL_TIME_STATUS_OK)
                 r->range_collect_until = deadline = 0;
-            if (r->range_head && !deadline && (prefer_range || !r->requested || waiting_batch) &&
+            /* An idle queue owes no background turn. When a full queue has
+             * moved a short request ahead of a long write, let that request
+             * return its slot before background writeback revisits the file. */
+            if (!r->range_head) prefer_range=1;
+            if (r->range_head && !deadline &&
+                (prefer_range || !r->requested || waiting_batch || r->range_head->promoted) &&
                 (!r->reads_head || reads >= 16)) {
                 range = r->range_head;
+                range->promoted = false;
                 r->range_collect_until = 0;
                 batch_range = range->window.mapped_candidate && range->next &&
                     range->next->window.node == range->window.node;

@@ -58,6 +58,23 @@ static void orphan_closed_case(struct lwext4_mount_adapter *adapter,
 
     size_t written;
     uint64_t held = adapter->device.fs->delayed_blocks;
+    /* Data accepted by the journal can remain in the clean cache. It
+     * needs no orphan unless an observer remains or the direct free fails. */
+    for (unsigned i = 0; i < sizeof(faults) / sizeof(*faults); ++i) {
+        assert(!kernel_vfs_create_at(root, root, "clean-victim", 0600, &file, 0));
+        assert(!kernel_vfs_file_acquire_write(&file));
+        assert(!kernel_vfs_pwrite(&file, 0, "clean", 5, &written) && written == 5);
+        struct kernel_vfs_node *node=kernel_vfs_file_node(&file);
+        assert(!kernel_page_cache_writeback_range(adapter->instance.page_cache,node,0,UINT64_MAX));
+        assert(!kernel_vfs_close(&file) && node->references > 1);
+        assert(adapter->device.fs->delayed_blocks==held);
+        orphan_adds=direct_frees=0;
+        observe_unlink=1; fail_direct_free=faults[i];
+        assert(!kernel_vfs_unlink_at(root,root,"clean-victim",0));
+        observe_unlink=fail_direct_free=0;
+        assert(direct_frees==1 && orphan_adds==!!faults[i]);
+    }
+
     for (unsigned i = 0; i < sizeof(faults) / sizeof(*faults); ++i) {
         assert(!kernel_vfs_create_at(root, root, "dirty-victim", 0600, &file, 0));
         assert(!kernel_vfs_file_acquire_write(&file));

@@ -502,12 +502,16 @@ static int inject_write_error(ext4_file *file,struct file_write_span *spans,unsi
     }
     return fault==2?0:fault==3?KERNEL_ENOSPC:KERNEL_EIO;
 }
-int __wrap_ext4_fpwrite_batch(ext4_file *file,struct file_write_span *spans,unsigned count)
+static void hold_range_writeback(ext4_file *file,struct file_write_span *spans,unsigned count)
 {
     if (file==held_range_window.file && count && spans[0].offset==held_range_window.offset) {
         __atomic_store_n(&held_range_window.entered,1,__ATOMIC_RELEASE);
         wait_progress(&held_range_window.resume,1);
     }
+}
+int __wrap_ext4_fpwrite_batch(ext4_file *file,struct file_write_span *spans,unsigned count)
+{
+    hold_range_writeback(file,spans,count);
     if (file==small_files_scalar_failure) {
         for (unsigned i=0;i<count;i++) spans[i].written=0;
         return KERNEL_EIO;
@@ -522,9 +526,17 @@ int __wrap_ext4_fpwrite_batch(ext4_file *file,struct file_write_span *spans,unsi
     return __real_ext4_fpwrite_batch(file,spans,count);
 }
 
+int __real_ext4_fpwrite_mapped_batch(ext4_file *,struct file_write_span *,unsigned);
+int __wrap_ext4_fpwrite_mapped_batch(ext4_file *file,struct file_write_span *spans,unsigned count)
+{
+    hold_range_writeback(file,spans,count);
+    return __real_ext4_fpwrite_mapped_batch(file,spans,count);
+}
+
 int __real_ext4_fpwrite_mapped_try(ext4_file *,struct file_write_span *,unsigned);
 int __wrap_ext4_fpwrite_mapped_try(ext4_file *file,struct file_write_span *spans,unsigned count)
 {
+    hold_range_writeback(file,spans,count);
     if (file==write_error_file) {
         unsigned fault=__atomic_exchange_n(&write_error,0,__ATOMIC_ACQ_REL);
         if (fault) return inject_write_error(file,spans,count,fault);
@@ -536,6 +548,7 @@ int __real_ext4_fpwrite_batch_wait(ext4_file *,struct file_write_span *,unsigned
 int __wrap_ext4_fpwrite_batch_wait(ext4_file *file,struct file_write_span *spans,unsigned count,
     struct file_writeback_wait *wait)
 {
+    hold_range_writeback(file,spans,count);
 #if BOAROS_USER_SMP
     if (fail_lane_backend) {
         fail_lane_backend=0;
@@ -613,7 +626,8 @@ int __wrap_ext4_trans_write_data(struct ext4_blockdev *bdev,uint64_t lba,uint32_
         if (small_files_first_group==UINT32_MAX) small_files_first_group=group;
         else if (small_files_first_group!=group) small_files_crossed_group=true;
     }
-    if (!result && small_files_active && small_files_fault && !--small_files_fault)
+    if (!result && small_files_active && small_files_fault &&
+        (!small_files_check_groups || small_files_crossed_group) && !--small_files_fault)
         return KERNEL_EIO;
     struct claim_actor *actor=claim_actor;
     if (!result && actor && source && source->retain) {
@@ -1212,6 +1226,13 @@ static void range_head_progress(struct kernel_page_cache *cache,struct kernel_vf
     unsigned char *bytes=malloc(long_size);
     assert(bytes);
     memset(bytes,0x6d,long_size);
+    /* Hold the executor before the first dirty page becomes visible.
+     * Otherwise background writeback can consume the first window. */
+    struct small_range_setup setup={.cache=cache};
+    pthread_t executor,waiter,submitter;
+    assert(!pthread_create(&executor,NULL,small_range_producer,&setup));
+    wait_progress(&setup.entered,1);
+
     for (unsigned i=0;i<5;i++) {
         char name[32];
         snprintf(name,sizeof(name),"/range-head-%u",i);
@@ -1220,11 +1241,6 @@ static void range_head_progress(struct kernel_page_cache *cache,struct kernel_vf
         assert(!kernel_vfs_pwrite(&files[i],0,bytes,size,&done) && done==size);
     }
     free(bytes);
-
-    struct small_range_setup setup={.cache=cache};
-    pthread_t executor,waiter,submitter;
-    assert(!pthread_create(&executor,NULL,small_range_producer,&setup));
-    wait_progress(&setup.entered,1);
 
     struct kernel_vfs_node *long_node=kernel_vfs_file_node(&files[0]);
     struct kernel_vfs_node *filler=kernel_vfs_file_node(&files[3]);
@@ -1281,11 +1297,105 @@ static void range_head_progress(struct kernel_page_cache *cache,struct kernel_vf
     puts("PASS full range queue: independent files returned slots, inode order and the older wait snapshot held");
 }
 
+static void mount_writeback_cases(struct kernel_page_cache *cache,
+    struct kernel_vfs_mount *mount,const char *directory,unsigned parallel)
+{
+    for (unsigned fault=0;fault<4;fault++) {
+        struct kernel_vfs_file files[4]={{0}};
+        char name[64];
+        for (unsigned i=0;i<4;i++) {
+            snprintf(name,sizeof(name),"%s/small-%u-%u-%u",fault==3 && i<2?directory:"",parallel,fault,i);
+            assert(!kernel_vfs_create(mount,name,0600,&files[i]));
+            unsigned char bytes[512];memset(bytes,0x55+i,sizeof(bytes));
+            size_t done=0;
+            assert(!kernel_vfs_pwrite(&files[i],0,bytes,sizeof(bytes),&done) && done==sizeof(bytes));
+        }
+        small_files_committed=small_files_aborted=small_files_completed=0;
+        small_files_watch=1;small_files_fault=fault?2:0;
+        small_files_check_groups=fault==3;
+        small_files_first_group=UINT32_MAX;
+        small_files_crossed_group=false;
+        if (fault==2) small_files_scalar_failure=lwext4_node_file(files[1].private_data);
+        int result=kernel_vfs_sync_mount(mount,NULL);
+        small_files_watch=0;
+        if (small_files_check_groups) assert(small_files_crossed_group);
+        small_files_check_groups=false;
+        if (fault==2) {
+            assert(result==-KERNEL_EIO);
+            for (unsigned i=0;i<4;i++) {
+                ext4_file *file=lwext4_node_file(files[i].private_data);
+                assert(ext4_fsize(file)==(i==1?0:512));
+            }
+            small_files_scalar_failure=NULL;
+            assert(!kernel_vfs_sync_mount(mount,NULL));
+        } else assert(!result);
+        if (fault) assert(small_files_aborted==1 && !small_files_fault);
+        else assert(small_files_committed==4 && !small_files_aborted);
+        for (unsigned i=0;i<4;i++) {
+            assert(!kernel_page_cache_invalidate_node(cache,kernel_vfs_file_node(&files[i])));
+            unsigned char bytes[512];size_t done=0;
+            assert(!kernel_vfs_pread(&files[i],0,bytes,sizeof(bytes),&done,NULL) && done==sizeof(bytes));
+            for (size_t j=0;j<done;j++) assert(bytes[j]==0x55+i);
+            assert(!kernel_vfs_close(&files[i]));
+        }
+    }
+}
+/* Reject the first direct phase before the device owns any page. Retry
+ * must restore admission, write the original bytes and release every loan. */
+static int busy_phase;
+static enum kernel_block_status image_write_phase(void *context,
+    kernel_block_phase_next_fn next, const void *source, const void *cursor, int unordered)
+{
+    (void)unordered;
+    if (busy_phase) {
+        busy_phase=0;
+        return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
+    }
+    struct kernel_block_span span;
+    while (next(source,&cursor,&span)) {
+        enum kernel_block_status status=image_write(context,span.offset,span.buffer,span.size);
+        if (status) return status;
+    }
+    return KERNEL_BLOCK_STATUS_OK;
+}
+
+static void mapped_window_retry(struct kernel_page_cache *cache,
+    struct kernel_vfs_mount *mount,struct lwext4_mount_adapter *adapter)
+{
+    enum { LENGTH=512U*1024U };
+    struct kernel_vfs_file file={0};
+    assert(!kernel_vfs_create(mount,"/direct-window",0600,&file));
+    struct kernel_vfs_node *node=kernel_vfs_file_node(&file);
+    unsigned char *data=malloc(LENGTH);
+    assert(data);
+    for (unsigned pass=0;pass<2;pass++) {
+        size_t done;
+        memset(data,0x35+pass,LENGTH);
+        assert(!kernel_vfs_pwrite(&file,0,data,LENGTH,&done) && done==LENGTH);
+        if (!pass && LENGTH/BOAROS_PAGE_SIZE>BOAROS_PAGE_CACHE_WRITEBACK_PAGES)
+            busy_phase=1;
+        assert(!kernel_page_cache_writeback_range_borrowing(cache,node,0,UINT64_MAX,NULL,true));
+        assert(!busy_phase);
+        struct kernel_page_cache_concurrency_state state;
+        kernel_page_cache_get_concurrency_state(cache,&state);
+        assert(!state.entry_borrows);
+        assert(!ext4_journal_group_drain(adapter->mount_point));
+        assert(!kernel_page_cache_invalidate_node(cache,node));
+        memset(data,0,LENGTH);
+        assert(!kernel_vfs_pread(&file,0,data,LENGTH,&done,NULL) && done==LENGTH);
+        for (size_t j=0;j<done;j++) assert(data[j]==0x35+pass);
+    }
+    free(data);
+    assert(!kernel_vfs_close(&file));
+    puts("PASS full writeback window: growth, overwrite, clean invalidation, matching disk data and zero page borrows");
+}
+
 static void small_files_sync_case(struct kernel_page_cache *cache,const char *path)
 {
     image_fd=open(path,O_RDWR);assert(image_fd>=0);
     struct stat st;assert(!fstat(image_fd,&st));
     struct kernel_block_device disk={.read=image_read,.write=image_write,.flush=image_flush,
+        .write_phase=image_write_phase,.write_phase_bytes=512U*1024U,
         .capacity_bytes=st.st_size,.logical_block_size=512,.cache_mode=KERNEL_BLOCK_CACHE_WRITEBACK};
     struct kernel_vfs_mount mount={0};
     assert(!kernel_vfs_mount_ext4(&mount,&disk,&backend_heap,cache,0));
@@ -1300,47 +1410,13 @@ static void small_files_sync_case(struct kernel_page_cache *cache,const char *pa
         snprintf(directory,sizeof(directory),"/other-group-%u",i);
         assert(!kernel_vfs_mkdir(&mount,directory,0700));
         assert(!kernel_vfs_stat_path(&mount,directory,1,&directory_stat));
-        if (directory_stat.ino>inodes_per_group) { found=true; break; }
+        /* Earlier range writes can fill the root group and spill into
+         * its neighbor. Leave both below the second directory's group. */
+        if (directory_stat.ino>2U*inodes_per_group) { found=true; break; }
     }
     assert(found);
-    for (unsigned fault=0;fault<4;fault++) {
-        struct kernel_vfs_file files[4]={{0}};
-        char name[64];
-        for (unsigned i=0;i<4;i++) {
-            snprintf(name,sizeof(name),"%s/small-%u-%u",fault==3 && i>=2?directory:"",fault,i);
-            assert(!kernel_vfs_create(&mount,name,0600,&files[i]));
-            unsigned char bytes[512];memset(bytes,0x55+i,sizeof(bytes));
-            size_t done=0;
-            assert(!kernel_vfs_pwrite(&files[i],0,bytes,sizeof(bytes),&done) && done==sizeof(bytes));
-        }
-        small_files_committed=small_files_aborted=small_files_completed=0;
-        small_files_watch=1;small_files_fault=fault==3?4:fault?2:0;
-        small_files_check_groups=fault==3;
-        small_files_first_group=UINT32_MAX;
-        small_files_crossed_group=false;
-        if (fault==2) small_files_scalar_failure=lwext4_node_file(files[1].private_data);
-        int result=kernel_vfs_sync_mount(&mount,NULL);
-        small_files_watch=0;
-        if (small_files_check_groups) assert(small_files_crossed_group);
-        if (fault==2) {
-            assert(result==-KERNEL_EIO);
-            for (unsigned i=0;i<4;i++) {
-                ext4_file *file=lwext4_node_file(files[i].private_data);
-                assert(ext4_fsize(file)==(i==1?0:512));
-            }
-            small_files_scalar_failure=NULL;
-            assert(!kernel_vfs_sync_mount(&mount,NULL));
-        } else assert(!result);
-        if (fault) assert(small_files_aborted==1 && !small_files_fault);
-        else assert(small_files_committed==4 && !small_files_aborted);
-        for (unsigned i=0;i<4;i++) {
-            assert(!kernel_page_cache_invalidate_node(cache,kernel_vfs_file_node(&files[i])));
-            unsigned char bytes[512];size_t done=0;
-            assert(!kernel_vfs_pread(&files[i],0,bytes,sizeof(bytes),&done,NULL) && done==sizeof(bytes));
-            for (size_t j=0;j<done;j++) assert(bytes[j]==0x55+i);
-            assert(!kernel_vfs_close(&files[i]));
-        }
-    }
+    mount_writeback_cases(cache,&mount,directory,0);
+    mapped_window_retry(cache,&mount,adapter);
     assert(!kernel_page_cache_start_worker(cache));
     const size_t lengths[]={512,BOAROS_PAGE_SIZE+513,2*BOAROS_PAGE_SIZE+17};
     unsigned char *bytes=malloc(lengths[2]);
@@ -1389,6 +1465,15 @@ static void small_files_sync_case(struct kernel_page_cache *cache,const char *pa
     small_files_completion_error=false;
     free(bytes);
     range_head_progress(cache,&mount);
+    if (adapter->locks.resource_acquire) {
+        /* Higher inode group first forces a different order from the
+         * allocation locks. Replay every fault with real resource owners. */
+        assert(!ext4_journal_group_drain(adapter->mount_point));
+        boaros_lwext4_enable_parallel(&adapter->backend_lock,adapter->device.fs);
+        adapter->instance.namespace_parallel=1;
+        mount_writeback_cases(cache,&mount,directory,1);
+        puts("PASS parallel mount sync: cross-group reservation, abort and per-file retry");
+    }
     kernel_page_cache_stop_worker(cache);
     assert(!kernel_vfs_unmount(&mount) && !kernel_page_cache_destroy(cache) && !close(image_fd));
     puts("PASS multi-file writeback: one transaction, reused mappings, sparse fallback, rollback and independent retry");
@@ -4826,6 +4911,12 @@ int main(int argc, char **argv)
     if(argc==2)ordinary_reclaim_borrow(&heap,&pages,argv[1]);
     if(argc==2)executor_durable_progress(&heap,&pages,argv[1]);
 owners:
+#if BOAROS_USER_SMP
+    /* Return unused per-CPU base pages before comparing with the empty
+     * allocators captured before any worker started. */
+    physical_page_drain_base_spares(&pages);
+    physical_page_drain_base_spares(&backend_pages);
+#endif
     assert(!physical_page_allocator_audit(&pages));
     assert(physical_page_available(&pages) == baseline);
     struct kernel_heap_statistics backend_stats;

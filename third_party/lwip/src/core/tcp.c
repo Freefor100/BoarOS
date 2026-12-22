@@ -556,8 +556,7 @@ static u32_t tcp_port_users[TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_STAR
 void
 boaros_lwip_tcp_charge_port(struct tcp_pcb *pcb)
 {
-  if (!pcb->boaros_netns && pcb->local_port >= TCP_LOCAL_PORT_RANGE_START &&
-      boaros_lwip_parallel_enabled()) {
+  if (!pcb->boaros_netns && pcb->local_port >= TCP_LOCAL_PORT_RANGE_START) {
     pcb->boaros_counted_port = pcb->local_port;
     __atomic_fetch_add(&tcp_port_users[pcb->local_port - TCP_LOCAL_PORT_RANGE_START], 1, __ATOMIC_RELAXED);
   }
@@ -1629,7 +1628,7 @@ tcp_new_port(const struct tcp_pcb *candidate)
   struct tcp_pcb *pcb;
 
 #if BOAROS_USER_SMP
-  if (boaros_lwip_parallel_enabled() && !candidate->boaros_netns) {
+  if (!candidate->boaros_netns) {
     u16_t *cursor = &boaros_lwip_tcp_default_context.local_port;
     for (u32_t tries = 0; tries < LWIP_ARRAYSIZE(tcp_port_users); tries++) {
       if ((*cursor)++ == TCP_LOCAL_PORT_RANGE_END) *cursor = TCP_LOCAL_PORT_RANGE_START;

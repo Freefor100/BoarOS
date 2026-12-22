@@ -404,6 +404,11 @@ void boaros_lwext4_lock_init(struct ext4_lock *callbacks,
     *domain=(struct boaros_lwext4_domain){.heap=heap};
     kernel_rwlock_init(&domain->serial,31,(uintptr_t)domain);
     kernel_mutex_init(&domain->state,40,(uintptr_t)domain);
+#if BOAROS_MAX_CPUS > 1
+    /* State readers take a snapshot. Device I/O and checksum work run
+     * outside this guard, so a short handoff can avoid a sleeping queue. */
+    domain->state.lock.short_reads=true;
+#endif
     kernel_raw_lock_init(&domain->resource_index,KERNEL_RAW_RANK_OBJECT);
 }
 void boaros_lwext4_enable_parallel(struct boaros_lwext4_domain *domain,struct ext4_fs *fs)

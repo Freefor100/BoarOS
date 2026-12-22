@@ -42,6 +42,15 @@ enum kernel_scheduler_status kernel_thread_create_joinable_worker(
     join->task = (struct kernel_task *)t;
     return KERNEL_SCHEDULER_STATUS_OK;
 }
+#if BOAROS_USER_SMP
+enum kernel_scheduler_status kernel_thread_create_joinable_mask(
+    void (*entry)(void *), void *arg, struct kernel_thread_join *join, uint32_t mask)
+{
+    if (!join || !mask || mask & ~((1U << kernel_cpu_get_boot_count()) - 1U))
+        return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
+    return kernel_thread_create_joinable_worker(entry,arg,join,(unsigned)__builtin_ctz(mask));
+}
+#endif
 enum kernel_scheduler_status kernel_thread_create_joinable(
     void (*entry)(void *), void *arg, struct kernel_thread_join *join)
 { return kernel_thread_create_joinable_worker(entry,arg,join,0); }

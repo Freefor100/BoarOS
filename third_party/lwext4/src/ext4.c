@@ -2008,15 +2008,17 @@ static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *wo
     if (!operation->error) operation->error = jbd_journal_error(journal);
     if (!operation->error && !edit) operation->error = ext4_trans_record_super(mp);
     if (!operation->error) operation->error = trans->error;
+    struct ext4_fs *held = NULL;
     if (!operation->error && !edit)
-        operation->error = jbd_trans_prepare_operation(trans);
+        operation->error = jbd_trans_prepare_accept(trans, &held);
     result = operation->error;
     if (journal->grouped) {
         uint64_t now = !result && mp->journal_runtime.now_ns ?
             mp->journal_runtime.now_ns(mp->journal_runtime.context) : 0;
         unsigned request = 0;
         {
-        EXT4_STATE_SCOPE(state, &mp->fs);
+        struct ext4_state_guard state __attribute__((cleanup(ext4_state_end))) =
+            held ? (struct ext4_state_guard){held} : ext4_state_begin(&mp->fs);
         /* accept may free the embedded operation. Remove its caller link,
          * but retain the active owner through acceptance or complete abort. */
         ext4_operation_detach_locked(operation, result != EOK);
@@ -4182,6 +4184,14 @@ int ext4_cache_flush(const char *path)
 	return ret;
 }
 
+/* The operation owns the pairs already handed to its journal buffers.
+ * Return any spare pairs before accepting or aborting the operation. */
+static void ext4_return_edit_buffers(struct jbd_trans *trans, struct jbd_create_buffers *batch)
+{
+    trans->create_buffers = NULL;
+    if (batch->count) jbd_return_merged_buffers(batch->records, batch->count);
+}
+
 struct ext4_unlink_target {
     uint32_t inode;
     bool allow_reclaim, reclaim;
@@ -4254,8 +4264,11 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
 	if (mp->fs.read_only)
 		return EROFS;
 
-	EXT4_MP_LOCK(mp);
+    if (!target) EXT4_MP_LOCK(mp);
     bool private_refs = ext4_current_trans(&mp->fs) != NULL;
+    /* Resolved removals already own the mount and, on journaled
+     * volumes, the outer transaction that retires the inode. */
+    bool caller_transaction = target && private_refs;
     bool nojournal = !mp->fs.jbd_journal;
     bool reuse_dirent = parent_inode && (private_refs || nojournal);
     bool publishing = false;
@@ -4264,10 +4277,10 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         /* The caller owns the private metadata operation and the parent
          * namespace. Resolve and keep its writable dirent through removal. */
         if (mp->fs.super_replay_required) {
-            EXT4_MP_UNLOCK(mp);
+            if (!target) EXT4_MP_UNLOCK(mp);
             return EUCLEAN;
         }
-        r = ext4_trans_start(mp);
+        r = caller_transaction ? EOK : ext4_trans_start(mp);
         if (r != EOK) goto PutRefs;
         if (target) {
             uint32_t first = parent_inode < target->inode ? parent_inode : target->inode;
@@ -4359,14 +4372,14 @@ Finish:
     if (child.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&child));
     if (parent.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
     if (r && publishing) ext4_latch_nojournal_error(&mp->fs, r);
-    r = ext4_trans_finish(mp, r);
+    if (!caller_transaction) r = ext4_trans_finish(mp, r);
     if (r && publishing) ext4_latch_nojournal_error(&mp->fs, r);
-    EXT4_MP_UNLOCK(mp);
+    if (!target) EXT4_MP_UNLOCK(mp);
     return r;
 PutRefs:
     r = ext4_result(r, ext4_fs_put_inode_ref(&child));
     r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
-    EXT4_MP_UNLOCK(mp);
+    if (!target) EXT4_MP_UNLOCK(mp);
 	return r;
 }
 
@@ -4423,7 +4436,11 @@ int ext4_unlink_child_resolved(const char *mount, uint32_t parent, const char *n
         if (result) break;
         target.reclaim = false;
         *orphan = false;
+        struct jbd_create_buffers batch;
+        struct jbd_trans *trans = ext4_current_trans(&mp->fs);
+        jbd_take_create_buffers(trans, &batch);
         result = ext4_unlink_dentry_core(mp, parent, name, NULL, orphan, directory, &target);
+        ext4_return_edit_buffers(trans, &batch);
         result = ext4_trans_finish_accept(mp, result, target.reclaim ? retire : NULL, context, NULL);
         if (result == EAGAIN && ext4_operation_resource_retry(&mp->fs)) continue;
         /* Deletion used to succeed before reporting a later retirement error.
@@ -4797,6 +4814,12 @@ void ext4_file_drain_reservations(ext4_file *file)
 void ext4_file_release_reservations(ext4_file *file,uint64_t size)
 {
     if (!file->delalloc)return;
+    /* The inode writer owns this tree. A fully written file has no
+     * reservation to return to the filesystem accounting state. */
+    if (RB_EMPTY(&file->delalloc->tree)) {
+        ext4_file_drain_reservations(file);
+        return;
+    }
     struct ext4_fs *fs=&file->mp->fs;size_t block=fs->bdev->lg_bsize;
     { EXT4_STATE_SCOPE(state,fs);
       uint64_t count=delalloc_range(file->delalloc,(size+block-1)/block,UINT64_C(1)<<32,true);
@@ -7041,7 +7064,8 @@ int ext4_fwrite(ext4_file *file, const void *buffer, size_t size, size_t *writte
 }
 
 static int ext4_fpwrite_batch_mode(ext4_file *file, struct file_write_span *spans,
-    unsigned count, enum ext4_write_mode mode, struct file_writeback_wait *wait)
+    unsigned count, enum ext4_write_mode mode, struct file_writeback_wait *wait,
+    const ext4_file *snapshot)
 {
 	if (!file || !file->mp || count > EXT4_FILE_WRITEBACK_MAX || (count && !spans)) return EINVAL;
     const struct file_data_source **sources = NULL;
@@ -7054,12 +7078,12 @@ static int ext4_fpwrite_batch_mode(ext4_file *file, struct file_write_span *span
     }
 	EXT4_MP_LOCK(file->mp);
     ext4_file local;
-    uint64_t initial_size;
-    {
-        EXT4_STATE_SCOPE(state, &file->mp->fs);
+    if (snapshot) local = *snapshot;
+    else {
+        EXT4_STATE_READ_SCOPE(state, &file->mp->fs);
         local = *file;
-        initial_size = file->fsize;
     }
+    uint64_t initial_size = local.fsize;
     int r = sources ? ext4_write_spans(&local, file, spans, count, mode, sources, wait) :
         ext4_write_spans_small(&local, file, spans, count, mode, wait);
     const struct ext4_lock *locks=file->mp->fs.os_locks;
@@ -7080,11 +7104,11 @@ static int ext4_fpwrite_batch_mode(ext4_file *file, struct file_write_span *span
 }
 
 int ext4_fpwrite_batch(ext4_file *file, struct file_write_span *spans, unsigned count)
-{ return ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_BUFFERED, NULL); }
+{ return ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_BUFFERED, NULL, NULL); }
 
 int ext4_fpwrite_batch_wait(ext4_file *file, struct file_write_span *spans,
     unsigned count, struct file_writeback_wait *wait)
-{ return ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_BUFFERED, wait); }
+{ return ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_BUFFERED, wait, NULL); }
 
 int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *sets,
     unsigned count, int *data_result)
@@ -7096,7 +7120,9 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
     EXT4_MP_LOCK(mp);
     int result=ENOTSUP;
     if (!fs->jbd_journal || !fs->jbd_journal->grouped ||
-        !ext4_fs_serial_writer(fs) || ext4_current_operation(fs)) goto Unlock;
+        ext4_current_operation(fs)) goto Unlock;
+    bool parallel=!ext4_fs_serial_writer(fs);
+    if (parallel && (data_result || !fs->os_locks || !fs->os_locks->resource_acquire)) goto Unlock;
     /* Only complete from the new mappings when the prepared spans cover
      * every logical block through EOF. The serial mount qualification keeps
      * those mappings stable from transaction acceptance through home I/O. */
@@ -7106,6 +7132,11 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
         bool pending;
         if (file->mp!=mp || !file->delalloc || !sets[i].count ||
             sets[i].count>EXT4_BLOCK_BATCH_MAX) goto Unlock;
+        /* Parallel mount writeback holds each inode writer. Only fresh
+         * ranges use ordered journal data without a direct I/O phase. */
+        if (parallel && (file->fsize || sets[i].count!=1 || sets[i].spans[0].offset ||
+            !sets[i].spans[0].size || !__atomic_load_n(&file->delalloc->fresh_extent,__ATOMIC_RELAXED)))
+            goto Unlock;
         bool journaled=false;
         unsigned block=fs->bdev->lg_bsize;
         for (unsigned j=0;j<sets[i].count;j++) {
@@ -7142,6 +7173,7 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
     struct ext4_data_completion completion={0};
     struct ext4_small_writeback *batch=ext4_malloc(sizeof(*batch));
     if (!batch) {result=ENOMEM;goto Unlock;}
+Retry:
     result=ext4_trans_start_mode(mp,false,false);
     if (!result) {
         batch->files=files;
@@ -7150,7 +7182,32 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
         batch->prepared=0;
         batch->allocation.allocated=0;
         ext4_current_operation(fs)->small_writeback=batch;
-        while (batch->prepared<count) {
+        if (parallel) {
+            /* Acquire every inode before the first block-group lock. The
+             * VFS lock order is by object address, not by inode number. */
+            uint32_t keys[EXT4_SMALL_WRITEBACK_MAX];
+            for (unsigned i=0;i<count;i++) {
+                unsigned j=i;
+                while (j && keys[j-1]>files[i]->inode) {
+                    keys[j]=keys[j-1];
+                    j--;
+                }
+                keys[j]=files[i]->inode;
+            }
+            for (unsigned i=0;!result && i<count;i++)
+                result=ext4_operation_require_resource(fs,EXT4_RESOURCE_INODE,keys[i]);
+            /* Fresh files start in their inode group. Visit each expected
+             * group once, in ascending order, before the allocation loop. */
+            uint32_t per_group=ext4_get32(&fs->sb,inodes_per_group);
+            uint32_t previous=UINT32_MAX;
+            for (unsigned i=0;!result && i<count;i++) {
+                uint32_t group=(keys[i]-1)/per_group;
+                if (group==previous) continue;
+                previous=group;
+                result=ext4_operation_require_resource(fs,EXT4_RESOURCE_BLOCK_GROUP,group);
+            }
+        }
+        while (!result && batch->prepared<count) {
             unsigned i=batch->prepared;
             ext4_file local=*files[i];
             result=ext4_write_spans_small(&local,files[i],sets[i].spans,sets[i].count,EXT4_WRITE_BUFFERED,NULL);
@@ -7159,6 +7216,13 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
         }
         result=ext4_balloc_finish_allocation(&batch->allocation,result);
         result=ext4_trans_finish(mp,result);
+        /* A full group can redirect an allocation to a group earlier than
+         * one already held. Replay the aborted transaction with the new
+         * resource in order, never its private byte counts or mappings. */
+        if (parallel && result==EAGAIN && ext4_operation_resource_retry(fs)) {
+            for (unsigned i=0;i<count;i++) sets[i].spans[0].written=0;
+            goto Retry;
+        }
         if (!result) {
             EXT4_STATE_SCOPE(state,fs);
             for (unsigned i=0;i<count;i++) files[i]->fsize=batch->results[i].size;
@@ -7184,8 +7248,9 @@ Unlock:
 }
 
 static int ext4_write_mapped(ext4_file *file, struct file_write_span *spans, unsigned count,
-    struct ext4_block_write *writes, bool try_only)
+    struct ext4_block_write *writes, ext4_file *growth)
 {
+    bool try_only = growth != NULL;
     struct ext4_fs *fs = &file->mp->fs;
     struct jbd_journal *journal = fs->jbd_journal;
     size_t block = fs->bdev->lg_bsize;
@@ -7212,8 +7277,13 @@ static int ext4_write_mapped(ext4_file *file, struct file_write_span *spans, uns
             (goal && goal->data_sequence > journal->durable_sequence))) result = ENOTSUP;
         if (!result && try_only &&
             (spans[count-1].offset > file->fsize ||
-             spans[count-1].size > file->fsize - spans[count-1].offset))
+             spans[count-1].size > file->fsize - spans[count-1].offset)) {
+            /* The caller still holds the inode I/O reader. Carry this
+             * size snapshot into growth preparation. The transaction
+             * checks the current inode size before allocating blocks. */
+            *growth = *file;
             result = ENOTSUP;
+        }
     }
     if (result) goto out;
 
@@ -7275,34 +7345,36 @@ out:
 }
 
 static __attribute__((noinline)) int ext4_write_mapped_small(ext4_file *file,
-    struct file_write_span *spans, unsigned count, bool try_only)
+    struct file_write_span *spans, unsigned count, ext4_file *growth)
 {
     struct ext4_block_write writes[EXT4_BLOCK_BATCH_MAX];
-    return ext4_write_mapped(file, spans, count, writes, try_only);
+    return ext4_write_mapped(file, spans, count, writes, growth);
 }
 
 static int ext4_write_mapped_mode(ext4_file *file, struct file_write_span *spans,
-    unsigned count, bool try_only)
+    unsigned count, ext4_file *growth)
 {
     if (count <= EXT4_BLOCK_BATCH_MAX)
-        return ext4_write_mapped_small(file, spans, count, try_only);
+        return ext4_write_mapped_small(file, spans, count, growth);
     if (count > EXT4_FILE_WRITEBACK_MAX) return ENOTSUP;
     struct ext4_block_write *writes = ext4_malloc(count * sizeof(*writes));
     if (!writes) return ENOTSUP;
-    int result = ext4_write_mapped(file, spans, count, writes, try_only);
+    int result = ext4_write_mapped(file, spans, count, writes, growth);
     ext4_free(writes);
     return result;
 }
 
 int ext4_fpwrite_mapped_batch(ext4_file *file, struct file_write_span *spans, unsigned count)
-{ return ext4_write_mapped_mode(file, spans, count, false); }
+{ return ext4_write_mapped_mode(file, spans, count, NULL); }
 
 int ext4_fpwrite_mapped_try(ext4_file *file, struct file_write_span *spans, unsigned count)
 {
-    int result = ext4_write_mapped_mode(file, spans, count, true);
+    ext4_file growth = {0};
+    int result = ext4_write_mapped_mode(file, spans, count, &growth);
     if (result != ENOTSUP || !count || count > EXT4_FILE_WRITEBACK_MAX) return result;
     struct file_writeback_wait wait = {0};
-    result = ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_FRESH_TRY, &wait);
+    result = ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_FRESH_TRY, &wait,
+        growth.mp ? &growth : NULL);
     if ((result == EAGAIN && !wait.device_phase) || result == ENOMEM || result == ENOSPC)
         return ENOTSUP;
     return result;
@@ -7313,7 +7385,7 @@ int ext4_fpwrite_mapped_try(ext4_file *file, struct file_write_span *spans, unsi
 int ext4_fpwrite_direct(ext4_file *file, struct file_write_span *span)
 {
     if (!file || !file->mp || file->mp->fs.jbd_journal) return EINVAL;
-    return ext4_fpwrite_batch_mode(file, span, 1, EXT4_WRITE_SYNCHRONOUS, NULL);
+    return ext4_fpwrite_batch_mode(file, span, 1, EXT4_WRITE_SYNCHRONOUS, NULL, NULL);
 }
 
 int ext4_fpwrite(ext4_file *file, uint64_t offset, const void *buffer, size_t size, size_t *written)
@@ -8328,10 +8400,7 @@ static int create_missing(int type, const ext4_file *parent, const char *name,
         if (trans) jbd_take_create_buffers(trans, &batch);
         result = ext4_alloc_linked_child(mp, &directory, name, length, type, &child,
             read_parent ? &read_parent : NULL);
-        if (trans) {
-            trans->create_buffers = NULL;
-            if (batch.count) jbd_return_merged_buffers(batch.records, batch.count);
-        }
+        if (trans) ext4_return_edit_buffers(trans, &batch);
     }
     int release = ext4_fs_put_inode_ref(&directory);
     if (result) return result;

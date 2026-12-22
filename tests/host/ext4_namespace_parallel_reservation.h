@@ -61,10 +61,8 @@ void *__wrap_ext4_user_malloc(size_t bytes)
 { return serial_heap_denied()?NULL:__real_ext4_user_malloc(bytes); }
 void *__wrap_ext4_user_calloc(size_t count,size_t bytes)
 { return serial_heap_denied()?NULL:__real_ext4_user_calloc(count,bytes); }
-int __real_jbd_trans_prepare_operation(struct jbd_trans *);
-int __wrap_jbd_trans_prepare_operation(struct jbd_trans *trans)
+static int observe_prepared_transaction(struct jbd_trans *trans, int result)
 {
-    int result=__real_jbd_trans_prepare_operation(trans);
     if (!result && serial_super_mode) {
         assert(!!trans->reused_super_sequence == (serial_super_mode != 2));
         if (serial_super_mode == 1) return ECANCELED;
@@ -101,6 +99,18 @@ int __wrap_jbd_trans_prepare_operation(struct jbd_trans *trans)
     assert(!trans->reserved_logs);
     serial_log_saved++;
     return result;
+}
+int __real_jbd_trans_prepare_operation(struct jbd_trans *);
+int __wrap_jbd_trans_prepare_operation(struct jbd_trans *trans)
+{
+    return observe_prepared_transaction(trans, __real_jbd_trans_prepare_operation(trans));
+}
+int __real_jbd_trans_prepare_accept(struct jbd_trans *, struct ext4_fs **);
+int __wrap_jbd_trans_prepare_accept(struct jbd_trans *trans, struct ext4_fs **held)
+{
+    int result=__real_jbd_trans_prepare_accept(trans,held);
+    if (*held) assert(!result && *held==trans->journal->jbd_fs->inode_ref.fs);
+    return observe_prepared_transaction(trans,result);
 }
 static struct jbd_trans *serial_log_private(struct lwext4_mount_adapter *adapter,uint64_t lba)
 {

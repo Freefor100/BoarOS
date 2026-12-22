@@ -1,5 +1,8 @@
 #include <arch/context.h>
 #include <arch/timer.h>
+#if defined(__loongarch__) && BOAROS_MAX_CPUS > 1
+#include <arch/loongarch/smp.h>
+#endif
 #include <kernel/sync.h>
 #include <kernel/time.h>
 #include <kernel/wait_internal.h>
@@ -89,6 +92,9 @@ static uint64_t queued_spin_budget(struct kernel_rwlock *lock,struct kernel_lock
             __atomic_load_n(&target->current,__ATOMIC_ACQUIRE) == target->idle)
             return UINT64_C(1000000);
     }
+    /* A short reader has no writer identity to poll. Allow the same
+     * bounded FIFO handoff while the readers finish their snapshots. */
+    if (lock->readers && lock->short_reads) return UINT64_C(1000000);
     return (depth && !lock->readers) ? 0 : UINT64_C(50000);
 }
 #endif
@@ -112,7 +118,15 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
         if(now<=UINT64_MAX-budget && kernel_time_deadline_from_monotonic(
             now+budget,&deadline)==KERNEL_TIME_STATUS_OK) {
             while(!__atomic_load_n(&waiter.granted,__ATOMIC_ACQUIRE) &&
-                  (int64_t)(arch_time_read()-deadline)<0) {}
+                  (int64_t)(arch_time_read()-deadline)<0) {
+#if defined(__loongarch__)
+                /* The writer may be waiting for this CPU to invalidate a
+                 * translation before returning a page and releasing the lock. */
+                if (!(irq & ARCH_INTERRUPT_ENABLE_MASK) &&
+                    (__atomic_load_n(&kernel_cpu_current()->events,__ATOMIC_ACQUIRE) & LA_IPI_TLB))
+                    la_smp_poll_fences();
+#endif
+            }
         }
         (void)arch_interrupt_save();
         kernel_raw_lock_acquire(lock_metadata(lock), metadata);

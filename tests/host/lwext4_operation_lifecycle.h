@@ -45,8 +45,9 @@ static void lifecycle_unlock(void *context)
     if (!--lifecycle_state_depth) CHECK(!pthread_mutex_unlock(&lifecycle_state));
 }
 
-int __real_jbd_journal_accept_state_held(struct jbd_journal *, struct jbd_trans *, uint64_t);
-int __wrap_jbd_journal_accept_state_held(struct jbd_journal *journal, struct jbd_trans *trans, uint64_t now)
+int __real_jbd_accept_edit_state_held(struct jbd_journal *, struct jbd_trans *, uint64_t, const struct jbd_inode_edit *);
+int __wrap_jbd_accept_edit_state_held(struct jbd_journal *journal, struct jbd_trans *trans, uint64_t now,
+    const struct jbd_inode_edit *edit)
 {
     if (lifecycle.watching && lifecycle.trans == trans) {
         CHECK(lifecycle_state_depth && lifecycle.fs->active_operations == 1);
@@ -64,7 +65,7 @@ int __wrap_jbd_journal_accept_state_held(struct jbd_journal *journal, struct jbd
     }
     bool outer=lifecycle_admitting;
     if (lifecycle.watching && lifecycle.trans==trans) lifecycle_admitting=true;
-    int result=__real_jbd_journal_accept_state_held(journal, trans, now);
+    int result=__real_jbd_accept_edit_state_held(journal, trans, now, edit);
     lifecycle_admitting=outer;
     return result;
 }
@@ -192,7 +193,12 @@ static void lifecycle_admission(struct ext4_fs *fs, ext4_file *file)
 
     const struct ext4_timestamp times[3] = {{750, 5}, {760, 6}, {770, 7}};
     CHECK(ext4_file_set_times(file, 7, times) == EOK && journal->running);
-    group_now += 100000000;
+    /* Only timestamps were dirtied. Advance to the metadata deadline,
+     * not the shorter idle period for outstanding ordered buffers. */
+    struct ext4_journal_progress progress;
+    CHECK(ext4_journal_group_progress("/", &progress) == EOK &&
+          progress.deadline_ns > group_now && !progress.commit_ready);
+    group_now = progress.deadline_ns;
     unsigned requests = group_requests;
     denials = jbd_memory_budget_failures(journal);
     fail_allocation = allocations + 1;
