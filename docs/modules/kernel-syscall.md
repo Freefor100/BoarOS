@@ -129,7 +129,7 @@ RISC-V 恢复已登记的线程时，先更新登记区的两个处理器编号�
 ### 关键通用语义约定
 
 - **系统调用自动重启（`ERESTART*`）**：阻塞中的系统调用被可捕获信号打断时，返回内部重启码交由陷入层决策——若信号处理函数设置了 `SA_RESTART` 且操作支持透明重试，自动回退程序计数器重新执行或转入 `restart_syscall(128)` 继续等待剩余超时；否则向用户态返回 `-EINTR`。
-- **命名空间与命名空间 FD**：支持全部 7 类命名空间（挂载 `mnt`、主机名与域名 `uts`、进程间通信 `ipc`、进程号 `pid`、网络 `net`、用户 `user` 与控制组 `cgroup`），可通过 `/proc/<pid>/ns/{mnt,pid,pid_for_children,ipc,uts,net,user,cgroup}` 或 `pidfd` 配合 `setns` 加入目标命名空间。
+- **命名空间与命名空间 FD**：支持 7 类命名空间（挂载 `mnt`、主机名与域名 `uts`、进程间通信 `ipc`、进程号 `pid`、网络 `net`、用户 `user` 与控制组 `cgroup`），可通过 `/proc/<pid>/ns/{mnt,pid,pid_for_children,ipc,uts,net,user,cgroup}` 或进程描述符 `pidfd` 调用 [`setns(fd, nstype)`](../syscalls/mounts.md#setns) 加入目标命名空间。时间命名空间尚未接入。
 - **`sync_file_range(84)`**：支持按指定页范围异步发起写回（`WRITE`）及等待区间数据落盘（`WAIT_BEFORE` / `WAIT_AFTER`），仅负责数据范围写回而不替代 `fsync` 的元数据与设备 `FLUSH` 屏障。
 
 ### 定向验证入口
