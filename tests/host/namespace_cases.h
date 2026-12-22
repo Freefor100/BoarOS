@@ -19,14 +19,11 @@ static struct kernel_vfs_node *namespace_stat_node;
 static _Thread_local unsigned namespace_stat_reader;
 static unsigned namespace_stat_entered,namespace_stat_resume,namespace_stat_written;
 static struct kernel_rwlock *namespace_directory_resource;
-int __real_ext4_fs_get_inode_ref(struct ext4_fs *,uint32_t,struct ext4_inode_ref *);
-int __wrap_ext4_fs_get_inode_ref(struct ext4_fs *fs,uint32_t index,struct ext4_inode_ref *ref)
+static void observe_directory_writer(struct ext4_fs *fs,uint32_t index)
 {
-    int result=__real_ext4_fs_get_inode_ref(fs,index,ref);
-    if(!result && (namespace_stat_reader==4 || namespace_stat_reader==5) &&
+    if(ext4_current_operation(fs) && (namespace_stat_reader==4 || namespace_stat_reader==5) &&
         namespace_stat_node && index==namespace_stat_node->inode) {
         struct kernel_io_context *context=kernel_io_context_current();
-        assert(ext4_current_operation(fs));
         struct kernel_lock_guard *guard=context->locks;
         while(guard && (guard->lock->rank!=31 || guard->lock->key!=index))guard=guard->previous;
         assert(guard && guard->write && guard->owner==context);
@@ -35,6 +32,19 @@ int __wrap_ext4_fs_get_inode_ref(struct ext4_fs *fs,uint32_t index,struct ext4_i
         while(!__atomic_load_n(&namespace_stat_resume,__ATOMIC_ACQUIRE))sched_yield();
         namespace_stat_reader=0;
     }
+}
+int __real_ext4_fs_get_inode_ref(struct ext4_fs *,uint32_t,struct ext4_inode_ref *);
+int __wrap_ext4_fs_get_inode_ref(struct ext4_fs *fs,uint32_t index,struct ext4_inode_ref *ref)
+{
+    int result=__real_ext4_fs_get_inode_ref(fs,index,ref);
+    if (!result) observe_directory_writer(fs,index);
+    return result;
+}
+int __real_ext4_fs_get_inode_ref_read(struct ext4_fs *,uint32_t,struct ext4_inode_ref *);
+int __wrap_ext4_fs_get_inode_ref_read(struct ext4_fs *fs,uint32_t index,struct ext4_inode_ref *ref)
+{
+    int result=__real_ext4_fs_get_inode_ref_read(fs,index,ref);
+    if (!result) observe_directory_writer(fs,index);
     return result;
 }
 int __real_ext4_fraw_inode_fill(const ext4_file *,struct ext4_inode *);
@@ -72,7 +82,7 @@ static void *namespace_stat_thread(void *argument)
     mm_test_attach(request->writer+1);mm_test_activate_task();kernel_cpu_current()->logical_id=!request->writer;
     if(request->writer==3 || request->writer==5) {
         namespace_stat_reader=request->writer;
-        assert(!kernel_vfs_file_set_mode(request->file,0711));
+        assert(!kernel_vfs_file_set_mode(request->file,request->writer==5?0750:0711));
         __atomic_store_n(&namespace_stat_written,1,__ATOMIC_RELEASE);
     } else if(request->writer==2 || request->writer==4) {
         namespace_stat_reader=request->writer;
@@ -88,10 +98,19 @@ static void *namespace_stat_thread(void *argument)
     }
     mm_test_finish();return NULL;
 }
+/* Creation publishes a valid attribute snapshot. The handshake exercises
+ * a real inode read, so expire only that snapshot before starting readers. */
+static void namespace_stat_miss(struct kernel_vfs_node *node)
+{
+    struct lwext4_node *live=(struct lwext4_node *)node;
+    live->metadata_seen=live->metadata_epoch - UINT64_C(1);
+}
+
 static void namespace_stat_qualification_case(struct kernel_vfs_mount *mount)
 {
     struct kernel_vfs_file file={0};
     assert(!kernel_vfs_create(mount,"/namespace-stat",0600,&file));
+    namespace_stat_miss(file.private_data);
     namespace_stat_node=file.private_data;namespace_stat_entered=namespace_stat_resume=namespace_stat_written=0;
     struct namespace_stat_request requests[2]={{.file=&file},{.file=&file,.writer=1}};
     pthread_t threads[2];assert(!pthread_create(&threads[0],NULL,namespace_stat_thread,&requests[0]));
@@ -122,24 +141,28 @@ static void namespace_directory_stat_qualification_case(struct kernel_heap *heap
            !kernel_vfs_path_lookup(root,"namespace-directory-stat",24,&directory));
     for(unsigned setter=0;setter<3;setter++) {
         namespace_stat_node=directory->file.private_data;
+        if (setter==0 || setter==2) namespace_stat_miss(namespace_stat_node);
         namespace_stat_entered=namespace_stat_resume=namespace_stat_written=0;
         struct namespace_stat_request requests[2]={{.file=&directory->file,.writer=setter==1?2:0},
             {.file=&directory->file,.directory=directory,.writer=setter==2?3:1}};
         pthread_t threads[2];assert(!pthread_create(&threads[0],NULL,namespace_stat_thread,&requests[0]));
         while(!__atomic_load_n(&namespace_stat_entered,__ATOMIC_ACQUIRE))sched_yield();
         assert(!pthread_create(&threads[1],NULL,namespace_stat_thread,&requests[1]));
+        /* A stat miss only copies metadata. A timestamp writer also
+         * holds the directory mutation lock before taking the inode lock. */
         unsigned waiting=0;
+        struct kernel_rwlock *blocked=&namespace_stat_node->namespace_lock;
         for(;;) {
             if(__atomic_load_n(&namespace_stat_written,__ATOMIC_ACQUIRE))break;
-            {KERNEL_RAW_SCOPE(guard,&namespace_stat_node->io_lock.metadata);
-             waiting=namespace_stat_node->io_lock.pending_head!=NULL;}
+            {KERNEL_RAW_SCOPE(guard,&blocked->metadata);
+             waiting=blocked->pending_head!=NULL;}
             if(waiting)break;
             sched_yield();
         }
         __atomic_store_n(&namespace_stat_resume,1,__ATOMIC_RELEASE);
         for(unsigned i=0;i<2;i++)assert(!pthread_join(threads[i],NULL));
         namespace_stat_node=NULL;
-        assert(!waiting); /* A copied directory snapshot need not pin future edits. */
+        assert(waiting==(setter==1));
         struct kernel_vfs_stat stat;
         assert(!kernel_vfs_fstat(&directory->file,&stat));
         if(!setter)assert(stat.nlink==requests[0].stat.nlink+1);
@@ -161,8 +184,8 @@ static void namespace_directory_stat_qualification_case(struct kernel_heap *heap
         assert(!pthread_create(&threads[1],NULL,namespace_stat_thread,&requests[1]));
         for(;;) {
             unsigned waiting;
-            {KERNEL_RAW_SCOPE(guard,&namespace_directory_resource->metadata);
-             waiting=namespace_directory_resource->pending_head!=NULL;}
+            {KERNEL_RAW_SCOPE(guard,&namespace_stat_node->namespace_lock.metadata);
+             waiting=namespace_stat_node->namespace_lock.pending_head!=NULL;}
             if(waiting)break;
             {KERNEL_RAW_SCOPE(guard,&namespace_stat_node->io_lock.metadata);
              assert(!namespace_stat_node->io_lock.pending_head);}
@@ -174,7 +197,7 @@ static void namespace_directory_stat_qualification_case(struct kernel_heap *heap
         namespace_stat_node=NULL;namespace_directory_resource=NULL;
         assert(!kernel_vfs_fstat(&directory->file,&after) && after.nlink==before.nlink+1);
         if(setter==4)assert(after.atime.seconds==1234);
-        else assert((after.mode&07777)==0711);
+        else assert((after.mode&07777)==0750);
         uint64_t observed=kernel_vfs_error_sequence(&directory->file);
         assert(!kernel_vfs_sync_borrowing(&directory->file,0,&observed,NULL));
         assert(!kernel_vfs_unlink_at(directory,directory,"child",1));
@@ -224,18 +247,6 @@ void __wrap_kernel_file_mapping_init(struct kernel_vfs_node *node)
         while (!__atomic_load_n(&namespace_parallel_resume, __ATOMIC_ACQUIRE)) sched_yield();
     }
 }
-enum kernel_heap_status __real_kernel_heap_allocate_zeroed(struct kernel_heap *,size_t,size_t,void **);
-enum kernel_heap_status __wrap_kernel_heap_allocate_zeroed(struct kernel_heap *heap,
-    size_t count, size_t size, void **owner)
-{
-    enum kernel_heap_status result=__real_kernel_heap_allocate_zeroed(heap,count,size,owner);
-    if (!result && namespace_parallel_pause==2 && count==1 &&
-        size==sizeof(struct kernel_vfs_path)+5) {
-        __atomic_store_n(&namespace_parallel_entered[namespace_parallel_actor],1,__ATOMIC_RELEASE);
-        while (!__atomic_load_n(&namespace_parallel_resume,__ATOMIC_ACQUIRE)) sched_yield();
-    }
-    return result;
-}
 static int namespace_parallel_close(struct kernel_vfs_node *node)
 {
     assert(node->instance==namespace_parallel_instance);
@@ -257,6 +268,11 @@ static int namespace_parallel_lookup(struct kernel_vfs_instance *instance,uint64
         *inode=length==1 && name[0]=='b'?20:10;*mode=KERNEL_VFS_S_IFDIR|0700;return 0;
     }
     if (parent==1 && length==4 && !memcmp(name,"leaf",4)) {
+        /* Both lookups must see the same leaf before either publishes it. */
+        if (namespace_parallel_pause==2) {
+            __atomic_store_n(&namespace_parallel_entered[namespace_parallel_actor],1,__ATOMIC_RELEASE);
+            while (!__atomic_load_n(&namespace_parallel_resume,__ATOMIC_ACQUIRE)) sched_yield();
+        }
         *inode=2;*mode=KERNEL_VFS_S_IFREG|0600;return 0;
     }
     if ((parent==10 || parent==20) && length==7 && !memcmp(name,"created",7) &&
@@ -275,13 +291,13 @@ static int namespace_parallel_open(struct kernel_vfs_mount *mount,const char *pa
     node->inode=inode;node->mode=mode;
     return kernel_vfs_publish_node(mount,node,file,0);
 }
-static int namespace_parallel_create(struct kernel_vfs_mount *mount,uint64_t parent,
+static int namespace_parallel_create(struct kernel_vfs_mount *mount,struct kernel_vfs_node *directory,
     const char *name,uint32_t mode,struct kernel_vfs_file *file,uint32_t umask)
 {
+    assert(directory && directory->instance==mount->private_data);
+    uint64_t parent=directory->inode;
     assert((parent==10 || parent==20) && !strcmp(name,"created"));
-    struct kernel_vfs_node *directory=kernel_vfs_node_pin(mount->private_data,parent);
-    assert(directory && kernel_lock_held(&directory->namespace_lock,1));
-    assert(!kernel_vfs_node_release(&directory));
+    assert(kernel_lock_held(&directory->namespace_lock,1));
     if (namespace_parallel_pause==3) {
         __atomic_store_n(&namespace_parallel_entered[namespace_parallel_actor],1,__ATOMIC_RELEASE);
         while (!__atomic_load_n(&namespace_parallel_resume,__ATOMIC_ACQUIRE)) sched_yield();

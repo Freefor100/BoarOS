@@ -201,10 +201,14 @@ static void journal_wake(struct kernel_wait_queue *queue)
 static bool journal_progress_current(const struct lwext4_mount_adapter *adapter,
     const struct jbd_journal *journal, int error)
 {
-    return __atomic_load_n(&adapter->published_sealed, __ATOMIC_RELAXED) == journal->sealed_sequence &&
-        __atomic_load_n(&adapter->published_durable, __ATOMIC_RELAXED) == journal->durable_sequence &&
-        __atomic_load_n(&adapter->published_checkpoint, __ATOMIC_RELAXED) == journal->checkpoint_sequence &&
-        __atomic_load_n(&adapter->published_ordered_release, __ATOMIC_RELAXED) == journal->ordered_release_sequence &&
+    return __atomic_load_n(&adapter->published_sealed, __ATOMIC_RELAXED) ==
+            __atomic_load_n(&journal->sealed_sequence, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&adapter->published_durable, __ATOMIC_RELAXED) ==
+            __atomic_load_n(&journal->durable_sequence, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&adapter->published_checkpoint, __ATOMIC_RELAXED) ==
+            __atomic_load_n(&journal->checkpoint_sequence, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&adapter->published_ordered_release, __ATOMIC_RELAXED) ==
+            __atomic_load_n(&journal->ordered_release_sequence, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&adapter->published_error, __ATOMIC_RELAXED) == error;
 }
 
@@ -260,9 +264,16 @@ static void backend_unlock(void *lock)
     struct kernel_io_context *context = kernel_io_context_current();
     int changed=0;
     if (context->backend_depth==1 && !context->backend_read) {
-        boaros_lwext4_state_read_lock(lock);
-        changed=journal_publish_locked(adapter);
-        boaros_lwext4_state_unlock(lock);
+        /* An ordinary metadata edit advances no completion sequence. Each
+         * progress owner checks its own publication before leaving the
+         * backend. Only a change needs the coherent journal snapshot. */
+        struct ext4_fs *fs = adapter->device.fs;
+        struct jbd_journal *journal = fs ? fs->jbd_journal : NULL;
+        if (journal && !journal_progress_current(adapter, journal, mount_error(adapter))) {
+            boaros_lwext4_state_read_lock(lock);
+            changed=journal_publish_locked(adapter);
+            boaros_lwext4_state_unlock(lock);
+        }
     }
     boaros_lwext4_unlock(lock);
     if (changed) complete_sync_waiters(adapter);
@@ -877,7 +888,12 @@ static int writeback_mount_times(struct lwext4_mount_adapter *adapter, bool wait
             struct lwext4_node *head = adapter->dirty_times;
             if (!head || (join_atime && head->dirty_fields!=EXT4_TIME_ATIME)) break;
             reclaiming = head->reclaiming_dirty;
-            if (reclaiming && !wait) {
+            /* Growing files already owe an inode update. Keep their dirty
+             * timestamps for admission with the reserved data. Explicit
+             * sync and unmount still drain all timestamps. */
+            bool with_data=!wait && (head->dirty_fields&EXT4_TIME_MTIME) &&
+                __atomic_load_n(&head->delalloc.blocks,__ATOMIC_RELAXED);
+            if (with_data || (reclaiming && !wait)) {
                 /* Journal progress can be needed by the unlink itself. */
                 if (!head->dirty_next) break;
                 time_unlink_dirty(head);
@@ -3616,16 +3632,17 @@ static void retire_resolved_inode(void *context)
     retire_freed_inode(lwext4_instance(node->instance), node->inode, node);
 }
 
-/* The dentry remains live under the parent and inode writers. A cache pin
- * can replace the usual orphan lifetime only for unsent data. Leave both
- * data and reservations intact until the journal accepts the deletion. */
-static bool claim_dirty_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target)
+/* The last dentry, idle cache pages and deferred timestamps can all
+ * retire with the inode. Keep them intact until the journal accepts the
+ * combined operation. A live file or any other borrower needs an orphan. */
+static bool claim_cached_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target)
 {
     struct kernel_vfs_node *node = &target->node;
     if (!adapter->device.fs->jbd_journal || !node->instance->page_cache ||
         node->mapping_state || (node->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG)
         return false;
-    unsigned pages = kernel_page_cache_unlink_pins(node);
+    KERNEL_LOCK_SCOPE(cache_guard);
+    unsigned pages = kernel_page_cache_unlink_pins(node, &cache_guard);
     if (!pages) return false;
     TIMESTAMP_SCOPE(times, adapter);
     unsigned pins = 1U + pages + (target->dirty_previous != NULL);
@@ -3634,7 +3651,7 @@ static bool claim_dirty_unlink(struct lwext4_mount_adapter *adapter, struct lwex
     return true;
 }
 
-static void finish_dirty_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target)
+static void finish_cached_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target)
 {
     struct kernel_vfs_node *node = &target->node, *pin = NULL;
     {
@@ -3659,16 +3676,16 @@ static int ext4_backend_remove_resolved(struct kernel_vfs_mount *mount,
         return -KERNEL_EINVAL;
     struct lwext4_node *target = (struct lwext4_node *)node;
     bool orphan;
-    bool dirty = false;
+    bool cached = false;
     if (target->write_completion) exclusive = false;
     if (exclusive && (__atomic_load_n(&node->references, __ATOMIC_ACQUIRE) != 1 ||
                       __atomic_load_n(&target->delalloc.blocks, __ATOMIC_RELAXED))) {
-        dirty = claim_dirty_unlink(adapter, target);
-        exclusive = dirty;
+        cached = claim_cached_unlink(adapter, target);
+        exclusive = cached;
     }
     int result = ext4_unlink_child_resolved(adapter->mount_point, parent, name,
         directory, node->inode, &orphan, exclusive ? retire_resolved_inode : NULL, node);
-    if (dirty) finish_dirty_unlink(adapter, target);
+    if (cached) finish_cached_unlink(adapter, target);
     /* VFS still owns the target through its dentry. If it or another path is
      * kept, the normal final close owns reclaim and any cleanup retry. */
     if (result == EOK && orphan) node->unlinked = 1;

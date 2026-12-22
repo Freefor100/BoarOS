@@ -2008,15 +2008,17 @@ static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *wo
     if (!operation->error) operation->error = jbd_journal_error(journal);
     if (!operation->error && !edit) operation->error = ext4_trans_record_super(mp);
     if (!operation->error) operation->error = trans->error;
+    struct ext4_fs *held = NULL;
     if (!operation->error && !edit)
-        operation->error = jbd_trans_prepare_operation(trans);
+        operation->error = jbd_trans_prepare_accept(trans, &held);
     result = operation->error;
     if (journal->grouped) {
         uint64_t now = !result && mp->journal_runtime.now_ns ?
             mp->journal_runtime.now_ns(mp->journal_runtime.context) : 0;
         unsigned request = 0;
         {
-        EXT4_STATE_SCOPE(state, &mp->fs);
+        struct ext4_state_guard state __attribute__((cleanup(ext4_state_end))) =
+            held ? (struct ext4_state_guard){held} : ext4_state_begin(&mp->fs);
         /* accept may free the embedded operation. Remove its caller link,
          * but retain the active owner through acceptance or complete abort. */
         ext4_operation_detach_locked(operation, result != EOK);
@@ -4797,6 +4799,12 @@ void ext4_file_drain_reservations(ext4_file *file)
 void ext4_file_release_reservations(ext4_file *file,uint64_t size)
 {
     if (!file->delalloc)return;
+    /* The inode writer owns this tree. A fully written file has no
+     * reservation to return to the filesystem accounting state. */
+    if (RB_EMPTY(&file->delalloc->tree)) {
+        ext4_file_drain_reservations(file);
+        return;
+    }
     struct ext4_fs *fs=&file->mp->fs;size_t block=fs->bdev->lg_bsize;
     { EXT4_STATE_SCOPE(state,fs);
       uint64_t count=delalloc_range(file->delalloc,(size+block-1)/block,UINT64_C(1)<<32,true);
@@ -7096,7 +7104,9 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
     EXT4_MP_LOCK(mp);
     int result=ENOTSUP;
     if (!fs->jbd_journal || !fs->jbd_journal->grouped ||
-        !ext4_fs_serial_writer(fs) || ext4_current_operation(fs)) goto Unlock;
+        ext4_current_operation(fs)) goto Unlock;
+    bool parallel=!ext4_fs_serial_writer(fs);
+    if (parallel && (data_result || !fs->os_locks || !fs->os_locks->resource_acquire)) goto Unlock;
     /* Only complete from the new mappings when the prepared spans cover
      * every logical block through EOF. The serial mount qualification keeps
      * those mappings stable from transaction acceptance through home I/O. */
@@ -7106,6 +7116,11 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
         bool pending;
         if (file->mp!=mp || !file->delalloc || !sets[i].count ||
             sets[i].count>EXT4_BLOCK_BATCH_MAX) goto Unlock;
+        /* Parallel mount writeback holds each inode writer. Only fresh
+         * ranges use ordered journal data without a direct I/O phase. */
+        if (parallel && (file->fsize || sets[i].count!=1 || sets[i].spans[0].offset ||
+            !sets[i].spans[0].size || !__atomic_load_n(&file->delalloc->fresh_extent,__ATOMIC_RELAXED)))
+            goto Unlock;
         bool journaled=false;
         unsigned block=fs->bdev->lg_bsize;
         for (unsigned j=0;j<sets[i].count;j++) {
@@ -7142,6 +7157,7 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
     struct ext4_data_completion completion={0};
     struct ext4_small_writeback *batch=ext4_malloc(sizeof(*batch));
     if (!batch) {result=ENOMEM;goto Unlock;}
+Retry:
     result=ext4_trans_start_mode(mp,false,false);
     if (!result) {
         batch->files=files;
@@ -7150,7 +7166,32 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
         batch->prepared=0;
         batch->allocation.allocated=0;
         ext4_current_operation(fs)->small_writeback=batch;
-        while (batch->prepared<count) {
+        if (parallel) {
+            /* Acquire every inode before the first block-group lock. The
+             * VFS lock order is by object address, not by inode number. */
+            uint32_t keys[EXT4_SMALL_WRITEBACK_MAX];
+            for (unsigned i=0;i<count;i++) {
+                unsigned j=i;
+                while (j && keys[j-1]>files[i]->inode) {
+                    keys[j]=keys[j-1];
+                    j--;
+                }
+                keys[j]=files[i]->inode;
+            }
+            for (unsigned i=0;!result && i<count;i++)
+                result=ext4_operation_require_resource(fs,EXT4_RESOURCE_INODE,keys[i]);
+            /* Fresh files start in their inode group. Visit each expected
+             * group once, in ascending order, before the allocation loop. */
+            uint32_t per_group=ext4_get32(&fs->sb,inodes_per_group);
+            uint32_t previous=UINT32_MAX;
+            for (unsigned i=0;!result && i<count;i++) {
+                uint32_t group=(keys[i]-1)/per_group;
+                if (group==previous) continue;
+                previous=group;
+                result=ext4_operation_require_resource(fs,EXT4_RESOURCE_BLOCK_GROUP,group);
+            }
+        }
+        while (!result && batch->prepared<count) {
             unsigned i=batch->prepared;
             ext4_file local=*files[i];
             result=ext4_write_spans_small(&local,files[i],sets[i].spans,sets[i].count,EXT4_WRITE_BUFFERED,NULL);
@@ -7159,6 +7200,13 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
         }
         result=ext4_balloc_finish_allocation(&batch->allocation,result);
         result=ext4_trans_finish(mp,result);
+        /* A full group can redirect an allocation to a group earlier than
+         * one already held. Replay the aborted transaction with the new
+         * resource in order, never its private byte counts or mappings. */
+        if (parallel && result==EAGAIN && ext4_operation_resource_retry(fs)) {
+            for (unsigned i=0;i<count;i++) sets[i].spans[0].written=0;
+            goto Retry;
+        }
         if (!result) {
             EXT4_STATE_SCOPE(state,fs);
             for (unsigned i=0;i<count;i++) files[i]->fsize=batch->results[i].size;
