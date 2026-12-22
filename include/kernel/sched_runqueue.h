@@ -40,6 +40,10 @@ struct kernel_sched_runqueue {
     struct kernel_avl_node *dl_ready, *dl_throttled;
     uint32_t dl_reserved;
     struct kernel_task *ready_wait_first[KERNEL_SCHED_NICE_LEVELS];
+#if BOAROS_MAX_CPUS == 1
+    struct kernel_task *ready_read_first[KERNEL_SCHED_NICE_LEVELS];
+    unsigned serving_read;
+#endif
     uint64_t min_vruntime;
     uint64_t cgroup_refill;
 #if BOAROS_USER_SMP

@@ -3874,15 +3874,6 @@ static int ext4_backend_pread_batch(struct kernel_vfs_node *node,
     const struct file_read_completion forward = {file_read_completed, &progress};
     unsigned flags = EXT4_PREAD_PAD_EOF |
         (read_loan && !adapter->locks.resource_acquire ? EXT4_PREAD_DETACH_LAST : 0);
-#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_SHIFT == 12
-    /* An unaligned 4 KiB demand read can span two pages. Bound the shared
-     * mount guard to 8 KiB and keep it only for overlapping short reads:
-     * otherwise a writer can run ahead of the whole group on the only CPU.
-     * The count selects a lock scope; the mapping loan protects the data. */
-    bool short_read = (flags & EXT4_PREAD_DETACH_LAST) && count <= 2 && !adapter->instance.read_only;
-    if (short_read && __atomic_fetch_add(&adapter->short_reads, 1U, __ATOMIC_RELAXED))
-        flags &= ~EXT4_PREAD_DETACH_LAST;
-#endif
     int result;
     struct lwext4_node *live=(struct lwext4_node *)node;
     uint64_t epoch;
@@ -3900,9 +3891,6 @@ static int ext4_backend_pread_batch(struct kernel_vfs_node *node,
     else
         result = ext4_fpread_batch(lwext4_node_file(node), spans, count, workspace, progress.size,
             completion ? &forward : NULL, flags);
-#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_SHIFT == 12
-    if (short_read) __atomic_fetch_sub(&adapter->short_reads, 1U, __ATOMIC_RELAXED);
-#endif
     for (size_t i = 0; i < count; i++)
         file_read_result(&progress, &spans[i], !(progress.completed & (UINT32_C(1) << i)));
     return result ? ext4_node_io_error(node, result) : 0;
@@ -4500,10 +4488,10 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
 #endif
     }
     if (update_time) return false;
-#if BOAROS_MAX_CPUS == 1
+#if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_SIZE > 4096U
     if (length>1024U) {
         /* An incumbent filesystem writer or waiter keeps its qualification. */
-        return BOAROS_PAGE_SIZE>4096U && (offset&BOAROS_PAGE_MASK) &&
+        return (offset&BOAROS_PAGE_MASK) &&
             offset==current_size && fs->bdev->lg_bsize==4096U &&
             !kernel_rwlock_busy_locked(&adapter->backend_lock.serial,1) &&
             ext4_file_accept_resident_block(file,offset);

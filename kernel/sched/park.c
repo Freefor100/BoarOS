@@ -711,7 +711,8 @@ void kernel_wait_notification_wake(struct kernel_wait_notification *notification
         {
             KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
             unsigned flags = notification->direct == KERNEL_WAIT_DELIVERY_HANDOFF ?
-                SCHED_READY_HANDOFF : 0;
+                SCHED_READY_HANDOFF :
+                notification->direct == KERNEL_WAIT_DELIVERY_READ ? SCHED_READY_READ : 0;
             (void)notify_locked(&notification->token, KERNEL_WAIT_WOKEN, 1, flags);
         }
 #else

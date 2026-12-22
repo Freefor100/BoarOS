@@ -61,6 +61,9 @@ struct kernel_cpu {
     unsigned rotate_other;
     uint64_t wait_notification_sequence;
     unsigned wait_notification_depth;
+#if BOAROS_MAX_CPUS == 1
+    unsigned ready_reads;
+#endif
 #if BOAROS_MAX_CPUS > 1
     uint32_t logical_id, state, events, outbound;
     struct { uint64_t period, next_deadline; int armed, direct; } timer;
@@ -218,6 +221,18 @@ static inline int kernel_cpu_publish_events(struct kernel_cpu *cpu,unsigned even
 #endif
 #define KERNEL_CPU_RESCHED_SCHEDULE 1U
 #define KERNEL_CPU_RESCHED_TIMER    2U
+#define KERNEL_CPU_RESCHED_READ     4U
+/* A buffered write has made progress. Defer selection to the usual
+ * reschedule boundary, after dropping any file and cache locks. */
+static inline void kernel_cpu_offer_read_turn(void)
+{
+#if BOAROS_MAX_CPUS == 1
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (__builtin_expect(cpu->ready_reads != 0, 0) &&
+        !(__atomic_load_n(&cpu->need_resched, __ATOMIC_RELAXED) & KERNEL_CPU_RESCHED_READ))
+        __atomic_fetch_or(&cpu->need_resched, KERNEL_CPU_RESCHED_SCHEDULE | KERNEL_CPU_RESCHED_READ, __ATOMIC_RELEASE);
+#endif
+}
 static inline void kernel_cpu_request_schedule(struct kernel_cpu *cpu)
 {
     __atomic_fetch_or(&cpu->need_resched, KERNEL_CPU_RESCHED_SCHEDULE, __ATOMIC_RELEASE);

@@ -18,8 +18,6 @@ struct lwext4_mount_adapter {
     struct boaros_lwext4_domain backend_lock;
 #if BOAROS_MAX_CPUS > 1
     struct kernel_raw_lock timestamp_lock;
-#elif BOAROS_PAGE_SHIFT == 12
-    unsigned short_reads;
 #endif
     struct ext4_lock locks;
     struct kernel_thread_join journal_worker, checkpoint_worker;

@@ -879,6 +879,19 @@ snapshot:
         if (first && kernel_wait_queue_registrations(r->completion)) {
             if (!wakes) {
                 device->statistics.wakes++;
+#if BOAROS_MAX_CPUS == 1
+                /* Only the owner of a successful synchronous read can retire
+                 * and publish its pages now. Capacity and batch wakes can
+                 * still have other prerequisites. */
+                if (r->completion == &r->done && r->result == KERNEL_BLOCK_STATUS_OK &&
+                    r->wire.header.type == VIRTIO_BLOCK_REQUEST_IN && r->data_length <= 8U * 1024U) {
+                    struct kernel_wait_notification wake;
+                    if (kernel_wait_notification_prepare(r->completion, &wake, 0)) {
+                        if (wake.direct) wake.direct = KERNEL_WAIT_DELIVERY_READ;
+                        kernel_wait_notification_wake(&wake);
+                    }
+                } else
+#endif
                 if (kernel_wait_queue_wake_all(r->completion)) __builtin_trap();
             } else {
                 struct block_irq_wake *wake = &wakes->waits[wakes->count];

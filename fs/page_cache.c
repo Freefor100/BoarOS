@@ -1482,6 +1482,7 @@ static inline bool dirty_mark_entry_indexed(struct kernel_page_cache_entry *entr
         publish_cache_page_state(entry);
     }
     dirty_update_range(entry,begin,end);
+    kernel_cpu_offer_read_turn();
     return first_dirty;
 }
 static inline bool dirty_mark_entry(struct kernel_page_cache_entry *entry,
@@ -4767,9 +4768,9 @@ bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *file, uin
 
 #endif
 
-#if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
-/* The caller holds the inode index. Keep the page vector off the stack
- * of the common single-page read. */
+#if (BOAROS_USER_SMP || (BOAROS_MAX_CPUS == 1 && defined(__riscv))) && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+/* The inode index lock or local interrupt exclusion stabilizes the run.
+ * Only the bytes actually copied contribute to the returned prefix. */
 static __attribute__((noinline)) size_t copy_resident_run_locked(
     struct kernel_page_cache *cache, struct kernel_vfs_node *node,
     uint64_t position, struct kernel_mm *mm, uint64_t address, size_t length, bool *complete)
@@ -4838,7 +4839,7 @@ static inline __attribute__((always_inline)) size_t try_read_resident(const stru
         return 0;
     struct kernel_page_cache *cache = node->instance->page_cache;
     size_t start = position & BOAROS_PAGE_MASK;
-#if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+#if (BOAROS_USER_SMP || (BOAROS_MAX_CPUS == 1 && defined(__riscv))) && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
     const size_t max_len = KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES;
     uint64_t bad_arg = (uint64_t)(node->memory != 0) |
                        (uint64_t)(node->hugetlb != 0) |
@@ -4915,6 +4916,13 @@ static inline __attribute__((always_inline)) size_t try_read_resident(const stru
         if (kernel_rwlock_busy_locked(&record->metadata.lock, 1) || !read_cache_open(node) || position >= size)
             return 0;
     }
+#if defined(__riscv) && !BOAROS_COST_DIAGNOSTICS
+    if (length > BOAROS_PAGE_SIZE - start || length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK)) {
+        if (worker || !complete || address > ARCH_MMU_USER_LIMIT - length) return 0;
+        return copy_resident_run_locked(cache, node, position, mm, address,
+            length > size-position ? size-position : length, complete);
+    }
+#endif
     struct kernel_page_cache_entry *entry = index_find_scalar(node, position >> BOAROS_PAGE_SHIFT);
     if (__builtin_expect(!entry, 0)) return 0;
     _Static_assert(KERNEL_PAGE_CACHE_STATUS_OK == 0, "ready status must be zero");
@@ -6416,7 +6424,7 @@ bool kernel_page_cache_try_write_resident_user_irqs_off(struct kernel_page_cache
     bool full_block = length==4096U && !(start&4095U);
     uint64_t bad_arg = (uint64_t)(cache == NULL) |
                        (uint64_t)(length == 0U) |
-                       (uint64_t)(length > 1024U && !full_block) |
+                       (uint64_t)(length > KERNEL_PAGE_CACHE_SHORT_WRITE && !full_block) |
                        (uint64_t)(length > BOAROS_PAGE_SIZE - start);
     if (__builtin_expect(bad_arg != 0U, 0)) return false;
 
@@ -6945,7 +6953,7 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
         bool in_page_append = BOAROS_PAGE_SIZE > 4096U && count == 4096U &&
             offset == old_size && start && !(start & (4096U - 1U));
 #if BOAROS_MAX_CPUS == 1
-        if ((count <= 1024U || in_page_append) && source->mm &&
+        if ((count <= KERNEL_PAGE_CACHE_SHORT_WRITE || in_page_append) && source->mm &&
             source->user.count == 1 && !source->user.index &&
             offset <= old_size && (start || offset < old_size) &&
             copy_hot_write(cache, node, offset, old_size, source, count, ticket, count == ready)) {
@@ -6982,6 +6990,7 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
         size_t skew = 0;
 #if ARCH_UACCESS_NATIVE && (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1)
         bool small_append = (count <= 1024U ||
+            (BOAROS_MAX_CPUS == 1 && count < KERNEL_PAGE_CACHE_SHORT_WRITE) ||
             (BOAROS_USER_SMP && BOAROS_PAGE_SIZE > 4096U && count == 4096U)) &&
             !start && offset == old_size &&
             !source->direct && source->mm && source->user.count == 1 && !source->user.index;
