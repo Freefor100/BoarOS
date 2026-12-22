@@ -23,19 +23,28 @@ class ScriptAdaptationTests(unittest.TestCase):
                                str(self.source), str(self.target)], capture_output=True, text=True)
 
     def test_only_two_execution_lines_change_and_original_is_preserved(self):
+        for kind in ('static', 'dynamic'):
+            command = f'./runtest.exe -w entry-{kind}.exe clocale_mbfuncs'
+            (self.root / f'run-{kind}.sh').write_text(command + '\n' + command + '_extra\n')
         result = self.adapt()
         self.assertEqual(result.returncode, 0, result.stderr)
         adapted = self.target.read_text()
-        for name in ('run-static.sh', 'run-dynamic.sh'):
-            adapted = adapted.replace('"$BOAROS_CASE_SHELL" sh ./' + name, './' + name)
+        for kind in ('static', 'dynamic'):
+            name = f'run-{kind}.sh'
+            adapted = adapted.replace(f'"$BOAROS_CASE_SHELL" sh "$0.{kind}"', './' + name)
+            command = f'./runtest.exe -w entry-{kind}.exe clocale_mbfuncs'
+            original = command + '\n' + command + '_extra\n'
+            self.assertEqual((self.root / name).read_text(), original)
+            self.assertEqual((self.root / f'adapted.sh.{kind}').read_text(),
+                             original.replace('-w', '-t 30 -w', 1))
         self.assertEqual(adapted, self.original)
         self.assertEqual(self.source.read_text(), self.original)
 
     def test_native_scripts_continue_and_keep_their_output(self):
-        result = self.adapt()
-        self.assertEqual(result.returncode, 0, result.stderr)
         for name, status in (('static', 7), ('dynamic', 9)):
             (self.root / ('run-' + name + '.sh')).write_text('echo ORIGINAL-' + name + '\nexit ' + str(status) + '\n')
+        result = self.adapt()
+        self.assertEqual(result.returncode, 0, result.stderr)
         shell = self.root / 'multicall-shell'
         shell.write_text('#!/bin/sh\n[ "$1" = sh ] || exit 125\nshift\nexec /bin/sh "$@"\n')
         shell.chmod(0o755)

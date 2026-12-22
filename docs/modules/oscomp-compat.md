@@ -72,7 +72,7 @@ IOzone 和 lmbench 调整了调度或采样参数，复核性能时要保留这�
 | 适用范围 | 兼容层处理方式 | 客观原因与语义依据 |
 | :--- | :--- | :--- |
 | **`iozone`** | 通过 `chrt -r 1` 选择优先级 1 的实时轮转调度，临时将 `sched_rr_timeslice_ms` 设为 50 毫秒，组结束后恢复原值 | 调度顺序影响子进程各自的计速窗口。判分器取单进程最大值，四个进程完成全部工作的用时还需另外测量。[调度与计速分析](../learning/oscomp-test-issues.md#14-iozone-计速窗口与调度配置) |
-| **`libc-test`** | [临时钩子脚本](../../tests/oscomp/libctest-hook.sh)显式调用当前 C 库目录 BusyBox 执行入口脚本 | 官方盘 `run-static.sh` 与 `run-dynamic.sh` 缺少 `#!/bin/sh`，Linux `execve()` 依规范返回 `-ENOEXEC` |
+| **`libc-test`** | [临时钩子脚本](../../tests/oscomp/libctest-hook.sh)用当前 C 库目录的 BusyBox 执行临时脚本，给静态和动态的 `clocale_mbfuncs` 单独设置 `-t 30` | 官方盘 `run-static.sh` 与 `run-dynamic.sh` 缺少 `#!/bin/sh`，Linux `execve()` 依规范返回 `-ENOEXEC` |
 | **`lmbench`** | 建立缺失路径链接，导出 `ENOUGH=10000` 并为 22 条命令附加 `-N 3` | 避开 QEMU 动态翻译下 `compute_enough()` 试探抖动退化至 1 秒窗口，在不改变核心测量路径下压缩采样耗时，详见[lmbench 采样分析](../learning/oscomp-test-issues.md#15-lmbench-测量内容与采样设置) |
 | **`ltp`** | 把 `$LTPROOT/testcases/bin` 放在当前 C 库目录之前，按测例选择附加工具或解释器 | 避免 Lua 目录里的同名 `test.sh` 覆盖 LTP 的公共函数 |
 | **LoongArch musl 动态程序** | 通过 `LD_PRELOAD=/boaros-tools/linux-sched.so` 装入四个调度函数 | 盘内 musl 的这四个入口直接报告 `ENOSYS`。[包装函数](../../tests/oscomp/sched_compat.c)通过 `syscall()` 转发给内核，由内核检查权限和参数。例如 `sched_setscheduler(pid, policy, param)` 对应 `syscall(119L, (long)pid, (long)policy, param)` |
@@ -85,7 +85,7 @@ IOzone 和 lmbench 调整了调度或采样参数，复核性能时要保留这�
 | :--- | :--- | :--- |
 | **e2fsprogs 1.47.2** | `mke2fs`、`mkfs.ext2/3/4`、`mke2fs.conf`、`debugfs` | 弥补测试盘缺格式化与调试工具的缺口（`mkfs01`、`fanotify22` 等，移植补丁处理版本探测与设备名后置 `-R` 选项） |
 | **GNU Coreutils 9.5** | `stat`、`df`、`date` | 弥补精简版 BusyBox 缺失 `--printf`、`-T/-x/-P` 与相对日期解析的缺口（`df01.sh`、`ar01.sh`） |
-| **Dash 0.5.12** | `/boaros-tools/dash` | LoongArch 为 11 个脚本名称配置了 Dash。先匹配跳过表，再为实际运行的脚本选择解释器 |
+| **Dash 0.5.12** | `/boaros-tools/dash` | LoongArch 为 183 个脚本名称配置 Dash，让 LTP 计时函数读到正确的超时参数。跳过规则仍优先执行 |
 | **Binutils 2.43.1、GNU Awk 5.3.1、file 5.45** | `ar`、`nm`、`readelf`、`gawk`、`file` 与魔数库 | `ar01.sh`、`nm01.sh`、`file01.sh` 的归档、符号与格式识别验证 |
 | **Shadow 4.16.0** | `useradd`、`userdel`、`groupdel` | `add_key05` 临时账户创建、密钥环配额验证与清理 |
 | **iproute2 6.1.0** | `ss` | `sendfile01.sh` 经 `NETLINK_SOCK_DIAG` 核对监听套接字与 `/proc/<pid>/fd` |

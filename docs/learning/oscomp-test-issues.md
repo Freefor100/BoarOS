@@ -379,7 +379,8 @@ File /var/tmp/XXX write bandwidth:5617 KB/sec
      ```
    - LTP `20240524` 的 `include/lapi/syscalls/loongarch.in` 列出了 `getrlimit 163` 和 `setrlimit 164`。因此 `getrlimit03` 在 LoongArch 上尝试调用 163 号入口，得到 `ENOSYS`（没有这个系统调用）。
 4. **`libc-test` 无 Shebang 入口脚本问题**：
-   - 官方发布盘中 `libc-test` 的 `run-static.sh` 与 `run-dynamic.sh` 首行均为 `./runtest.exe -w ...`，**没有 `#!/bin/sh` 解释器头部（Shebang）**。Linux 内核执行 `execve`（`221`）要求可执行脚本以 `#!` 开头，否则返回 `-ENOEXEC`（`-8`）。因此 BoarOS 通过 [libctest-hook.sh](../../tests/oscomp/libctest-hook.sh) 将执行改写为显式通过 Shell 解析运行（`"$BOAROS_CASE_SHELL" sh ./run-static.sh` 与 `./run-dynamic.sh`）。
+   - 官方发布盘中 `libc-test` 的 `run-static.sh` 与 `run-dynamic.sh` 首行均为 `./runtest.exe -w ...`，**没有 `#!/bin/sh` 解释器头部（Shebang）**。Linux 内核执行 `execve`（`221`）要求可执行脚本以 `#!` 开头，否则返回 `-ENOEXEC`（`-8`）。[启动脚本](../../tests/oscomp/libctest-hook.sh)在 `/tmp` 下生成临时副本，由当前 C 库目录的 BusyBox 显式执行。
+   - `clocale_mbfuncs` 在 C 区域设置下检查单字节与宽字符的转换，还要遍历从 0 到 `0x10ffff` 的字符编码。按指令数计时后，原版执行器的默认 5 秒期限可能在检查完成前到达。两架构的临时脚本分别调用 `./runtest.exe -t 30 -w entry-static.exe clocale_mbfuncs` 和 `./runtest.exe -t 30 -w entry-dynamic.exe clocale_mbfuncs`。`-t 30` 让执行器最多等待 30 个客机秒，`-w` 指定承载测试函数的程序。其他子项沿用原有期限。
 
 ### 4.3 `sigtimedwait` / `sigwaitinfo` 专项语义说明
 
@@ -424,9 +425,10 @@ BusyBox 提供了许多基础命令，具体支持哪些选项取决于构建配
 3. **缺少 `ext2`/`ext3`/`ext4` 制盘与调试工具（`mkfs01`、`fanotify22` 等）**：
    - 问题：测试盘缺少 `mke2fs`、`mkfs.ext2/3/4` 与 `debugfs`；其中 `fanotify22` 通过 `debugfs -w` 主动制造磁盘元数据错误，以测试内核文件访问监控接口 `fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID, ...)` 与 `fanotify_mark(..., FAN_MARK_FILESYSTEM, FAN_FS_ERROR, ...)` 能否准确上报 `FAN_FS_ERROR`（文件系统错误事件）。
    - 补齐：离线静态编译 **`e2fsprogs 1.47.2`** 的 `mke2fs`、`mke2fs.conf` 与 `debugfs`，在 `/bin/` 建立软链接并设置 `MKE2FS_CONFIG=/boaros-tools/mke2fs.conf`。
-4. **LoongArch BusyBox `hush` 脚本解释器计时缺陷与 11 个脚本的解释器选择**：
-   - **根因**：LoongArch 测试盘自带的 `/bin/sh` 是 BusyBox 的 `hush`。LTP 公共框架 `tst_test.sh` 在计算脚本内部期限时，先把 `sec=300` 设为局部变量再调用 `_tst_multiply_timeout sec`，子函数内执行 `eval "local timeout=\$$1"` 试图按变量名读出父函数局部变量 `sec`。`hush` 执行该语法时把 `timeout` 展开为空，导致限时变成 `0h 0m 0s`，LTP 计时辅助进程随即向测试进程组发送 `SIGTERM` 请求终止。有些脚本会提前退出，有些仍能输出已完成检查的摘要。判断得分时要查看 `Summary:` 中的 `passed`。
-   - **解释器选择。** LoongArch 的[单项入口](../../tests/oscomp/ltp-case.sh)为 11 个脚本名称配置了 Dash 0.5.12（`/boaros-tools/dash`）。这 11 项是 `if-route-addlarge.sh`、`if-updown.sh`、`ar01.sh`、`nm01.sh`、`file01.sh`、`df01.sh`、`arping01.sh`、`route-redirect.sh`、`sendfile01.sh`、`mcast-group-multiple-socket.sh` 和 `mcast-group-same-group.sh`。Dash 能正确读取局部变量。按初赛配置，脚本将默认 300 秒乘以 `LTP_TIMEOUT_MUL=3` 得到 900 秒。外层监督器独立计时，仍在 300 秒时请求终止。
+4. **LoongArch 上 LTP 脚本为何打印零秒超时**
+   - LTP 公共脚本 `tst_test.sh` 把默认期限存入局部变量 `sec`，再调用 `_tst_multiply_timeout sec`。这里传入的是变量名，计时函数需要从调用者的作用域中取出它的值。发布盘的 BusyBox `hush` 在这一步读到空值，计算出的期限变成了零。
+   - 计时辅助程序 `tst_timeout_kill` 随即打印超时提示并调用 `kill(-pid, SIGTERM)`。负号表示向编号为 `pid` 的进程组发信号。脚本进程号与监督器建立的进程组号可能不同。若日志紧接着出现 `No such process`，说明目标进程组不存在，脚本仍可继续执行并输出摘要。
+   - [单项入口](../../tests/oscomp/ltp-case.sh)在 LoongArch 上为 183 个脚本名称选择工具分区中的 Dash，覆盖两个 C 库目录的绑定挂载、网络、控制组等脚本。Dash 能正确读取局部变量，默认 300 秒乘以 `LTP_TIMEOUT_MUL=3` 得到 900 秒。外层监督器独立计时，仍在 300 秒时请求终止。
 5. **动态展开库、共享测试块设备与仍缺的外部工具**：
    - **`libgcc_s.so.1`**：放入 `/boaros-tools/libgcc_s.so.1`，并在 `glibc` 组运行时追加至 `LD_LIBRARY_PATH`，使 `pthread_cancel` 栈展开不再报错。
    - **共享测试分区 `$LTP_DEV`**。初赛引导配置把辅助盘的第三分区（2 GiB，默认格式为 ext4）交给需要独立测试盘的测例，设置 `LTP_DEV=/dev/vdb3` 和 `LTP_DEV_FS_TYPE=ext4`。测例负责挂载和卸载。收到此分区的释放请求时，`ltp-device.sh` 检查挂载表，确认已经卸载后直接结束释放流程，避免对固定分区执行回环设备解绑。[引导配置](../../tests/oscomp/prepare.py) · [设备释放脚本](../../tests/oscomp/ltp-device.sh)

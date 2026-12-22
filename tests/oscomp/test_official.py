@@ -265,7 +265,9 @@ while [ ! -s "$1" ]; do sleep 0.01; done
         for arch in ('riscv', 'loongarch'):
             for libc in ('glibc', 'musl'):
                 for name in ('if-route-addlarge.sh', 'if-updown.sh',
-                             'route-redirect.sh', 'mcast-group-multiple-socket.sh'):
+                             'route-redirect.sh', 'mcast-group-multiple-socket.sh',
+                             'fs_bind_rbind07-2.sh', 'mcast-queryfld06.sh', 'unshare01.sh',
+                             'other.sh', 'fs_bind25.sh', 'fs_bind01.sh.extra'):
                     with self.subTest(arch=arch, libc=libc, name=name):
                         shell = f'/{libc}/busybox'
                         script = f'/{libc}/ltp/testcases/bin/{name}'
@@ -273,9 +275,11 @@ while [ ! -s "$1" ]; do sleep 0.01; done
                             str(allow), '90', shell, script],
                             env=dict(os.environ, BOAROS_EVAL_ARCH=arch),
                             capture_output=True, text=True, timeout=5)
-                        expected = ['-i', '90', '/boaros-tools/dash', script] if arch == 'loongarch' else [
+                        dash = arch == 'loongarch' and name not in (
+                            'other.sh', 'fs_bind25.sh', 'fs_bind01.sh.extra')
+                        expected = ['-i', '90', '/boaros-tools/dash', script] if dash else [
                             '90', shell, script]
-                        if name in ('route-redirect.sh', 'mcast-group-multiple-socket.sh'):
+                        if name == 'route-redirect.sh' or name.startswith('mcast-'):
                             expected.insert(0, '-r')
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(result.stdout.splitlines(), expected)
