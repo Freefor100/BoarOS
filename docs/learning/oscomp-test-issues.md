@@ -6,7 +6,7 @@
 
 双盘布局、启动种子、工具分区与单项监督器的工作过程见[比赛评测环境与启动流程](../modules/oscomp-compat.md)。
 
-- **按评测组与专题快速导航**：[`basic`](#21-basic-的-test_brk-截断问题) · [`BusyBox`](#22-busybox-的-kill-测例) · [`libc-test`](#42-架构原生-abi-与-libc-test-入口脚本) · [`IOzone`](#14-iozone-计速窗口与调度配置) · [`iperf` / `netperf`](#13-iperf-官方六项测试命令与流量路径) · [`lmbench`](#15-lmbench-测量内容与采样设置) · [`LTP` 测例差异](#23-ltp-测例断言与版本差异) · [`LTP` 跳过表（188 项）](#6-ltp-跳过表与分类统计) · [`final-2026`](#7-final-2026-阶段测例与判分细节说明) · [评测环境改进参考](#8-面向官方评测环境与测例套件的改进参考汇总)
+- **按评测组与专题快速导航**：[指令计时与超时](#icount) · [`basic`](#21-basic-的-test_brk-截断问题) · [`BusyBox`](#22-busybox-的-kill-测例) · [`libc-test`](#42-架构原生-abi-与-libc-test-入口脚本) · [`IOzone`](#14-iozone-计速窗口与调度配置) · [`iperf` / `netperf`](#13-iperf-官方六项测试命令与流量路径) · [`lmbench`](#15-lmbench-测量内容与采样设置) · [`LTP` 测例差异](#23-ltp-测例断言与版本差异) · [`LTP` 跳过表（186 项）](#6-ltp-跳过表与分类统计) · [`final-2026`](#7-final-2026-阶段测例与判分细节说明) · [评测环境改进参考](#8-面向官方评测环境与测例套件的改进参考汇总)
 
 ---
 
@@ -14,7 +14,7 @@
 
 ### 1.1 运行环境约束
 
-1. **运行环境与时间预算。** [本地初赛框架](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/run_qemu.py)用系统模拟器（Quick Emulator，QEMU）分别启动 RISC-V 64（RV64）和 LoongArch 64（LA64）客机。[固定配置](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/config.json)为每台客机分配单核、1 GiB 内存（`-smp 1 -m 1G`）和 3,600 秒整机预算。我们在 2026 年 11 至 12 月参加的线上评测采用 7,200 秒预算。两种环境都要从开机算起，前面各组的耗时会影响最后能运行多少项 LTP 测例。
+1. **运行环境与时间预算。** [本地初赛框架](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/run_qemu.py)用系统模拟器（Quick Emulator，QEMU）分别启动 RISC-V 64（RV64）和 LoongArch 64（LA64）客机。[固定配置](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/config.json)为每台客机分配单核、1 GiB 内存（`-smp 1 -m 1G`）和 3,600 秒整机预算。我们在 2026 年 11 至 12 月参加的线上评测采用 7,200 秒预算。两种环境都要从开机算起，前面各组的耗时会影响最后能运行多少项 LTP 测例。客机中测例的计时方式见[第 1.6 节](#icount)。
 2. **启动时怎样取得随机数。** 初赛命令提供 `virtio-net` 网卡，缺少虚拟随机数设备 `virtio-rng`。启动程序 [seed.c](../../tests/oscomp/seed.c) 从 `/dev/vdb` 偏移 4,096 字节处的记录中读出 64 字节种子，将这个 4,096 字节的槽位写零，等待 `fsync(raw)` 成功后才向内核申报 256 位熵。下面节选种子记录校验通过后的关键步骤，`transfer` 的最后一个参数为 1 时执行写入。
 
    ```c
@@ -254,6 +254,58 @@ File /var/tmp/XXX write bandwidth:5617 KB/sec
 > [!NOTE]
 > **关于第 13 项 `lat_proc exec` 的发布盘输入说明**：发布脚本先运行 `lat_proc -P 1 exec`，之后才把 `hello` 复制到 `/tmp/hello`；且发布盘的 `hello` 是缺少 `#!` 解释器声明的文本文件。`lat_proc` 直接调用 `execve("/tmp/hello", argv, NULL)`，父进程只等待子进程退出，因此即使 `execve` 失败也会打印耗时。核对该项结果时应结合实际输出与子进程状态判读（[发布脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/lmbench/lmbench_testcode.sh)）。
 
+<a id="icount"></a>
+
+### 1.6 初赛改用指令计时后，为什么宿主只过了几秒，客机却已超时？
+
+以 `lftest` 为例。它连续写入 100 次，每次写入 1 MiB（1,048,576 字节）后都调用 `fsync(fd)`，等文件数据和必要的元数据同步到存储设备，再继续写下一块。改用指令计时后，宿主机上只过去几秒，测例自己的 30 秒计时器就可能到期。要解释这个现象，需要把**平台给整台虚拟机的运行预算**和**测例在客机内部看到的时间**分开。
+
+#### 两个时钟怎样前进
+
+初赛的 RISC-V 和 LoongArch 启动命令都加入了以下参数，见[兼容分支的启动选项](../../tests/oscomp/run.py)。
+
+```sh
+-icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm
+```
+
+平台仍按宿主机实际经过的时间计算整机预算。过去未启用 `-icount` 时，QEMU 的虚拟时钟在客机运行期间随宿主时间推进。启用上述参数后，客机里同样一秒钟可能经历两种不同的过程。
+
+- **处理器持续执行指令。** `shift=3` 规定每执行一条客机指令，虚拟时间前进 2³ 纳秒，即 8 纳秒。单核连续运行时，1.25 亿条客机指令对应 1 秒虚拟时间，其中包括用户程序和内核执行的指令。`align=off` 允许虚拟时钟走在宿主时钟前面。宿主执行这些指令需要多久，取决于处理器性能、模拟开销和宿主调度。
+- **客机所有处理器都在等待。** `sleep=off` 允许虚拟时钟直接前进到下一个定时事件。比如脚本调用 `sleep 1`，如果客机没有其他可运行任务，宿主可能很快就能看到脚本继续执行。磁盘读写仍由宿主处理，虚拟时钟前进一秒并不会使宿主磁盘也完成一秒钟的工作。
+
+`-rtc base=utc,clock=vm` 让虚拟实时时钟（Real-Time Clock，RTC）按协调世界时（Coordinated Universal Time，UTC）设置初始日期和时间，此后跟随虚拟时钟。BoarOS 的单项监督器用单调时钟 `CLOCK_MONOTONIC` 计算经过的时间。调整日期或时区无法改变这段等待期限。
+
+因此，不能给所有测例套用一个固定的时间换算倍数。在比较 `cyclictest` 的唤醒延迟、`lmbench` 的单次操作耗时或 `IOzone` 的吞吐量时，应同时注明 QEMU 的计时参数。测试程序用客机时间计算速率，评测平台用宿主时间决定还能继续运行多少项。
+
+#### 哪一层先到期，哪一层就可能结束测例
+
+| 计时者 | 从何时开始、等待什么 | 初赛兼容分支的处理 |
+| --- | --- | --- |
+| 平台评测程序 | 从客机启动起计算整机耗时，所有测试组共用预算 | 线上预算为 7,200 秒宿主时间，本地参考框架的配置见[第 1.1 节](#11-运行环境约束) |
+| BoarOS 的 [LTP 单项监督器](../../tests/oscomp/case.c) | 从准备子进程开始，等待该项退出，覆盖程序启动和文件系统准备等工作 | 原先的 90 秒客机期限会提前中断部分正常任务。现行期限为 300 秒，到期先请求退出，再给 2 秒清理和输出摘要 |
+| LTP 的 C 测试框架 | 用 `alarm()` 监视测试进度。收到框架的进度通知后重新计时，一项测试可以有多个计时阶段 | [LTP 组入口](../../tests/oscomp/init.sh)设置 `LTP_TIMEOUT_MUL=3`，将默认超时余量从 30 秒放宽到 90 秒，再加上测例声明的运行时长 |
+| LTP 的公共脚本 `tst_test.sh` | 启动计时辅助进程，等待脚本设定的期限 | 默认 300 秒乘以 3 得到 900 秒。对采用此默认值的脚本，外层 300 秒监督会先到期 |
+| `libc-test` 的 `runtest.exe` | 启动子程序后通过 `sigtimedwait()` 等待子进程状态改变，默认最多等 5 秒 | 只给 `clocale_mbfuncs` 的静态和动态入口传入 `-t 30`。该执行器独立计时，不读取 LTP 的倍率 |
+
+#### 同一种计时变化，怎样影响不同测例
+
+**字符转换检查消耗了大量指令。** `clocale_mbfuncs` 逐个检查字符编码，循环中还要搜索宽字符表。单核持续执行时，5 秒约对应 6.25 亿条客机指令。原版程序可能在遍历结束前被执行器终止。对同一批静态和动态程序，单独将等待期限延长到 30 秒后，两架构的 musl 程序都能完成遍历并通过检查。glibc 程序则在退出前报告高位字节转换失败，说明原来的超时信息掩盖了字符转换本身的差异。[静态与动态入口的调用参数](#42-架构原生-abi-与-libc-test-入口脚本)
+
+**同步写入要等宿主返回设备完成记录。** 在开头的 `lftest` 中，每轮同步都可能让客机进入空闲状态。这里有两道独立的期限。LTP 在用户态限制测试等待时间，放宽到 90 秒后，四组都能按原工作量完成 100 次写入和同步。块设备驱动原先还给单次请求设置了 30 秒期限。如果驱动仅凭客机时钟到期就复位设备，仍在处理的请求也会失败。初赛兼容分支在块设备启用中断后，等待设备报告请求结果。有已提交的请求时，驱动还会每隔约 1 毫秒客机时间复查完成队列。复查时若请求仍未完成，驱动继续保留缓冲区并等待。启动早期的轮询仍保留原有期限。[块设备完成与等待机制](../modules/oscomp-compat.md#客机的计时与宿主机的磁盘操作)
+
+**一次异常退出可能影响后面整批文件系统测试。** `copy_file_range01`、`fallocate06` 等测例共用辅助盘分区 `/dev/vdb3`。如果测例在卸载前被终止，后续格式化工具会发现该分区仍处于挂载状态，拒绝创建文件系统。此时即使 `fanotify` 系列测例一条通知断言都还没执行，也会在准备阶段退出。监督器现在为每项建立独立的挂载命名空间。最后一个持有者退出后，内核可回收该项留下的挂载树。下一项继承监督器的挂载视图，分区内容仍由各测例自行准备。
+
+**固定等待时间也会影响测例选择。** `if-updown.sh` 和 `if-route-addlarge.sh` 仅发包间隔就需要约 99.8 秒客机时间，原先 90 秒的外层期限不足以完成全部检查。放宽外层期限后，两个脚本都能执行完整流程。评估它们占用多少整机预算时，应从宿主记录的起止时刻计算。[发包次数和间隔](#6-ltp-跳过表与分类统计)
+
+#### 怎样从日志判断超时原因
+
+先在同一测例的开始和结束标记之间寻找最早的异常，再核对退出状态与[判分摘要](#怎样读-ltp-日志)。要比较两种时钟，可以在宿主收到 `BOAROS-CASE START` 和 `BOAROS-CASE END` 时分别记录时间。两次记录之差是宿主从串口观察到的耗时，结束行中的 `elapsed_ms` 则是监督器在客机中测得的毫秒数。
+
+- `BOAROS-CASE TIMEOUT seconds=300` 由外层监督器打印。`Test timeouted, sending SIGKILL!` 来自 LTP 的 C 测试框架。同一项重复打印后者，表示框架正在重试终止操作。若此前已有部分检查完成，应按实际输出的 `Summary:` 计分。
+- `FAIL clocale_mbfuncs [timed out]` 表示 `runtest.exe` 等待到期。`[status 1]` 表示子程序已退出并报告失败，需要查看前面的断言。
+- `/dev/vdb3 is mounted; will not make a filesystem here!` 表示格式化被拒绝。应向前查找上一次挂载该分区的测例及其退出过程。
+- `0h 0m 0s` 和 `1193046h 28m 15s` 是两类运行环境异常。前者来自 LoongArch 脚本解释器读取局部变量失败，后者来自 RISC-V 测例与运行库传递浮点返回值的约定不同。解决方法分别是选用 Dash 和匹配正确的 musl 动态装载器，详见[第 5.2 节](#52-缺失工具缺失共享库与精简版-busybox-命令能力不足)。
+
 ---
 
 ## 2. 怎样区分测试程序、接口版本与判分差异
@@ -360,6 +412,7 @@ File /var/tmp/XXX write bandwidth:5617 KB/sec
 | :--- | :--- | :--- | :--- |
 | `acl1` | POSIX ACL（访问控制列表，Access Control List）开发库 `libacl` | `#ifndef HAVE_LIBACL` 分支输出 `The acl library was missing upon compilation.` 并返回 `TCONF` | `0` 分，非内核缺陷 |
 | `io_setup01` | 异步输入输出（Asynchronous Input/Output，AIO）库 `libaio` | 制盘时，LTP 的 `configure` 检查目标平台的 `libaio.h` 和库中的 `io_setup` 符号。缺少依赖时，`HAVE_LIBAIO` 条件分支把程序编译成配置跳过入口，兼容分支以 `published-without-libaio` 跳过该项。 | 恢复此项需要用目标平台的开发库重新编译原程序。直接调用同一内核接口的 `io_setup02` 随 LTP 组运行。 |
+| `route-change-netlink-dst.sh`、`route-change-netlink-gw.sh`、`route-change-netlink-if.sh` | 用于构造和解析 Netlink 消息的用户态库 `libmnl` 及其头文件 `libmnl/libmnl.h` | 三个脚本共用辅助程序 `route-change-netlink`。制盘时，构建系统未检测到所需依赖，未定义 `HAVE_LIBMNL`。发布程序只会输出 `TCONF: libmnl library and headers are required`，表示因构建配置缺失而跳过。 | 四组均在准备网络接口后跳过，三项各得 0 分。原定的 10,000 次目的网络、网关或出口接口切换均未执行。需在交叉编译环境中补齐目标架构和 C 库对应的开发包，重新编译辅助程序后制盘。仅在运行时补装共享库无法恢复编译时排除的测试代码。[构建检查](https://github.com/linux-test-project/ltp/blob/20240524/m4/ltp-libmnl.m4) · [辅助程序源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/network/stress/route/route-change-netlink.c) |
 | `userns01`、`userns06` | Linux 进程能力库（Linux capabilities library，`libcap`）的开发头文件和链接库 | 制盘时，LTP 检查 `sys/capability.h` 以及 `libcap` 中的 `cap_compare()`。发布程序编译时未定义 `HAVE_LIBCAP`，RISC-V 和 LoongArch 的 glibc、musl 四组均在进入测试主体前输出 `TCONF: System is missing libcap`，退出状态为 32。 | `userns01` 检查用户命名空间内未映射的用户和组身份，以及子进程的有效和许可能力。`userns06` 检查不同身份的子进程执行 `execve()` 后的能力集合。运行这两项的测试主体需要用目标平台的 `libcap` 开发库重新构建原程序。 [构建检查](https://github.com/linux-test-project/ltp/blob/20240524/m4/ltp-cap.m4) · [`userns01` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/containers/userns/userns01.c) · [`userns06` 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/containers/userns/userns06.c) |
 | `pthread_cancel` 相关测例 | GCC 栈展开库 `libgcc_s.so.1` | 评测盘 `/glibc/lib/` 下完全缺少 `libgcc_s.so.1`；glibc 实现 `pthread_cancel` 时需 `dlopen("libgcc_s.so.1")` 调用 `_Unwind_Resume`，失败后运行终止报错 `File not found` | BoarOS 兼容环境挂载的 `/boaros-tools`（`/dev/vdb1`）提供了 `libgcc_s.so.1` 并在运行时链接补齐（见第 5 节） |
 
@@ -392,7 +445,7 @@ long sig = syscall(SYS_rt_sigtimedwait, &uthese, &uinfo, NULL, 8UL);
 
 `uthese` 是等待的信号集合，`uinfo` 接收取到的信号信息。第四个参数为 `NULL` 时没有等待期限，传入 `struct timespec` 的地址时则按给定的相对时长等待，超时后报告 `EAGAIN`。最后的 `8UL` 是这两个架构上内核信号集的字节数。
 
-发布盘中的 `sigwaitinfo01` 和 `sigtimedwait01` 都把空信号集交给 C 库，且在第一项测试中以无限等待方式调用。子进程发送 `SIGUSR1`，父进程执行信号处理函数，测例期待 C 库随后以 `EINTR` 返回。musl 的 `sigtimedwait()` 收到 `EINTR` 后再次等待，`sigwaitinfo()` 也使用这层封装。空信号集没有可以消费的信号，重复等待直到测例框架发出 30 秒超时。两种架构上的 Linux 和 BoarOS 使用发布盘原版 musl 程序均复现，glibc 对应项目分别通过 9 条和 11 条断言。RISC-V 和 LoongArch 的 musl 组跳过这两项，两架构的 glibc 组继续运行原版测例。 [LTP 信号等待公共代码](https://github.com/linux-test-project/ltp/blob/20240524/libs/libltpsigwait/sigwait.c) [musl 信号等待封装](https://github.com/ifduyue/musl/blob/v1.2.5/src/signal/sigtimedwait.c)
+发布盘中的 `sigwaitinfo01` 和 `sigtimedwait01` 都把空信号集交给 C 库，且在第一项测试中以无限等待方式调用。子进程发送 `SIGUSR1`，父进程执行信号处理函数，测例期待 C 库随后以 `EINTR` 返回。musl 的 `sigtimedwait()` 收到 `EINTR` 后再次等待，`sigwaitinfo()` 也使用这层封装。空信号集没有可以消费的信号，重复等待直到测例框架的内部计时器到期。两种架构上的 Linux 和 BoarOS 使用发布盘原版 musl 程序均复现，glibc 对应项目分别通过 9 条和 11 条断言。RISC-V 和 LoongArch 的 musl 组跳过这两项，两架构的 glibc 组继续运行原版测例。 [LTP 信号等待公共代码](https://github.com/linux-test-project/ltp/blob/20240524/libs/libltpsigwait/sigwait.c) [musl 信号等待封装](https://github.com/ifduyue/musl/blob/v1.2.5/src/signal/sigtimedwait.c)
 
 ---
 
@@ -546,10 +599,11 @@ musl 目录没有 `cpuset_cpu_hog`、`cpuset_mem_hog` 和 `cpuset_memory_test`�
 | **`basic` 的 `brk`** | 发布程序自带的包装函数用 `int` 返回 64 位堆顶地址，丢失高 32 位 | BoarOS 初赛四组各得 1/3 分，合计稳定丢失 8 分 | 用上游 `a9acdc21` 修正后的包装函数重新构建，并按指针宽度打印堆顶地址 |
 | **`BusyBox` 判分清单** | `judge_busybox-glibc.py` 内置 `kill 10` 与 `busybox_cmd.txt` 的 `sh -c 'sleep 5' & ./busybox kill $!` 字符串不匹配 | 实际 `kill` 测试已通过并记 1 分，判分器仍额外生成一条 0 分的 `busybox kill 10` | 将判分器内置清单与 `busybox_cmd.txt` 保持同步 |
 | **`libc-test` 入口脚本** | `run-static.sh` 与 `run-dynamic.sh` 缺少 `#!` 解释器声明 | 直接调用 `execve()` 执行这两个文本文件会得到 `ENOEXEC` | 增加 `#!/bin/sh`，或分别运行 `sh ./run-static.sh` 和 `sh ./run-dynamic.sh` |
+| **初赛指令计时** | 客机时钟与宿主时钟推进速度不同 | 测例内部可能提前超时，跨计时模式的吞吐和延迟读数也会改变 | 公布完整计时参数，使用相同配置生成性能参考值，并分别记录宿主整机耗时与客机单项超时来源 |
 | **初赛随机数来源** | 启动命令缺少虚拟随机数设备 | 依赖此设备的内核需要另行准备启动种子，否则普通随机数请求可能等待就绪 | 在 RISC-V 和 LoongArch 启动命令中分别配置 `virtio-rng-device` 和 `virtio-rng-pci`，并指定宿主随机数来源 |
-| **发布盘运行环境与构建依赖** | 盘内缺少账户、`libgcc_s.so.1` 和部分命令，制盘时还缺少 `libaio`、`libcap` 开发库 | 前者影响程序启动和准备，后者会使编译器直接排除部分测试主体 | 为运行盘补齐账户、共享库和命令。为交叉编译环境安装目标架构开发库后重新构建受影响的测例 |
+| **发布盘运行环境与构建依赖** | 盘内缺少账户、`libgcc_s.so.1` 和部分命令，制盘时还缺少 `libaio`、`libcap`、`libmnl` 开发库 | 前者影响程序启动和准备，后者会使编译器直接排除部分测试主体 | 为运行盘补齐账户、共享库和命令。为交叉编译环境安装目标架构开发库后重新构建受影响的测例 |
 | **LTP 遍历方式** | `-f` 只检查普通文件，测试数据和需要主控进程的辅助程序也会被单独启动 | 部分程序缺少参数、输入或终止信号 | 按 `runtest/*` 清单启动测试，给需要的程序提供参数。若仍遍历目录，应明确排除 `sched_datafile` 和只能由主控程序启动的辅助项 |
 | **LTP 断言与版本** | `mremap05` 用 `TPASS` 打印数值错误，`statx11` 可能将设备名裁成空串，`fsmount02` 和 `epoll_ctl04` 的预期与参考版本有差异 | 可能漏报数值错误、提前终止或误判返回值 | 修正结果标记，为设备名查找增加结束条件，按目标内核版本和架构核对标志、错误码与系统调用表 |
-| **LoongArch 用户环境** | 盘内 musl 的四个调度入口直接报告 `ENOSYS`，BusyBox 的 `hush` 在计时函数中取不到外层局部变量 | 调度请求未进入内核。受影响的脚本会把期限算成零，随即收到终止信号 | 重新构建并核对四个调度入口，使用能正确解释 LTP 计时函数的命令解释器 |
+| **LoongArch 用户环境** | 盘内 musl 的四个调度入口直接报告 `ENOSYS`，BusyBox 的 `hush` 在计时函数中取不到外层局部变量 | 调度请求未进入内核。受影响的脚本会把期限算成零，计时辅助程序随即尝试向目标进程组发送终止信号 | 重新构建并核对四个调度入口，使用能正确解释 LTP 计时函数的命令解释器 |
 | **IOzone 的统计口径** | 判分只取单进程最大值，其他进程可能提前停表 | 读者看不到完成固定总量所需的时间，也难以判断写入是否包含磁盘同步 | 记录文件系统和日志模式。可用 `-x` 关闭提前停表，另按整组实际完成量统计写入返回和全部同步完成时的吞吐 |
 | **决赛文档和配置** | BuildStorm 判分器预期 LoongArch 使用 12 核，公开说明指定 8 核。CAgent 文档写满分 200 | 按说明运行会收到核数提示。按判分程序计算，CAgent 满分为 199.1 | 在启动说明和判分程序中采用同一核数，并按任务权重与奖励条件更新分值表 |
