@@ -147,15 +147,30 @@ static void resource_reclamation_case(struct kernel_heap *heap)
         if(active.live_allocations-before.live_allocations>peak_allocations)
             peak_allocations=active.live_allocations-before.live_allocations;
         callbacks.resource_release(&domain);callbacks.unlock(&domain);
-        assert(!domain.resources.rbh_root);
+        assert(!domain.resources.rbh_root && domain.idle_group);
         kernel_heap_get_statistics(heap,&after);
-        assert(after.live_allocations==before.live_allocations && after.current_pages==before.current_pages);
+        assert(after.live_allocations==before.live_allocations+1 && after.current_pages<=before.current_pages+1);
     }
     fprintf(stderr,"resource storage: 2048 operations, %u allocation calls, peak=%llu allocations/%llu pages\n",
         allocation_calls-calls,(unsigned long long)peak_allocations,(unsigned long long)peak_pages);
-    assert(peak_pages<=4 && peak_allocations==3 && allocation_calls-calls==2048*3);
+    assert(peak_pages<=4 && peak_allocations==4 && allocation_calls-calls==2048*3);
+    /* The previous group is detached from the active index. A matching
+     * acquisition must reuse it even when a new allocation would fail. */
+    struct ext4_operation reuse={.fs=&fs};
+    struct boaros_lwext4_resource *idle=domain.idle_group;
+    callbacks.lock(&domain);
+    allocation_fail=0;
+    assert(!callbacks.resource_acquire(&domain,&reuse,EXT4_RESOURCE_BLOCK_GROUP,15,NULL));
+    assert(!domain.idle_group && domain.resources.rbh_root==idle);
+    callbacks.resource_release(&domain);
+    allocation_fail=-1;
+    callbacks.unlock(&domain);
+    assert(!domain.resources.rbh_root && domain.idle_group==idle);
     boaros_lwext4_lock_fini(&domain);
-    printf("PASS 2048 distinct high inode keys: no request heap allocation; each operation returns registry/heap/pages; active peak=%llu allocations/%llu pages\n",
+    kernel_heap_get_statistics(heap,&after);
+    assert(!domain.idle_group && after.live_allocations==before.live_allocations &&
+           after.current_pages==before.current_pages);
+    printf("PASS 2048 distinct high inode keys: one idle group retained until teardown; active peak=%llu allocations/%llu pages\n",
         (unsigned long long)peak_allocations,(unsigned long long)peak_pages);
 }
 static void shared_group_retry_case(struct kernel_heap *heap)

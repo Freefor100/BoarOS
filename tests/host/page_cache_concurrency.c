@@ -526,9 +526,17 @@ int __wrap_ext4_fpwrite_batch(ext4_file *file,struct file_write_span *spans,unsi
     return __real_ext4_fpwrite_batch(file,spans,count);
 }
 
+int __real_ext4_fpwrite_mapped_batch(ext4_file *,struct file_write_span *,unsigned);
+int __wrap_ext4_fpwrite_mapped_batch(ext4_file *file,struct file_write_span *spans,unsigned count)
+{
+    hold_range_writeback(file,spans,count);
+    return __real_ext4_fpwrite_mapped_batch(file,spans,count);
+}
+
 int __real_ext4_fpwrite_mapped_try(ext4_file *,struct file_write_span *,unsigned);
 int __wrap_ext4_fpwrite_mapped_try(ext4_file *file,struct file_write_span *spans,unsigned count)
 {
+    hold_range_writeback(file,spans,count);
     if (file==write_error_file) {
         unsigned fault=__atomic_exchange_n(&write_error,0,__ATOMIC_ACQ_REL);
         if (fault) return inject_write_error(file,spans,count,fault);
@@ -1332,11 +1340,62 @@ static void mount_writeback_cases(struct kernel_page_cache *cache,
         }
     }
 }
+/* Reject the first direct phase before the device owns any page. Retry
+ * must restore admission, write the original bytes and release every loan. */
+static int busy_phase;
+static enum kernel_block_status image_write_phase(void *context,
+    kernel_block_phase_next_fn next, const void *source, const void *cursor, int unordered)
+{
+    (void)unordered;
+    if (busy_phase) {
+        busy_phase=0;
+        return KERNEL_BLOCK_STATUS_NOT_SUBMITTED;
+    }
+    struct kernel_block_span span;
+    while (next(source,&cursor,&span)) {
+        enum kernel_block_status status=image_write(context,span.offset,span.buffer,span.size);
+        if (status) return status;
+    }
+    return KERNEL_BLOCK_STATUS_OK;
+}
+
+static void mapped_window_retry(struct kernel_page_cache *cache,
+    struct kernel_vfs_mount *mount,struct lwext4_mount_adapter *adapter)
+{
+    enum { LENGTH=512U*1024U };
+    struct kernel_vfs_file file={0};
+    assert(!kernel_vfs_create(mount,"/direct-window",0600,&file));
+    struct kernel_vfs_node *node=kernel_vfs_file_node(&file);
+    unsigned char *data=malloc(LENGTH);
+    assert(data);
+    for (unsigned pass=0;pass<2;pass++) {
+        size_t done;
+        memset(data,0x35+pass,LENGTH);
+        assert(!kernel_vfs_pwrite(&file,0,data,LENGTH,&done) && done==LENGTH);
+        if (!pass && LENGTH/BOAROS_PAGE_SIZE>BOAROS_PAGE_CACHE_WRITEBACK_PAGES)
+            busy_phase=1;
+        assert(!kernel_page_cache_writeback_range_borrowing(cache,node,0,UINT64_MAX,NULL,true));
+        assert(!busy_phase);
+        struct kernel_page_cache_concurrency_state state;
+        kernel_page_cache_get_concurrency_state(cache,&state);
+        assert(!state.entry_borrows);
+        assert(!ext4_journal_group_drain(adapter->mount_point));
+        assert(!kernel_page_cache_invalidate_node(cache,node));
+        memset(data,0,LENGTH);
+        assert(!kernel_vfs_pread(&file,0,data,LENGTH,&done,NULL) && done==LENGTH);
+        for (size_t j=0;j<done;j++) assert(data[j]==0x35+pass);
+    }
+    free(data);
+    assert(!kernel_vfs_close(&file));
+    puts("PASS full writeback window: growth, overwrite, clean invalidation, matching disk data and zero page borrows");
+}
+
 static void small_files_sync_case(struct kernel_page_cache *cache,const char *path)
 {
     image_fd=open(path,O_RDWR);assert(image_fd>=0);
     struct stat st;assert(!fstat(image_fd,&st));
     struct kernel_block_device disk={.read=image_read,.write=image_write,.flush=image_flush,
+        .write_phase=image_write_phase,.write_phase_bytes=512U*1024U,
         .capacity_bytes=st.st_size,.logical_block_size=512,.cache_mode=KERNEL_BLOCK_CACHE_WRITEBACK};
     struct kernel_vfs_mount mount={0};
     assert(!kernel_vfs_mount_ext4(&mount,&disk,&backend_heap,cache,0));
@@ -1357,6 +1416,7 @@ static void small_files_sync_case(struct kernel_page_cache *cache,const char *pa
     }
     assert(found);
     mount_writeback_cases(cache,&mount,directory,0);
+    mapped_window_retry(cache,&mount,adapter);
     assert(!kernel_page_cache_start_worker(cache));
     const size_t lengths[]={512,BOAROS_PAGE_SIZE+513,2*BOAROS_PAGE_SIZE+17};
     unsigned char *bytes=malloc(lengths[2]);
@@ -4851,6 +4911,12 @@ int main(int argc, char **argv)
     if(argc==2)ordinary_reclaim_borrow(&heap,&pages,argv[1]);
     if(argc==2)executor_durable_progress(&heap,&pages,argv[1]);
 owners:
+#if BOAROS_USER_SMP
+    /* Return unused per-CPU base pages before comparing with the empty
+     * allocators captured before any worker started. */
+    physical_page_drain_base_spares(&pages);
+    physical_page_drain_base_spares(&backend_pages);
+#endif
     assert(!physical_page_allocator_audit(&pages));
     assert(physical_page_available(&pages) == baseline);
     struct kernel_heap_statistics backend_stats;

@@ -7064,7 +7064,8 @@ int ext4_fwrite(ext4_file *file, const void *buffer, size_t size, size_t *writte
 }
 
 static int ext4_fpwrite_batch_mode(ext4_file *file, struct file_write_span *spans,
-    unsigned count, enum ext4_write_mode mode, struct file_writeback_wait *wait)
+    unsigned count, enum ext4_write_mode mode, struct file_writeback_wait *wait,
+    const ext4_file *snapshot)
 {
 	if (!file || !file->mp || count > EXT4_FILE_WRITEBACK_MAX || (count && !spans)) return EINVAL;
     const struct file_data_source **sources = NULL;
@@ -7077,12 +7078,12 @@ static int ext4_fpwrite_batch_mode(ext4_file *file, struct file_write_span *span
     }
 	EXT4_MP_LOCK(file->mp);
     ext4_file local;
-    uint64_t initial_size;
-    {
-        EXT4_STATE_SCOPE(state, &file->mp->fs);
+    if (snapshot) local = *snapshot;
+    else {
+        EXT4_STATE_READ_SCOPE(state, &file->mp->fs);
         local = *file;
-        initial_size = file->fsize;
     }
+    uint64_t initial_size = local.fsize;
     int r = sources ? ext4_write_spans(&local, file, spans, count, mode, sources, wait) :
         ext4_write_spans_small(&local, file, spans, count, mode, wait);
     const struct ext4_lock *locks=file->mp->fs.os_locks;
@@ -7103,11 +7104,11 @@ static int ext4_fpwrite_batch_mode(ext4_file *file, struct file_write_span *span
 }
 
 int ext4_fpwrite_batch(ext4_file *file, struct file_write_span *spans, unsigned count)
-{ return ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_BUFFERED, NULL); }
+{ return ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_BUFFERED, NULL, NULL); }
 
 int ext4_fpwrite_batch_wait(ext4_file *file, struct file_write_span *spans,
     unsigned count, struct file_writeback_wait *wait)
-{ return ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_BUFFERED, wait); }
+{ return ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_BUFFERED, wait, NULL); }
 
 int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *sets,
     unsigned count, int *data_result)
@@ -7247,8 +7248,9 @@ Unlock:
 }
 
 static int ext4_write_mapped(ext4_file *file, struct file_write_span *spans, unsigned count,
-    struct ext4_block_write *writes, bool try_only)
+    struct ext4_block_write *writes, ext4_file *growth)
 {
+    bool try_only = growth != NULL;
     struct ext4_fs *fs = &file->mp->fs;
     struct jbd_journal *journal = fs->jbd_journal;
     size_t block = fs->bdev->lg_bsize;
@@ -7275,8 +7277,13 @@ static int ext4_write_mapped(ext4_file *file, struct file_write_span *spans, uns
             (goal && goal->data_sequence > journal->durable_sequence))) result = ENOTSUP;
         if (!result && try_only &&
             (spans[count-1].offset > file->fsize ||
-             spans[count-1].size > file->fsize - spans[count-1].offset))
+             spans[count-1].size > file->fsize - spans[count-1].offset)) {
+            /* The caller still holds the inode I/O reader. Carry this
+             * size snapshot into growth preparation. The transaction
+             * checks the current inode size before allocating blocks. */
+            *growth = *file;
             result = ENOTSUP;
+        }
     }
     if (result) goto out;
 
@@ -7338,34 +7345,36 @@ out:
 }
 
 static __attribute__((noinline)) int ext4_write_mapped_small(ext4_file *file,
-    struct file_write_span *spans, unsigned count, bool try_only)
+    struct file_write_span *spans, unsigned count, ext4_file *growth)
 {
     struct ext4_block_write writes[EXT4_BLOCK_BATCH_MAX];
-    return ext4_write_mapped(file, spans, count, writes, try_only);
+    return ext4_write_mapped(file, spans, count, writes, growth);
 }
 
 static int ext4_write_mapped_mode(ext4_file *file, struct file_write_span *spans,
-    unsigned count, bool try_only)
+    unsigned count, ext4_file *growth)
 {
     if (count <= EXT4_BLOCK_BATCH_MAX)
-        return ext4_write_mapped_small(file, spans, count, try_only);
+        return ext4_write_mapped_small(file, spans, count, growth);
     if (count > EXT4_FILE_WRITEBACK_MAX) return ENOTSUP;
     struct ext4_block_write *writes = ext4_malloc(count * sizeof(*writes));
     if (!writes) return ENOTSUP;
-    int result = ext4_write_mapped(file, spans, count, writes, try_only);
+    int result = ext4_write_mapped(file, spans, count, writes, growth);
     ext4_free(writes);
     return result;
 }
 
 int ext4_fpwrite_mapped_batch(ext4_file *file, struct file_write_span *spans, unsigned count)
-{ return ext4_write_mapped_mode(file, spans, count, false); }
+{ return ext4_write_mapped_mode(file, spans, count, NULL); }
 
 int ext4_fpwrite_mapped_try(ext4_file *file, struct file_write_span *spans, unsigned count)
 {
-    int result = ext4_write_mapped_mode(file, spans, count, true);
+    ext4_file growth = {0};
+    int result = ext4_write_mapped_mode(file, spans, count, &growth);
     if (result != ENOTSUP || !count || count > EXT4_FILE_WRITEBACK_MAX) return result;
     struct file_writeback_wait wait = {0};
-    result = ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_FRESH_TRY, &wait);
+    result = ext4_fpwrite_batch_mode(file, spans, count, EXT4_WRITE_FRESH_TRY, &wait,
+        growth.mp ? &growth : NULL);
     if ((result == EAGAIN && !wait.device_phase) || result == ENOMEM || result == ENOSPC)
         return ENOTSUP;
     return result;
@@ -7376,7 +7385,7 @@ int ext4_fpwrite_mapped_try(ext4_file *file, struct file_write_span *spans, unsi
 int ext4_fpwrite_direct(ext4_file *file, struct file_write_span *span)
 {
     if (!file || !file->mp || file->mp->fs.jbd_journal) return EINVAL;
-    return ext4_fpwrite_batch_mode(file, span, 1, EXT4_WRITE_SYNCHRONOUS, NULL);
+    return ext4_fpwrite_batch_mode(file, span, 1, EXT4_WRITE_SYNCHRONOUS, NULL, NULL);
 }
 
 int ext4_fpwrite(ext4_file *file, uint64_t offset, const void *buffer, size_t size, size_t *written)

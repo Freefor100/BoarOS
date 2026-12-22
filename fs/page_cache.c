@@ -1500,12 +1500,16 @@ static void dirty_mark(struct kernel_page_cache_entry *entry, size_t begin, size
 {
     dirty_mark_entry(entry, begin, end, true);
 }
-static void dirty_clear(struct kernel_page_cache_entry *entry)
+static inline void dirty_uncharge(struct kernel_page_cache_record *r,
+    const struct kernel_vfs_node *node, size_t pages)
 {
-    if (!entry->dirty_indexed) {
-        if (entry->dirty_end) __builtin_trap();
-        return;
-    }
+    struct kernel_writeback_domain *domain=node->instance->writeback.domain;
+    if (domain) domain_charge(&domain->dirty_bytes,pages * BOAROS_PAGE_SIZE,0);
+    if (r->group) __atomic_fetch_sub(&r->group->dirty,pages,__ATOMIC_RELAXED);
+}
+
+static void dirty_remove_indexed(struct kernel_page_cache_entry *entry)
+{
     struct kernel_page_cache_record *r=entry->cache->record;
     struct kernel_page_cache_dirty *dirty=kernel_vfs_node_dirty_pages(entry->node);
 #if BOAROS_MAX_CPUS > 1
@@ -1523,9 +1527,6 @@ static void dirty_clear(struct kernel_page_cache_entry *entry)
         if (r->started && !r->stopping) cache_wake(&r->work);
     }
 #endif
-    struct kernel_writeback_domain *domain=entry->node->instance->writeback.domain;
-    if (domain) domain_charge(&domain->dirty_bytes,BOAROS_PAGE_SIZE,0);
-    if (r->group) __atomic_fetch_sub(&r->group->dirty,1,__ATOMIC_RELAXED);
     if (!dirty->count) {
         if (!RB_EMPTY(&dirty->tree)) __builtin_trap();
         if (r->dirty_cursor==dirty) {r->dirty_cursor=dirty->queue_next;r->dirty_scan_index=0;}
@@ -1536,11 +1537,22 @@ static void dirty_clear(struct kernel_page_cache_entry *entry)
         dirty->queue_next=dirty->queue_previous=NULL;
     }
     entry->dirty_begin=entry->dirty_end=0;
-    publish_cache_page_state(entry);
 #if BOAROS_PAGE_CACHE_DIRTY_BLOCKS
     entry->dirty_blocks=0;
 #endif
 }
+
+static void dirty_clear(struct kernel_page_cache_entry *entry)
+{
+    if (!entry->dirty_indexed) {
+        if (entry->dirty_end) __builtin_trap();
+        return;
+    }
+    dirty_remove_indexed(entry);
+    dirty_uncharge(entry->cache->record,entry->node,1);
+    publish_cache_page_state(entry);
+}
+
 static void dirty_round_begin(struct kernel_page_cache_record *r)
 {
     if (r->dirty_cursor && r->dirty_remaining) return;
@@ -8116,7 +8128,7 @@ static bool can_writeback_mapped(struct kernel_page_cache_entry *entry, uint64_t
         __atomic_load_n(&entry->writes, __ATOMIC_RELAXED)) return false;
     size_t block = entry->node->instance->writeback_block_size;
     uint64_t start = entry->page_index << BOAROS_PAGE_SHIFT;
-    if (!block || entry->dirty_begin % block || entry->dirty_end % block ||
+    if (!block || start >= limit || entry->dirty_begin % block || entry->dirty_end % block ||
         entry->dirty_end > limit - start) return false;
 #if BOAROS_PAGE_CACHE_DIRTY_BLOCKS
     if (dirty_block_size(entry) &&
@@ -8162,10 +8174,58 @@ static int submit_mapped_writeback(struct kernel_vfs_node *node,
     return result;
 }
 
+/* A successful mapped submission has completed every selected span of
+ * one inode. The I/O reader and the closed write gates still pin these
+ * versions. Publish clean and not-in-writeback together before reopening. */
+static void complete_mapped_batch(struct kernel_page_cache_record *record,
+    struct kernel_page_cache_entry **entries, const struct file_write_span *spans,
+    size_t count, bool keep_borrows)
+{
+    struct kernel_vfs_node *node = entries[0]->node;
+    (void)spans; /* Used only by writeback accounting diagnostics. */
+    size_t cleaned = 0;
+    if (record->writeback_active < count) __builtin_trap();
+    record->writeback_active -= count;
+    for (size_t first = 0; first < count;) {
+        size_t end = first + PHYSICAL_PAGE_REFERENCE_BATCH_MAX;
+        if (end > count) end = count;
+        {
+            CACHE_INDEX_SCOPE(index, node);
+            for (size_t i = first; i < end; i++) {
+                struct kernel_page_cache_entry *entry = entries[i];
+                if (!entry->writeback) __builtin_trap();
+                if (!entry_retired(entry) && entry->dirty_indexed) {
+                    dirty_remove_indexed(entry);
+                    cleaned++;
+                }
+                entry->retry_blocked = 0;
+                entry->writeback_error = 0;
+                entry->writeback = 0;
+                publish_cache_page_state(entry);
+                __atomic_store_n(&entry->writes, 0, __ATOMIC_RELEASE);
+            }
+        }
+        for (size_t i = first; i < end; i++) {
+            struct kernel_page_cache_entry *entry = entries[i];
+            COST_ADD(WRITEBACK_ACCEPTED, spans[i].written);
+            if (__atomic_load_n(&entry->ready.registrations, __ATOMIC_RELAXED))
+                cache_wake(&entry->ready);
+            if (!keep_borrows) entry_return_locked(entry);
+        }
+        first = end;
+    }
+    if (cleaned) dirty_uncharge(record, node, cleaned);
+    if (!keep_borrows) entry_borrows_sub(record, count);
+}
+
 static void finish_mapped_writeback(struct kernel_page_cache *cache,
     struct kernel_page_cache_entry **entries, const struct file_write_span *spans,
     size_t count, int result, bool not_submitted, bool keep_borrows)
 {
+    if (!result) {
+        complete_mapped_batch(cache->record, entries, spans, count, keep_borrows);
+        return;
+    }
     for (size_t i = 0; i < count; i++) {
         struct kernel_page_cache_entry *entry = entries[i];
         entry->retry_blocked = 0;
@@ -8187,12 +8247,14 @@ static size_t select_writeback_window(struct foreground_writeback *request, bool
 {
     struct kernel_page_cache_record *record = request->cache->record;
     struct kernel_page_cache_entry *entry = dirty_at_or_after(request->node, request->cursor);
+    uint64_t limit = *mapped && request->fresh_candidate ?
+        kernel_vfs_node_size(request->node) : request->end;
     size_t count = 0;
     while (entry && entry->page_index <= request->last && count < request->capacity) {
         request->selected[count++] = entry;
         entry_borrow_indexed(entry);
         COST_ADD(WRITEBACK_VISITS,1);
-        if (*mapped && !can_writeback_mapped(entry, request->end)) *mapped = false;
+        if (*mapped && !can_writeback_mapped(entry, limit)) *mapped = false;
         entry = RB_NEXT(kernel_page_cache_dirty_tree,
             &kernel_vfs_node_dirty_pages(request->node)->tree, entry);
     }
@@ -8200,6 +8262,7 @@ static size_t select_writeback_window(struct foreground_writeback *request, bool
         entry_borrows_add(record, count);
         request->cursor = request->selected[count-1]->page_index + 1;
     }
+    if (request->fresh_candidate && count == 1) *mapped = false;
     if (*mapped) close_mapped_writers(record, request->selected, count);
     return count;
 }
@@ -8210,7 +8273,13 @@ static void writeback_window(void *argument)
     struct kernel_page_cache *cache = request->cache;
     size_t count, used;
     KERNEL_LOCK_SCOPE(io);
-    bool mapped = request->mapped_candidate && kernel_vfs_node_writeback_allowed(request->node);
+    /* Growth uses the same stable entries as mapped overwrites. Qualify
+     * them during selection and return the borrows at completion. Only a
+     * device conflict requires dropping the inode and trying again. */
+    const struct kernel_vfs_backend *ops = request->node->instance->ops;
+    bool fresh = request->fresh_candidate && ops->writeback_mapped && ops->wait_writeback;
+    bool mapped = (request->mapped_candidate || fresh) &&
+        kernel_vfs_node_writeback_allowed(request->node);
     if (mapped) kernel_vfs_node_lock(request->node, &io, 0);
     {
         CACHE_SCOPE(guard,cache);
@@ -8223,11 +8292,11 @@ static void writeback_window(void *argument)
     struct file_write_span single_span;
     while (mapped && count) {
         struct file_write_span *spans = request->workspace ? request->workspace->spans : &single_span;
-        result = submit_mapped_writeback(request->node, request->selected, spans, count, false);
+        result = submit_mapped_writeback(request->node, request->selected, spans, count, fresh);
         bool completed_batch = !result;
         {
             CACHE_SCOPE(guard,cache);
-            bool fallback = result == -KERNEL_EOPNOTSUPP;
+            bool fallback = result == -KERNEL_EOPNOTSUPP || (fresh && result == -KERNEL_EAGAIN);
             finish_mapped_writeback(cache, request->selected, spans, count, result, fallback, fallback);
             /* Finish the current batch and qualify the next with one
              * acquisition. Keep the inode borrow bounded to four batches. */
@@ -8240,18 +8309,20 @@ static void writeback_window(void *argument)
         if (completed_batch) group_returned(cache->record->group);
     }
     kernel_lock_scope_release(&io);
-    if (result == -KERNEL_EOPNOTSUPP) {
+    if (result == -KERNEL_EOPNOTSUPP || (fresh && result == -KERNEL_EAGAIN)) {
         size_t limit = count;
         if (request->mapped_candidate && !request->wide_phase) {
             limit = BOAROS_PAGE_CACHE_WRITEBACK_PAGES;
             request->capacity = limit;
         }
         request->mapped_candidate = false;
-        /* A fresh extent can write straight from the selected pages until
-         * device completion. Other extents still use stable snapshots. */
-        if (request->fresh_candidate && count > 1)
-            result = writeback_resident_pages(cache, request->selected, count,
+        if (result == -KERNEL_EAGAIN) {
+            struct file_writeback_wait wait = {.device_phase = true};
+            result = ops->wait_writeback(request->node->instance, &wait);
+            if (result) kernel_vfs_record_writeback_error(request->node, result);
+            else result = writeback_resident_pages(cache, request->selected, count,
                 request->workspace->spans);
+        }
         if (result == -KERNEL_EOPNOTSUPP) {
             result = 0;
             for (size_t first = 0; first < count && !result; first += limit) {

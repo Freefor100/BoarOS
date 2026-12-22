@@ -4629,15 +4629,13 @@ int jbd_trans_claim_blocks(struct ext4_block_group_ref *bg,struct ext4_block *bl
     if (!range) { if (fresh) jbd_free(group);return ENOMEM; }
     *length=0; *contended=false;
     int result;
+    /* The private edits already retain the accepted versions they started
+     * from. Take another pair only if a commit has since replaced either. */
+    struct ext4_block_payload *desc_snapshot=descriptor->block.payload;
+    struct ext4_block_payload *bitmap_snapshot=bitmap->block.payload;
+    bool borrowed=false;
     for (;;) {
-        struct ext4_block_payload *desc_snapshot,*bitmap_snapshot;
-        {
-            JBD_STATE_READ_SCOPE(journal);
-            desc_snapshot=descriptor->block.buf->current_payload;
-            bitmap_snapshot=bitmap->block.buf->current_payload;
-            ext4_block_payload_get(desc_snapshot);
-            ext4_block_payload_get(bitmap_snapshot);
-        }
+        struct ext4_block_payload *next_desc=NULL,*next_bitmap=NULL;
         /* Checksum work does not hold STATE. If another operation publishes
          * before this candidate is claimed, retry against its new pair. */
         struct ext4_bgroup *accepted=(void *)((uint8_t *)desc_snapshot->data+offset);
@@ -4651,7 +4649,12 @@ int jbd_trans_claim_blocks(struct ext4_block_group_ref *bg,struct ext4_block *bl
             JBD_STATE_SCOPE(journal);
             changed=descriptor->block.buf->current_payload!=desc_snapshot ||
                 bitmap->block.buf->current_payload!=bitmap_snapshot;
-            if (!changed) {
+            if (changed) {
+                next_desc=descriptor->block.buf->current_payload;
+                next_bitmap=bitmap->block.buf->current_payload;
+                ext4_block_payload_get(next_desc);
+                ext4_block_payload_get(next_bitmap);
+            } else {
                 result=jbd_journal_error(journal);
                 if (!result && !valid) result=EUCLEAN;
                 if (!result && ext4_bg_get_free_blocks_count(accepted,sb)) {
@@ -4686,9 +4689,14 @@ int jbd_trans_claim_blocks(struct ext4_block_group_ref *bg,struct ext4_block *bl
                 }
             }
         }
-        ext4_block_payload_put(bitmap_snapshot);
-        ext4_block_payload_put(desc_snapshot);
+        if (borrowed) {
+            ext4_block_payload_put(bitmap_snapshot);
+            ext4_block_payload_put(desc_snapshot);
+        }
         if (!changed) break;
+        desc_snapshot=next_desc;
+        bitmap_snapshot=next_bitmap;
+        borrowed=true;
     }
     if (range) {
         jbd_free(range);
