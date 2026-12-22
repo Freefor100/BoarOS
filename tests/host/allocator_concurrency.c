@@ -56,13 +56,15 @@ static void discard(struct allocation *a, unsigned id)
 }
 static unsigned random_next(unsigned *state)
 { *state ^= *state << 13; *state ^= *state >> 17; *state ^= *state << 5; return *state; }
-static void check_local_reserve(unsigned id)
+static void check_local_reserve(unsigned id, bool batch)
 {
     uint64_t before = physical_page_available(&allocator), pages[PHYSICAL_PAGE_BASE_BATCH];
     for (unsigned n=1;n<=PHYSICAL_PAGE_BASE_BATCH;++n) {
         barrier();
-        for (unsigned k=0;k<n;k++) {
-            assert(physical_page_try_base(&allocator, &pages[k]));
+        assert(physical_page_try_base(&allocator, &pages[0]));
+        if (batch && n > 1) assert(physical_page_allocate_batch(&allocator,pages+1,n-1)==n-1);
+        for (unsigned k=1;k<n;k++) {
+            if (!batch) assert(physical_page_try_base(&allocator,&pages[k]));
             assert(pages[k]==pages[0]+(uint64_t)k*BOAROS_PAGE_SIZE);
         }
         barrier();
@@ -87,7 +89,8 @@ static void *worker(void *argument)
     unsigned id = (unsigned)(uintptr_t)argument, random = 0x9173U + id*4711U;
     kernel_cpu_initialize(&cpu, id, &io);
     cpu.logical_id = id;
-    check_local_reserve(id);
+    check_local_reserve(id, false);
+    check_local_reserve(id, true);
     struct allocation held[32] = {0};
     barrier();
     for (unsigned iteration = 0; iteration < 10000; iteration++) {

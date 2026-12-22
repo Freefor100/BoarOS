@@ -2567,6 +2567,10 @@ static int close_node_file(struct kernel_vfs_node *node)
         kernel_heap_release(node->instance->heap,live->directory_mapping);
         live->directory_mapping=NULL;
     }
+    if (!result && !live->inline_link_length && live->external_link) {
+        kernel_heap_release(node->instance->heap,live->external_link);
+        live->external_link=NULL;
+    }
 #if BOAROS_MAX_CPUS > 1
     struct lwext4_mount_adapter *adapter=lwext4_instance(node->instance);
     if(!result)boaros_lwext4_inode_put(&adapter->backend_lock,
@@ -4258,15 +4262,30 @@ static int ext4_backend_lookup(struct kernel_vfs_node *parent,
 }
 static int ext4_backend_readlink(struct kernel_vfs_node *node, char *buffer, size_t size, size_t *count)
 {
-    const struct lwext4_node *owner = (const struct lwext4_node *)node;
-    if (owner->inline_link_length) {
-        *count = size < owner->inline_link_length ? size : owner->inline_link_length;
-        if (*count) memcpy(buffer, owner->inline_link, *count);
+    struct lwext4_node *owner = (struct lwext4_node *)node;
+    const char *target = owner->inline_link_length ? owner->inline_link :
+        __atomic_load_n(&owner->external_link, __ATOMIC_ACQUIRE);
+    if (target) {
+        size_t length = owner->inline_link_length ? owner->inline_link_length : kernel_vfs_node_size(node);
+        *count = size < length ? size : length;
+        if (*count) memcpy(buffer, target, *count);
         return 0;
     }
     KERNEL_LOCK_SCOPE(inode_guard);
     kernel_vfs_node_lock(node,&inode_guard,0);
-    return lwext4_error(ext4_fpread(lwext4_node_file(node), 0, buffer, size, count));
+    int error = lwext4_error(ext4_fpread(lwext4_node_file(node), 0, buffer, size, count));
+    /* Only a complete read can supply later, longer readlink requests. A
+     * reader pins this inode, including across unlink and name reuse. */
+    if (!error && *count && *count <= KERNEL_FS_PATH_MAX && *count == kernel_vfs_node_size(node)) {
+        char *copy, *empty = NULL;
+        if (!kernel_heap_allocate_nosleep(node->instance->heap, *count, (void **)&copy)) {
+            memcpy(copy, buffer, *count);
+            if (!__atomic_compare_exchange_n(&owner->external_link, &empty, copy, false,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                kernel_heap_release(node->instance->heap, copy);
+        }
+    }
+    return error;
 }
 static int ext4_backend_truncate(struct kernel_vfs_node *node, uint64_t size, uint64_t *actual, int *changed)
 {

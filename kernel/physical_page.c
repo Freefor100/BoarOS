@@ -1629,12 +1629,41 @@ static unsigned allocate_base_batch_locked(struct physical_page_allocator *a,
     return completed;
 }
 
+#if BOAROS_USER_SMP
+/* The low bits hold the number of already allocated pages. Take the
+ * complete prefix in one operation so a simultaneous drain sees only the
+ * tail. A miss leaves the reserve intact for smaller allocations. */
+static inline bool take_local_base(uint64_t *slot, uint64_t *addresses, unsigned wanted)
+{
+    uint64_t range = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while ((range & BOAROS_PAGE_MASK) >= wanted) {
+        uint64_t first = range & ~(uint64_t)BOAROS_PAGE_MASK;
+        unsigned count = range & BOAROS_PAGE_MASK;
+        uint64_t remaining = count > wanted ?
+            (first + (uint64_t)wanted * BOAROS_PAGE_SIZE) | (count - wanted) : 0;
+        if (__atomic_compare_exchange_n(slot, &range, remaining, false,
+                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            for (unsigned i=0; i<wanted; i++) addresses[i]=first+(uint64_t)i*BOAROS_PAGE_SIZE;
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 unsigned physical_page_allocate_batch(struct physical_page_allocator *a,
     uint64_t *addresses,unsigned count)
 {
     if (!addresses || !count || count>PHYSICAL_PAGE_ALLOCATION_BATCH_MAX ||
         !allocator_initialized(a) || !physical_page_allocator_is_finalized(a)) __builtin_trap();
     kernel_assert_can_block();
+#if BOAROS_USER_SMP
+    if (count < PHYSICAL_PAGE_BASE_BATCH && kernel_cpu_get_boot_count() > 1 &&
+        take_local_base(&a->local_base[kernel_cpu_logical_id()].range, addresses, count)) {
+        COST_ADD(PAGE_CALLS,1);COST_ADD(PAGE_ACCEPTED,count);COST_IO_ADD(7,count);
+        return count;
+    }
+#endif
     unsigned completed;
     struct physical_page_reclaim_hooks hooks={0};
     uint64_t available;
@@ -1656,32 +1685,17 @@ _Static_assert(PHYSICAL_PAGE_BASE_BATCH >= 2 &&
     !(PHYSICAL_PAGE_BASE_BATCH & (PHYSICAL_PAGE_BASE_BATCH - 1)) &&
     PHYSICAL_PAGE_BASE_BATCH - 1 <= BOAROS_PAGE_MASK,
     "spare count must fit the low address bits of a split buddy block");
-static bool take_local_base(uint64_t *slot, uint64_t *address)
-{
-    uint64_t range = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    while (range) {
-        unsigned count = range & BOAROS_PAGE_MASK;
-        uint64_t remaining = count > 1 ? range + BOAROS_PAGE_SIZE - 1 : 0;
-        if (__atomic_compare_exchange_n(slot, &range, remaining, false,
-                __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            *address = range & ~(uint64_t)BOAROS_PAGE_MASK;
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool allocate_local_base(struct physical_page_allocator *a, uint64_t *address)
 {
     uint64_t *slot = &a->local_base[kernel_cpu_logical_id()].range;
-    if (take_local_base(slot, address)) return true;
+    if (take_local_base(slot, address, 1)) return true;
 
     struct physical_page_reclaim_hooks hooks = {0};
     uint64_t available = 0;
     bool supplied = false;
     {
         PAGE_METADATA_SCOPE(work, a);
-        if (take_local_base(slot, address)) return true;
+        if (take_local_base(slot, address, 1)) return true;
         struct buddy_owner owner;
         unsigned order = __builtin_ctz(PHYSICAL_PAGE_BASE_BATCH);
         if (a->available_pages > a->total_pages / 128 + 64 &&

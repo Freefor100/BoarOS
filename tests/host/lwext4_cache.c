@@ -240,6 +240,25 @@ static void inode_read_ahead(void)
     warm(&dev,63);
     CHECK(reads==32);
     finish(&cache);
+
+    /* A different directory tree can issue an intervening cold lookup.
+     * Resuming the first table after a gap still respects its final block. */
+    init(&cache,&dev,&iface,32);
+    iface.bread_batch=dev_read_batch;
+    batch_calls=batch_width=0;
+    CHECK(!ext4_block_get_inode_range(&dev,&block,32,256,256,10));
+    CHECK(!ext4_block_set(&dev,&block));
+    CHECK(!ext4_block_get_inode_range(&dev,&block,96,256,256,16));
+    CHECK(!ext4_block_set(&dev,&block));
+    CHECK(!batch_calls && reads==2);
+    CHECK(!ext4_block_get_inode_range(&dev,&block,38,256,256,4));
+    CHECK(!ext4_block_set(&dev,&block));
+    CHECK(batch_calls==1 && batch_width==4 && reads==6);
+    warm(&dev,41);
+    CHECK(reads==6);
+    warm(&dev,42);
+    CHECK(reads==7);
+    finish(&cache);
     puts("PASS sequential inode table read-ahead: bounded groups, random skips and failed neighbors");
 #endif
 }

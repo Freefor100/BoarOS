@@ -1418,7 +1418,7 @@ test-readahead-host:
 test-ext4-node-resource-host:
 	FILE_IO_HOST_BUILD=$${FILE_IO_HOST_BUILD:-build/host/ext4-node-resource} \
 	FILE_IO_HOST_TEST_SOURCE=tests/host/ext4_node_resource.c FILE_IO_HOST_TCP=0 \
-	FILE_IO_HOST_LDFLAGS='-Wl,--wrap=kernel_heap_allocate_zeroed,--wrap=kernel_heap_release,--wrap=kernel_rwlock_init,--wrap=jbd_trans_set_block_dirty_range,--wrap=boaros_lwext4_inode_get,--wrap=ext4_metadata_execute,--wrap=ext4_fclose' \
+	FILE_IO_HOST_LDFLAGS='-Wl,--wrap=kernel_heap_release,--wrap=ext4_fs_set_inode_checksum,--wrap=jbd_trans_set_block_dirty_range,--wrap=boaros_lwext4_inode_get,--wrap=ext4_metadata_execute,--wrap=ext4_fclose' \
 	sh tests/host/file-io-concurrency.sh
 
 .PHONY: test-ext4-acl-xattr-host

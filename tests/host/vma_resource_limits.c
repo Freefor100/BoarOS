@@ -292,11 +292,13 @@ int main(void)
     v.start=3*P;v.end=4*P;
     assert(!kernel_vma_set_insert(set,&v));
     uint64_t mapped_generation=kernel_vma_set_generation(set);
-    assert(kernel_vma_set_mark_anonymous(set,P,initial_generation,&snapshot));
+    /* Another thread may have moved the shared hint to the second area. */
+    assert(kernel_vma_set_mark_anonymous_at(set,P,initial_generation,&snapshot,1));
     assert(snapshot.flags & KERNEL_VMA_ANON_HISTORY);
+    assert(!kernel_vma_set_lookup(set,3*P,&inherited) && !(inherited.flags & KERNEL_VMA_ANON_HISTORY));
     uint64_t marked_generation=kernel_vma_set_generation(set);
     assert(marked_generation==mapped_generation);
-    assert(kernel_vma_set_mark_anonymous(set,P,initial_generation,&simultaneous));
+    assert(kernel_vma_set_mark_anonymous_at(set,P,initial_generation,&simultaneous,0));
     assert(simultaneous.flags & KERNEL_VMA_ANON_HISTORY);
     assert(kernel_vma_set_generation(set)==marked_generation);
     int unchanged;
@@ -315,7 +317,7 @@ int main(void)
     assert(!kernel_vma_set_lookup(set,P,&simultaneous) && simultaneous.end==4*P);
     assert(!kernel_vma_set_prepare_protect(set,P,2*P,1,&edit)&&
         !kernel_vma_set_commit_edit(set,&edit));
-    assert(!kernel_vma_set_mark_anonymous(set,P,marked_generation,&snapshot));
+    assert(!kernel_vma_set_mark_anonymous_at(set,P,marked_generation,&snapshot,0));
     assert(!kernel_vma_set_destroy(&set));
     struct kernel_heap_statistics stats;kernel_heap_get_statistics(&heap,&stats);
     assert(!stats.live_allocations&&!stats.current_pages&&physical_page_available(&pages)==baseline);

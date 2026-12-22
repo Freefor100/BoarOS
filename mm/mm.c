@@ -2819,7 +2819,8 @@ static __attribute__((noinline)) enum kernel_mm_status mark_fault_history(
     struct kernel_mm_record *record = operation->record;
     struct kernel_raw_guard metadata __attribute__((cleanup(kernel_raw_scope_release))) = {0};
     if (operation->shared) kernel_raw_rwlock_write_acquire(&record->metadata, &metadata);
-    if (!kernel_vma_set_mark_anonymous(record->vmas, address, view->generation, &view->vma))
+    uint32_t slot = __atomic_load_n(&record->recent_fault_vma, __ATOMIC_RELAXED);
+    if (!kernel_vma_set_mark_anonymous_at(record->vmas, address, view->generation, &view->vma, slot))
         return KERNEL_MM_STATUS_CONFLICT;
     view->generation = kernel_vma_set_generation(record->vmas);
     return KERNEL_MM_STATUS_OK;
@@ -2849,8 +2850,8 @@ static enum kernel_mm_status read_fault_vma(struct mm_operation *operation,
 }
 
 #if MM_FAULT_REUSE_GATE_METADATA
-static enum kernel_mm_status begin_write_trap(struct mm_operation *operation,
-    struct kernel_mm *mm, uint64_t address, struct fault_vma *view, bool *sampled)
+static enum kernel_mm_status begin_user_trap(struct mm_operation *operation,
+    struct kernel_mm *mm, uint64_t address, uint32_t access, struct fault_vma *view, bool *sampled)
 {
     operation->mm = mm;
     enum kernel_mm_status status = resolve_record(mm, &operation->record);
@@ -2860,16 +2861,24 @@ static enum kernel_mm_status begin_write_trap(struct mm_operation *operation,
     if (!kernel_rwlock_try_read_metadata(&record->operations, &operation->guard, &metadata))
         return mm_operation_lock(operation);
 
-    /* A short snapshot under the common raw guard stabilizes the cached
-     * entry while the MM read grant retains the backing registrations. */
-    if (record->vmas && !kernel_rwlock_busy_locked(&record->vma_lock, 0) &&
-        !__atomic_load_n(&record->range_claims, __ATOMIC_ACQUIRE)) {
-        view->range_edit_generation = __atomic_load_n(&record->range_edit_generation, __ATOMIC_ACQUIRE);
-        uint32_t recent = __atomic_load_n(&record->recent_fault_vma, __ATOMIC_RELAXED);
-        *sampled = kernel_vma_set_snapshot_recent_anonymous(record->vmas, address, recent,
-            &view->vma, &view->generation);
-    }
-    return KERNEL_MM_STATUS_OK;
+    /* Both grants use this metadata lock. Until it is dropped no editor
+     * can start, so a miss in the recent slot needs just the binary search. */
+    if (!record->vmas || kernel_rwlock_busy_locked(&record->vma_lock, 0) ||
+        __atomic_load_n(&record->range_claims, __ATOMIC_ACQUIRE))
+        return KERNEL_MM_STATUS_OK;
+    view->range_edit_generation = __atomic_load_n(&record->range_edit_generation, __ATOMIC_ACQUIRE);
+    if (kernel_vma_set_lookup_recent(record->vmas, address, &record->recent_fault_vma,
+                                     &view->vma, &view->generation))
+        return KERNEL_MM_STATUS_OK;
+    *sampled = true;
+    if (!fault_needs_anon_history(&view->vma, access, 0)) return KERNEL_MM_STATUS_OK;
+
+    /* Retain a real reader for the first history mark. Release the grant
+     * metadata before acquiring the page-table lock in mark_fault_history. */
+    KERNEL_LOCK_SCOPE(vmas);
+    if (!kernel_rwlock_try_read_metadata(&record->vma_lock, &vmas, &metadata)) __builtin_trap();
+    kernel_raw_lock_release(&metadata);
+    return mark_fault_history(operation, address, view);
 }
 #endif
 /* 在MM raw内登记并复查，解锁后park；末次pin归还也以该锁同步登记后wake。
@@ -10585,8 +10594,8 @@ static enum kernel_mm_status resolve_user_fault(struct kernel_mm *mm,
         bool sampled = false;
         enum kernel_mm_status status;
 #if MM_FAULT_REUSE_GATE_METADATA
-        if (operation.shared && !pin && origin == KERNEL_USERFAULT_TRAP && access == KERNEL_MM_WRITE)
-            status = begin_write_trap(&operation, mm, address, &view, &sampled);
+        if (operation.shared && !pin && origin == KERNEL_USERFAULT_TRAP)
+            status = begin_user_trap(&operation, mm, address, access, &view, &sampled);
         else
 #endif
             status = mm_operation_begin(mm, &operation);
