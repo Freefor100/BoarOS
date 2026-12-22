@@ -210,6 +210,9 @@ def judge(log, config):
     return results
 
 
+PRE_CLOCK = ['-icount', 'shift=3,align=off,sleep=off', '-rtc', 'base=utc,clock=vm']
+
+
 def boot_command(arch, qemu, kernel, disk, scratch, config):
     command = [qemu]
     if arch == 'riscv': command += ['-machine', 'virt']
@@ -218,7 +221,7 @@ def boot_command(arch, qemu, kernel, disk, scratch, config):
     if arch == 'riscv': command += ['-bios', 'default']
     command += local_disks.disk_arguments(arch, disk, scratch)
     command += ['-no-reboot', '-device', 'virtio-net-device,netdev=net0' if arch == 'riscv' else 'virtio-net-pci,netdev=net0',
-        '-netdev', 'user,id=net0', '-rtc', 'base=utc']
+        '-netdev', 'user,id=net0', *PRE_CLOCK]
     return command
 
 

@@ -68,6 +68,7 @@ def package_harness(destination):
                         raise RuntimeError('Upstream root disk decompression changed')
                     source = source.replace(command, '')
                 before, active = source.split('def run_qemu(job,', 1)
+                active = active.replace('-rtc base=utc', ' '.join(local.PRE_CLOCK))
                 active = active.replace('file={fs},if=none,format=raw,id=x0', 'file={fs},if=none,format=qcow2,id=x0')
                 active = active.replace('        os.system("cp disk.img disk-rv.img")\n', '')
                 active = active.replace('file=disk-rv.img,if=none', 'file=disk.img,if=none')

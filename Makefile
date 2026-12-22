@@ -717,6 +717,14 @@ kernel-rv-smp:
 	$(MAKE) SMP=1 SMP_TEST=0 COST_DIAGNOSTICS=0 all
 
 include arch/loongarch/build.mk
+
+# With icount sleep=off the guest clock can jump past a device deadline.
+ifeq ($(CPU_CAPACITY),1)
+$(BUILD_DIR)/drivers/virtio/block.o: private CPPFLAGS += -DBOAROS_VIRTIO_ICOUNT=1
+endif
+ifeq ($(LA_CPU_CAPACITY),1)
+$(LA_BUILD)/drivers/virtio/block.o: private LA_CPPFLAGS += -DBOAROS_VIRTIO_ICOUNT=1
+endif
 include vdso/build.mk
 
 # ===== BEGIN QEMU BOOT TARGETS =====

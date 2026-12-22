@@ -401,6 +401,14 @@ enum kernel_scheduler_status kernel_scheduler_block_current(struct kernel_wait_q
         return KERNEL_SCHEDULER_STATUS_OK;
     }
     if (advance_irq_deadline) {
+#if BOAROS_VIRTIO_ICOUNT
+        assert(wait_irq_device && !deadline && complete_at > clock_value);
+        clock_value = complete_at - 1;
+        host_block_time();
+        *reason = KERNEL_WAIT_WOKEN;
+        block_irq(wait_irq_device);
+        return KERNEL_SCHEDULER_STATUS_OK;
+#endif
         assert(wait_irq_device && deadline > clock_value);
         uint64_t next = fault == NO_COMPLETION || complete_at >= deadline ? deadline : complete_at;
         clock_value = next - 1;
@@ -775,7 +783,11 @@ static void slow_completion_case(unsigned version, unsigned type,
     assert(status == (kind == DEVICE_IO ? KERNEL_BLOCK_STATUS_IO :
         kind == DEVICE_UNSUPPORTED ? KERNEL_BLOCK_STATUS_UNSUPPORTED : KERNEL_BLOCK_STATUS_OK));
     assert(clock_value >= completion_time && !device.statistics.timeouts);
-    if (completion_time > device.timeout_ticks) {
+    if (completion_time > device.timeout_ticks
+#if BOAROS_VIRTIO_ICOUNT
+        && !irq
+#endif
+    ) {
         assert(type == VIRTIO_BLOCK_REQUEST_FLUSH);
         assert(strstr(diagnostic, "FLUSH still pending") != NULL);
         assert(strstr(diagnostic, "resetting device") == NULL);
@@ -2192,6 +2204,17 @@ int main(int argc, char **argv)
             for (unsigned mode = 0; mode < 7; mode++) read_batch_case(version, mode);
         return 0;
     }
+#if BOAROS_VIRTIO_ICOUNT
+    if (argc == 2 && !strcmp(argv[1], "icount")) {
+        for (unsigned version = 1; version <= 2; version++)
+            for (enum fault_kind kind = NORMAL; kind <= DEVICE_UNSUPPORTED; kind++) {
+                slow_completion_case(version, VIRTIO_BLOCK_REQUEST_IN, 95000, kind, 1);
+                slow_completion_case(version, VIRTIO_BLOCK_REQUEST_OUT, 95000, kind, 1);
+                slow_completion_case(version, VIRTIO_BLOCK_REQUEST_FLUSH, 95000, kind, 1);
+            }
+        return 0;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "flush-late")) {
         for (unsigned version = 1; version <= 2; version++)
             for (enum fault_kind kind = NORMAL; kind <= DEVICE_UNSUPPORTED; kind++)

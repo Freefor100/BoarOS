@@ -1287,6 +1287,12 @@ static void enqueue_request(struct virtio_block_device *device, struct block_req
     r->data_length = data_length; r->bounce_used = bounce;
     uint64_t publish_now = time_now();
     r->deadline = publish_now + device->timeout_ticks;
+#if BOAROS_VIRTIO_ICOUNT
+    /* Once the queue has an interrupt route, wait for the used ring.
+     * An idle guest can reach any timer deadline before the host runs.
+     * Early boot polling still advances time by executing instructions. */
+    if (device->irq_source) r->deadline = 0;
+#endif
     account_inflight(device);
     device->statistics.requests++;
 #if BOAROS_COST_DIAGNOSTICS

@@ -1211,6 +1211,7 @@ test-virtio-framework-host:
 	cc -std=c11 -Wall -Wextra -Werror -Itests/host/random -Iinclude tests/host/virtio_adapters.c drivers/virtio/transport.c drivers/virtio/mmio.c drivers/virtio/pci.c kernel/pci.c -o build/host/virtio-adapters
 	build/host/virtio-adapters
 test-virtio-block-host:
+	CFLAGS=-DBOAROS_VIRTIO_ICOUNT=1 python3 -B tests/host/virtio_block_diagnostics.py icount
 	python3 -B tests/host/virtio_block_diagnostics.py
 	HOST_ALTERNATE_TRANSPORT=1 python3 -B tests/host/virtio_block_diagnostics.py
 

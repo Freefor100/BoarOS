@@ -151,6 +151,7 @@ class ContainerTests(unittest.TestCase):
                     self.assertIn(f'"sdcard-{arch}.qcow2", "os_serial_out_{arch}.txt"', run)
                 self.assertNotIn('.img.gz', run + qemu)
                 self.assertEqual(qemu.count('format=qcow2,id=x0'), 3)
+                self.assertEqual(qemu.count('-icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm'), 3)
                 self.assertIn('file=disk.img,if=none,format=raw,id=x1', qemu)
                 self.assertEqual(archive.read('postwork.py'), (module.REF / 'kernel/postwork.py').read_bytes())
 
