@@ -402,12 +402,8 @@ enum kernel_scheduler_status kernel_scheduler_block_current(struct kernel_wait_q
     }
     if (advance_irq_deadline) {
 #if BOAROS_VIRTIO_ICOUNT
-        assert(wait_irq_device && !deadline && complete_at > clock_value);
-        clock_value = complete_at - 1;
-        host_block_time();
-        *reason = KERNEL_WAIT_WOKEN;
-        block_irq(wait_irq_device);
-        return KERNEL_SCHEDULER_STATUS_OK;
+        assert(wait_irq_device && deadline == clock_value + 1);
+        assert(fault != NO_COMPLETION);
 #endif
         assert(wait_irq_device && deadline > clock_value);
         uint64_t next = fault == NO_COMPLETION || complete_at >= deadline ? deadline : complete_at;

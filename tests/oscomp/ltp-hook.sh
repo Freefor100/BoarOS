@@ -18,12 +18,12 @@ boaros_ltp_dispatch()
     fi
     case "${1##*/}" in
 DISPATCH
-    awk -F '\t' -v libc="$5" '
+    awk -F '\t' -v arch="${BOAROS_EVAL_ARCH:-}" -v libc="$5" '
         function quote(value) {
             gsub(/\047/, "\047\\\\\047\047", value)
             return "\047" value "\047"
         }
-        NF && $1 !~ /^#/ && ($4 == "" || $4 == libc) {
+        NF && $1 !~ /^#/ && ($4 == "" || $4 == libc) && ($5 == "" || $5 == arch) {
             printf "        %s) boaros_ltp_report_skip \"$1\" %s %s; return 125 ;;\n",
                 quote($1), quote($2), quote($3)
         }

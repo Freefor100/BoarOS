@@ -59,8 +59,8 @@ case "$4" in
     */musl/busybox) libc=musl ;;
     *) libc= ;;
 esac
-skip=$(awk -F '\t' -v "name=${5##*/}" -v libc="$libc" '
-substr($0,1,length(name)+1) == (name FS) && $1 !~ /^#/ && ($4 == "" || $4 == libc) {
+skip=$(awk -F '\t' -v arch="${BOAROS_EVAL_ARCH:-}" -v "name=${5##*/}" -v libc="$libc" '
+substr($0,1,length(name)+1) == (name FS) && $1 !~ /^#/ && ($4 == "" || $4 == libc) && ($5 == "" || $5 == arch) {
     printf "reason=%s source=%s", $3, $2
     exit
 }' "$2") || exit 125

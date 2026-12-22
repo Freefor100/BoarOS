@@ -345,7 +345,7 @@ File /var/tmp/XXX write bandwidth:5617 KB/sec
    - `creat07_child`：仅限 `creat07` 派生并在共享 `LTP_IPC_PATH` 环境变量指向的共享内存完成 IPC 同步的子进程，单独启动调用 `tst_reinit()` 必定报错。
    - 这些辅件（如 `tst_cgctl`、`getrusage03_child`、`creat07_child`）独立启动时缺少前置上下文，很快退出且没有计分摘要，因此继续执行。
 4. **必须由外部控制进程发信号、喂标准输入或无终止上限压测的测例（在 `ltp-skips.tsv` 中跳过）**：
-   - 部分测试（如 `racer_*`、`iogen`、`mmapstress06`/`07`/`09`、需要外部向进程发送信号的 `controller-*`、无边界的 `freezer` 压测和依赖标准输入的管道测例）依赖上游执行器提供参数、控制进程或输入。单独无参运行时，有些会一直等待，直到监督器在 90 秒时开始终止，有些会在读到输入结束后报错，来不及输出计分所需的 `Summary:`。
+   - 部分测试（如 `racer_*`、`iogen`、`mmapstress06`/`07`/`09`、需要外部向进程发送信号的 `controller-*`、无边界的 `freezer` 压测和依赖标准输入的管道测例）依赖上游执行器提供参数、控制进程或输入。单独无参运行时，有些会一直等待，直到监督器发出终止信号，有些会在读到输入结束后报错，来不及输出计分所需的 `Summary:`。
    - 因此，BoarOS 通过 [ltp-hook.sh](../../tests/oscomp/ltp-hook.sh) 与 [ltp-case.sh](../../tests/oscomp/ltp-case.sh) 对照 [ltp-skips.tsv](../../tests/oscomp/ltp-skips.tsv) 跳过此类确定无法计分的项目（详见第 6 节统计清单）。
 
 ---
@@ -426,7 +426,7 @@ BusyBox 提供了许多基础命令，具体支持哪些选项取决于构建配
    - 补齐：离线静态编译 **`e2fsprogs 1.47.2`** 的 `mke2fs`、`mke2fs.conf` 与 `debugfs`，在 `/bin/` 建立软链接并设置 `MKE2FS_CONFIG=/boaros-tools/mke2fs.conf`。
 4. **LoongArch BusyBox `hush` 脚本解释器计时缺陷（11 个 LTP Shell 脚本）**：
    - **根因**：LoongArch 测试盘自带的 `/bin/sh` 是 BusyBox 的 `hush`。LTP 公共框架 `tst_test.sh` 在设定 300 秒内部限时时，先把 `sec=300` 设为局部变量再调用 `_tst_multiply_timeout sec`，子函数内执行 `eval "local timeout=\$$1"` 试图按变量名读出父函数局部变量 `sec`。`hush` 执行该语法时把 `timeout` 展开为空，导致限时变成 `0h 0m 0s`，LTP 计时辅助进程随即向测试进程组发送 `SIGTERM` 导致测例瞬间失败。
-   - **解释器选择。** LoongArch 的[单项入口](../../tests/oscomp/ltp-case.sh)为 11 个脚本名称配置了 Dash 0.5.12（`/boaros-tools/dash`）。当前跳过表会先匹配 `if-route-addlarge.sh` 和 `if-updown.sh`。其余九项是 `ar01.sh`、`nm01.sh`、`file01.sh`、`df01.sh`、`arping01.sh`、`route-redirect.sh`、`sendfile01.sh`、`mcast-group-multiple-socket.sh` 和 `mcast-group-same-group.sh`。Dash 让脚本能读到原定的 300 秒内部期限，外层监督器仍独立执行 90 秒单项期限。
+   - **解释器选择。** LoongArch 的[单项入口](../../tests/oscomp/ltp-case.sh)为 11 个脚本名称配置了 Dash 0.5.12（`/boaros-tools/dash`）。这 11 项是 `if-route-addlarge.sh`、`if-updown.sh`、`ar01.sh`、`nm01.sh`、`file01.sh`、`df01.sh`、`arping01.sh`、`route-redirect.sh`、`sendfile01.sh`、`mcast-group-multiple-socket.sh` 和 `mcast-group-same-group.sh`。Dash 让脚本能读到原定的 300 秒内部期限，外层监督器从启动子进程时开始独立计时。
 5. **动态展开库、共享测试块设备与仍缺的外部工具**：
    - **`libgcc_s.so.1`**：放入 `/boaros-tools/libgcc_s.so.1`，并在 `glibc` 组运行时追加至 `LD_LIBRARY_PATH`，使 `pthread_cancel` 栈展开不再报错。
    - **共享测试分区 `$LTP_DEV`**。初赛引导配置把辅助盘的第三分区（2 GiB，默认格式为 ext4）交给需要独立测试盘的测例，设置 `LTP_DEV=/dev/vdb3` 和 `LTP_DEV_FS_TYPE=ext4`。测例负责挂载和卸载。收到此分区的释放请求时，`ltp-device.sh` 检查挂载表，确认已经卸载后直接结束释放流程，避免对固定分区执行回环设备解绑。[引导配置](../../tests/oscomp/prepare.py) · [设备释放脚本](../../tests/oscomp/ltp-device.sh)
@@ -451,14 +451,15 @@ BusyBox 提供了许多基础命令，具体支持哪些选项取决于构建配
 
 普通测例因为耗时长而进入跳过表前，先用同一发布程序和相同的设备、文件系统及工作量对照 Linux。若差距来自 BoarOS，先修复并复测，再用修复后的耗时和得分评估。固定时长的压力负载及入口、工具、摘要缺失等情况按实际原因记录。
 
-当前 `ltp-skips.tsv` 共记录 **188 个测例名**。前三列记录完整文件名、上游路径和跳过原因。可选第四列指定 C 库，留空时适用所有组。两架构的 glibc 组各适用 186 条规则，musl 组各适用 188 条。实际跳过数还取决于各盘收录的程序。 [完整规则表](../../tests/oscomp/ltp-skips.tsv)
+当前[跳过表](../../tests/oscomp/ltp-skips.tsv)共记录 **186 个测例名**。前三列分别是完整文件名、上游路径和跳过原因。第四列限定 C 库，第五列限定处理器架构。对应列留空时，匹配该列的所有取值。
 
 两张初赛盘逐项核对后，实际命中情况如下。
 
-| 每张盘的目录 | 遍历的文件数 | 对该 C 库适用的规则 | 实际命中文件 | 留给监督器执行的文件 |
+| 架构与目录 | 遍历的文件数 | 适用的规则 | 实际命中文件 | 留给监督器执行的文件 |
 | --- | ---: | ---: | ---: | ---: |
-| `/glibc` | 2,840 | 186 | 186 | 2,654 |
-| `/musl` | 2,820 | 188 | 185 | 2,635 |
+| 两架构各自的 `/glibc` | 2,840 | 180 | 180 | 2,660 |
+| RISC-V `/musl` | 2,820 | 186 | 183 | 2,637 |
+| LoongArch `/musl` | 2,820 | 182 | 179 | 2,641 |
 
 musl 目录没有 `cpuset_cpu_hog`、`cpuset_mem_hog` 和 `cpuset_memory_test`，所以少命中三条。最后一列只计算遍历到末尾时能交给监督器的文件数。实际完成了多少项要查结束标记，通过了多少条断言要查摘要。
 
@@ -468,33 +469,33 @@ musl 目录没有 `cpuset_cpu_hog`、`cpuset_mem_hog` 和 `cpuset_memory_test`�
 | :--- | ---: | :--- |
 | 调用方式或工作目录 | 37 | `fs_racer_*.sh` 等 9 个工作脚本需要主控程序。另有 6 个控制组脚本需停止信号、12 个工作程序需父控、客户端或信号、5 个压力子程序需主控终止、3 个入口需管道输入。其余两项是被直接执行的输入文件 `sched_datafile` 和从 C 库目录找不到相对路径辅助程序的 `memcg_test_4.sh`。 |
 | 发布盘和 C 库环境 | 15 | 11 个网络文件系统（Network File System，NFS）测例缺 `exportfs` 或 `nfsstat`。另有 `mc_commo.sh` 依赖 BusyBox 缺少的选项、`io_setup01` 发布构建缺少 `libaio`、两项信号测例依赖 glibc 返回 `EINTR` 的行为。信号两项的规则仅适用于 musl。 |
-| 压力或大量重复的回归负载 | 25 | 含下方列出的存储、内存、进程、并发回归和网络压力用例。部分用例按设定时长持续施压，部分按大量操作次数或资源规模推进。 |
-| 固定采样时长 | 1 | `gettimeofday02` 按设定时长重复采样时钟，只结算一项通过断言。 |
+| 压力或大量重复的回归负载 | 18 | 含下方列出的存储、内存、进程、并发回归和网络压力用例。部分用例按设定时长持续施压，部分按大量操作次数或资源规模推进。 |
+| 组播查询停滞 | 4 | RISC-V 的 musl 组执行 `mcast-queryfld01.sh` 至 `mcast-queryfld04.sh` 时，加入组播组后未按预定时间结束。其余组合继续执行。 |
 | 普通测例的执行预算 | 2 | `fallocate05` 和 `fanotify05` 在单核 QEMU 下单项耗时过长且得分产出低，按平台总时间预算跳过。 |
-| 缺计分摘要 | 41 | 34 个旧格式测例和辅助脚本、5 个只输出旧格式结果的浮点程序、2 个基准程序。包括 `openfile`、`mc_member.sh`、`mmap2`、`mmstress`、`sched_stress.sh`、`ebizzy` 和 `hackbench`。程序可能执行成功，判分器仍以可识别的摘要为准。 |
+| 缺计分摘要 | 43 | 36 个旧格式测例和辅助脚本、5 个只输出旧格式结果的浮点程序、2 个基准程序。包括 `diotest3`、`diotest5`、`openfile`、`mc_member.sh`、`mmap2`、`mmstress`、`sched_stress.sh`、`ebizzy` 和 `hackbench`。程序可能执行成功，判分器仍以可识别的摘要为准。 |
 | 旧应用二进制接口（Application Binary Interface，ABI） | 64 | RISC-V 与 LoongArch 的原生 64 位系统调用表省略了 16 位身份接口。这些程序使用旧入口。通过 C 库调用现行接口的 `getegid02_16` 继续执行。 |
 | 内核功能缺口 | 3 | `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的后端。 |
 
-这 25 项可以用来观察高负载下的内核表现。初赛时间有限，我们把它们留作单独的压力与回归测试。有的程序没有计分摘要，也有程序能得分，但仅按规定的发包间隔或等待时间计算，就已经超过单项期限。
+下列 18 项压力负载适合单独运行。判断固定时长测例是否适合初赛时，要区分脚本规定的客机等待时间和占用的宿主评测时间。采用指令计时后，客机空闲时可以跳到下一次定时事件，持续发包期间则仍需执行协议处理。
 
-- 存储与内存 9 项。反复写满文件系统的 `fs_fill`，并行执行直接读写的 `dio_append`、`dio_sparse`、`dio_truncate`，反复映射或分配内存的 `mmap1`、`mmap3`、`mallocstress`、`mmapstress01`，以及共享内存压力程序 `shm_test`。`fs_fill` 要等待写入触发空间不足，测例自带的允许的 300 秒运行上限超过单项时间预算。`dio_truncate` 让多个子进程并发读取，父进程反复通过 `O_DIRECT` 写入并截断文件，两种内核的原版测例均在监督期限内未完成。
-- 调度、进程和并发回归 6 项。`inotify09`、`starvation`、`fork14`、`keyctl02`、`cve-2016-7117`、`timerfd_settime02`。它们使用长循环、大规模映射或并发压力验证回归。
-- 网络压力 10 项。`if-mtu-change.sh`、`if-route-addlarge.sh`、`if-updown.sh`、`mcast-queryfld01.sh` 至 `mcast-queryfld06.sh`、`mcast-pktfld02.sh`。前三项在 Linux 上同样触及 90 秒监督期限。`mcast-queryfld` 每项持续发送 10 秒的组播查询。
+- 存储与内存 9 项。反复写满文件系统的 `fs_fill`，并行执行直接读写的 `dio_append`、`dio_sparse`、`dio_truncate`，反复映射或分配内存的 `mmap1`、`mmap3`、`mallocstress`、`mmapstress01`，以及共享内存压力程序 `shm_test`。`fs_fill` 要等待写入触发空间不足，测例自身的 300 秒运行期限与监督器的总期限相同，另需准备和清理时间。`dio_truncate` 让多个子进程并发读取，父进程反复通过 `O_DIRECT` 写入并截断文件，两种内核的原版测例均在监督期限内未完成。
+- 调度、进程和并发回归 7 项。`memcg_test_3`、`inotify09`、`starvation`、`fork14`、`keyctl02`、`cve-2016-7117`、`timerfd_settime02`。它们使用长循环、大规模映射或并发压力验证回归。
+- 网络压力 2 项。`if-mtu-change.sh` 和 `mcast-pktfld02.sh`。
 
 | 测例 | 工作内容、报告和初赛处理 |
 | :--- | :--- |
-| `if-updown.sh` | 将接口关闭后重新开启 100 次，每 5 次执行 `ping -I <接口名> -c 500 -s 56 -i 0.01 <对端地址>`。每次发送 500 个带 56 字节数据的回显请求，相邻请求间隔 10 毫秒。20 场检查的发包间隔合计约 99.8 秒，已经超过单项 90 秒上限。收到终止信号后，脚本可以在清理时打印部分摘要，判分器据此计入已经通过的检查。Linux 对照同样达到 90 秒上限。初赛跳过此项。 |
-| `if-route-addlarge.sh` | 逐条加入 100 条路由，每加入 5 条检查一次连通性，期间运行后台传输控制协议（Transmission Control Protocol，TCP）流量。和 `if-updown.sh` 一样，20 场检查的发包间隔就超过单项上限。脚本收到终止信号后可以打印已完成检查的摘要。Linux 对照同样达到 90 秒上限。若单独复查，LoongArch 使用工具分区中的 Dash 解释脚本。初赛跳过此项。 |
+| `if-updown.sh` | 将接口关闭后重新开启 100 次，每 5 次执行 `ping -I <接口名> -c 500 -s 56 -i 0.01 <对端地址>`。每次发送 500 个带 56 字节数据的回显请求，相邻请求间隔 10 毫秒。20 场检查的发包间隔合计约 99.8 秒，另需配置接口和处理回显报文。当前四组均运行此项。 |
+| `if-route-addlarge.sh` | 逐条加入 100 条路由，每加入 5 条检查一次连通性，期间运行后台传输控制协议（Transmission Control Protocol，TCP）流量。与 `if-updown.sh` 使用相同的发包间隔，20 场检查共需约 99.8 秒客机时间用于间隔等待。两项在 LoongArch 上均由工具分区中的 Dash 解释。 |
 | `mc_member.sh` | 检查接收进程退出后的组播成员状态。每轮针对 20 个组播地址各启动两个辅助进程，启动后各等待 5 秒，轮末再等待 60 秒。默认两轮的显式等待共需 520 秒。脚本的旧版 `tst_exit` 清理后直接退出，判分器读取的 `Summary:` 缺失，原始分为 0。正式初赛跳过此项。 |
 | `mmap2` | 无参数时只执行一轮，创建并同步 128 MiB 文件，再共享映射、改写、同步和解除映射。程序完成后直接以状态 0 退出，缺少判分器读取的 `Summary:`，原始分为 0。初赛按文件名跳过此项。 |
 | `mmstress` | 对并发缺页、内存映射及进程创建和退出执行六项压力检查。`tst_resm(TPASS, ...)` 逐项报告通过，最后调用旧版 `tst_exit()`，没有判分器读取的 `Summary:`。六项全部通过且进程以 0 退出时，原始分仍为 0。正式初赛跳过此项。 |
 | `mcast-pktfld02.sh` | 逐个为 20 个组播组准备接收套接字和后台发送进程。每个发送进程运行 10 秒，脚本启动完最后一组后再等待 10 秒，然后清理。发送阶段有重叠，整项还包括接口配置、端口查询和进程启动。通过时输出 `Summary:` 和 `passed 1`。初赛按网络压力负载跳过此项。 |
-| `mcast-queryfld01.sh` 至 `mcast-queryfld06.sh` | 先建立组播成员，再持续 10 秒发送组播查询。六项覆盖通用查询、指定组的查询和指定组与来源的查询，并分别使用单套接字和多套接字。Linux 对照六项均输出 2 条通过断言。初赛按固定时长的网络压力负载规划预算。 |
+| `mcast-queryfld01.sh` 至 `mcast-queryfld06.sh` | 先建立组播成员，再持续 10 秒发送组播查询。六项覆盖通用查询、指定组的查询和指定组与来源的查询，并分别使用单套接字和多套接字。Linux 对照六项均输出 2 条通过断言。仅在 RISC-V 的 musl 组跳过前四项，后两项在四组均运行。 |
 
 ### 6.1 跳过表预编译、事件驱动等待与孤儿清理机制
 
-- **按 C 库预编译跳过分支（`ltp-hook.sh`）**：每组开始时，兼容脚本按当前 C 库一次性把 `ltp-skips.tsv` 生成为按完整文件名匹配的 Shell `case` 分支，免去每项重复调用 `awk` 的开销；原遍历循环仍按官方格式输出开始与结束标记。
-- **等待退出与摘要输出**。单项限时启用且进程文件描述符可用时，正常运行和超时后的宽限期都通过该描述符等待退出通知。这样测例一退出，监督器就可以回收进程，无需等下一轮定时检查。到达 **90 秒**单项期限时，监督器先发 `SIGTERM`，给测例最多 **2 秒**执行清理并输出 `Summary:`，仍未退出才发 `SIGKILL`。进程描述符等待不可用时，监督器改为间隔检查退出状态。[单项监督器说明](../modules/oscomp-compat.md#32-最小化临时脚本适配与基于-pidfd-的单项监督器)
+- **按架构和 C 库预编译跳过分支（`ltp-hook.sh`）**：每组开始时，兼容脚本按当前架构和 C 库一次性把 `ltp-skips.tsv` 生成为按完整文件名匹配的 Shell `case` 分支，免去每项重复调用 `awk` 的开销；原遍历循环仍按官方格式输出开始与结束标记。
+- **等待退出与摘要输出**。单项限时启用且进程文件描述符可用时，正常运行和超时后的宽限期都通过该描述符等待退出通知。这样测例一退出，监督器就可以回收进程，无需等下一轮定时检查。到达 **300 秒客机时间**的单项期限时，监督器先发 `SIGTERM`，给测例最多 **2 秒**执行清理并输出 `Summary:`，仍未退出才发 `SIGKILL`。进程描述符等待不可用时，监督器改为间隔检查退出状态。[单项监督器说明](../modules/oscomp-compat.md#32-最小化临时脚本适配与基于-pidfd-的单项监督器)
 - **后台进程的影响**。组播和路由重定向脚本退出后留下的后台进程可能继续占用资源，拖慢后续测例。兼容入口为这类脚本启用孤儿进程接管与清理。[单项监督器说明](../modules/oscomp-compat.md#32-最小化临时脚本适配与基于-pidfd-的单项监督器)
 
 ---

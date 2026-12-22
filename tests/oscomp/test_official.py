@@ -1,6 +1,7 @@
 """Check the official script hook and the owned-child time limit."""
 from pathlib import Path
 import os
+from itertools import product
 import re
 import subprocess
 import tempfile
@@ -145,37 +146,45 @@ while [ ! -s "$1" ]; do sleep 0.01; done
             result = subprocess.run(command, capture_output=True)
             self.assertEqual(result.returncode, 125)
 
-    def test_skip_policy_uses_exact_names_and_libc_scope(self):
+    def test_skip_policy_uses_exact_names_and_arch_libc_scope(self):
         root = Path(self.temp.name) / 'signal-wait-scope'
         root.mkdir()
         source = root / 'official.sh'
         target = root / 'adapted.sh'
         source.write_text('#!/bin/sh\nfile=$1\n    "$file"\n'
                           'echo "FAIL LTP CASE $(basename "$file") : $?"\n')
+        entry = root / 'ltp-case.sh'
+        entry.write_text((HERE / 'ltp-case.sh').read_text().replace('/boaros-tools/dash', '/bin/sh'))
         musl_only = ('sigwaitinfo01', 'sigtimedwait01')
-        global_skips = ('openfile', 'dio_truncate')
-        names = (*musl_only, *global_skips, 'copy_file_range01', 'dio_read', 'fallocate04')
-        for libc in ('glibc', 'musl'):
-            shell = root / libc / 'busybox'
-            shell.parent.mkdir()
+        global_skips = ('openfile', 'dio_truncate', 'diotest3', 'diotest5', 'memcg_test_3')
+        queries = tuple(f'mcast-queryfld{i:02}.sh' for i in range(1, 7))
+        names = (*musl_only, *global_skips, 'copy_file_range01', 'dio_read', 'fallocate04',
+                 'if-updown.sh', 'if-route-addlarge.sh', 'gettimeofday02',
+                 *queries)
+        for arch, libc in product(('riscv', 'loongarch'), ('glibc', 'musl')):
+            env = {**os.environ, 'BOAROS_EVAL_ARCH': arch}
+            shell = root / arch / libc / 'busybox'
+            shell.parent.mkdir(parents=True)
             shell.symlink_to('/bin/sh')
             subprocess.run(['sh', str(HERE / 'ltp-hook.sh'), str(source), str(target),
-                            str(HERE / 'ltp-case.sh'), str(HERE / 'ltp-skips.tsv'), libc], check=True)
+                            str(entry), str(HERE / 'ltp-skips.tsv'), libc], check=True, env=env)
             target.write_text(target.read_text().replace('/tmp/boaros-case', str(self.binary)))
             for name in names:
                 program = root / name
                 program.write_text('#!/bin/sh\necho WORKLOAD-RAN\n')
                 program.chmod(0o755)
                 skip = name in global_skips or (libc == 'musl' and name in musl_only)
-                env = {**os.environ, 'BOAROS_CASE_SHELL': str(shell),
+                if arch == 'riscv' and libc == 'musl' and name in queries[:4]:
+                    skip = True
+                env = {**env, 'BOAROS_CASE_SHELL': str(shell),
                        'BOAROS_LTP_CASE_TIMEOUT': '3'}
                 commands = (
                     ['sh', str(target), str(program)],
-                    ['sh', str(HERE / 'ltp-case.sh'), str(self.binary), str(HERE / 'ltp-skips.tsv'),
+                    ['sh', str(entry), str(self.binary), str(HERE / 'ltp-skips.tsv'),
                      '3', str(shell), str(program)],
                 )
                 for command in commands:
-                    with self.subTest(libc=libc, name=name, script=command[1]):
+                    with self.subTest(arch=arch, libc=libc, name=name, script=command[1]):
                         run = subprocess.run(command, capture_output=True, text=True, timeout=5, env=env)
                         self.assertEqual('BOAROS-CASE SKIP' in run.stderr, skip, run.stderr)
                         self.assertEqual('WORKLOAD-RAN' in run.stdout, not skip, run.stdout)

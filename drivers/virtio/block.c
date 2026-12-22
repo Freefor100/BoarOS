@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#define BLOCK_TIMEOUT_SECONDS 30U
 #define VIRTIO_STATUS_ACKNOWLEDGE 1U
 #define VIRTIO_STATUS_DRIVER 2U
 #define VIRTIO_STATUS_DRIVER_OK 4U
@@ -953,6 +954,16 @@ static enum kernel_wait_wake_reason wait_for_progress(
     if (!request && !completion_wait_needed(device, NULL)) return KERNEL_WAIT_WOKEN;
     struct kernel_wait_token token;
     enum kernel_wait_wake_reason reason = KERNEL_WAIT_WOKEN;
+#if BOAROS_VIRTIO_ICOUNT
+    /* A host-backed request can finish while all guest CPUs sleep.
+     * Recheck the used ring after 1 ms of virtual idle time. This is a
+     * progress check, not a deadline for revoking the device's buffers. */
+    int recheck = submitted && !deadline;
+    if (recheck) {
+        const unsigned milliseconds = BLOCK_TIMEOUT_SECONDS * 1000U;
+        deadline = time_now() + (device->timeout_ticks + milliseconds - 1) / milliseconds;
+    }
+#endif
     if (kernel_wait_prepare(queue, deadline, KERNEL_WAIT_BLOCK_IO, &token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
     if (also) {
         *capacity_node=(struct kernel_wait_node){.task=token.task};
@@ -997,6 +1008,10 @@ static enum kernel_wait_wake_reason wait_for_progress(
         device->statistics.queue_wait_ticks+=elapsed;
         if (capacity) capacity->wait_ticks+=elapsed;
     }
+#endif
+#if BOAROS_VIRTIO_ICOUNT
+    /* Each submitter collects completions first on the next iteration. */
+    if (recheck && reason == KERNEL_WAIT_TIMEOUT) return KERNEL_WAIT_WOKEN;
 #endif
     if (reason == KERNEL_WAIT_TIMEOUT && device_live(device)) collect_used_locked(device);
     return reason;
@@ -2892,7 +2907,7 @@ enum virtio_block_status virtio_block_init(
     result.transport_version=transport->version;
     result.queue_allocation_order=legacy_transport(&result) ?
         VIRTIO_LEGACY_QUEUE_ALLOCATION_ORDER : VIRTIO_QUEUE_ALLOCATION_ORDER;
-    result.timeout_ticks=(uint64_t)timebase_frequency*30;
+    result.timeout_ticks=(uint64_t)timebase_frequency*BLOCK_TIMEOUT_SECONDS;
 #if BOAROS_COST_DIAGNOSTICS
     result.statistics_start=time_now();result.statistics_last=result.statistics_start;
 #endif

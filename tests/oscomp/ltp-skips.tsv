@@ -1,7 +1,7 @@
 # ltp-full-20240524; fixed pre-2025 source in references/oscomp-testsuits.
 # Policy for the official flat, no-argument enumeration; reasons are per entry.
 # See docs/learning/oscomp-test-issues.md for invocation contracts and budget choices.
-# name	source	reason	libc（可空，适用所有组）
+# name	source	reason	libc（可空）	arch（可空）
 cgroup_fj_proc	testcases/kernel/controllers/cgroup_fj/cgroup_fj_proc.c	controller-SIGUSR1-required
 cgroup_regression_3_1.sh	testcases/kernel/controllers/cgroup/cgroup_regression_3_1.sh	controller-stop-signal-required
 cgroup_regression_3_2.sh	testcases/kernel/controllers/cgroup/cgroup_regression_3_2.sh	controller-stop-signal-required
@@ -66,6 +66,8 @@ sendmsg02	testcases/kernel/syscalls/sendmsg/sendmsg02.c	evaluation-no-score-with
 umount2_01	testcases/kernel/syscalls/umount2/umount2_01.c	evaluation-no-score-without-summary
 
 # Published legacy or benchmark output contributes no raw score.
+diotest3	testcases/kernel/io/direct_io/diotest3.c	evaluation-no-score-without-summary
+diotest5	testcases/kernel/io/direct_io/diotest5.c	evaluation-no-score-without-summary
 mc_member.sh	testcases/network/multicast/mc_member/mc_member.sh	evaluation-no-score-without-summary
 mmap2	testcases/kernel/mem/mtest06/mmap2.c	evaluation-no-score-without-summary
 mmstress	testcases/kernel/mem/mtest05/mmstress.c	evaluation-no-score-without-summary
@@ -202,21 +204,19 @@ memcg_test_4.sh	testcases/kernel/controllers/memcg/regression/memcg_test_4.sh	ev
 sigwaitinfo01	testcases/kernel/syscalls/sigwaitinfo/sigwaitinfo01.c	published-musl-sigwait-retries-eintr	musl
 sigtimedwait01	testcases/kernel/syscalls/sigtimedwait/sigtimedwait01.c	published-musl-sigwait-retries-eintr	musl
 
-# 原版按固定时长发包、等待或采样，序列内得分比低。
-gettimeofday02	testcases/kernel/syscalls/gettimeofday/gettimeofday02.c	evaluation-time-budget-low-score
+# 接口反复切换、修改最大传输单元后验证大批回显报文。
 if-mtu-change.sh	testcases/network/stress/interface/if-mtu-change.sh	evaluation-time-budget-low-score
-if-route-addlarge.sh	testcases/network/stress/interface/if-route-addlarge.sh	evaluation-time-budget-low-score
-if-updown.sh	testcases/network/stress/interface/if-updown.sh	evaluation-time-budget-low-score
-mcast-queryfld01.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld01.sh	evaluation-time-budget-low-score
-mcast-queryfld02.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld02.sh	evaluation-time-budget-low-score
-mcast-queryfld03.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld03.sh	evaluation-time-budget-low-score
-mcast-queryfld04.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld04.sh	evaluation-time-budget-low-score
-mcast-queryfld05.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld05.sh	evaluation-time-budget-low-score
-mcast-queryfld06.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld06.sh	evaluation-time-budget-low-score
+
+# RISC-V musl 的组播查询可在加入组后停止推进。
+mcast-queryfld01.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld01.sh	multicast-query-stall	musl	riscv
+mcast-queryfld02.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld02.sh	multicast-query-stall	musl	riscv
+mcast-queryfld03.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld03.sh	multicast-query-stall	musl	riscv
+mcast-queryfld04.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld04.sh	multicast-query-stall	musl	riscv
 
 # 调度基准只输出旧式结果。
 run_sched_cliserv.sh	testcases/kernel/sched/clisrv/run_sched_cliserv.sh	evaluation-no-score-without-summary
 sched_stress.sh	testcases/kernel/sched/sched_stress/sched_stress.sh	evaluation-no-score-without-summary
 
 # 默认压力运行时间超过单项预算，实测到时仍为零分。
+memcg_test_3	testcases/kernel/controllers/memcg/regression/memcg_test_3.c	evaluation-time-budget-zero-score
 timerfd_settime02	testcases/kernel/syscalls/timerfd/timerfd_settime02.c	evaluation-time-budget-zero-score

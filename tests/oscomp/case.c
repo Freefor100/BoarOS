@@ -37,7 +37,9 @@
 #define NR_SETPGID 154
 #define NR_TIME 113
 #define NR_SLEEP 101
-#define NR_FORK 220
+#define NR_CLONE 220
+#define CLONE_NEWNS 0x00020000
+#define SIGCHLD 17
 #define NR_EXEC 221
 #define NR_WAIT 260
 #define NR_PIDFD_OPEN 434
@@ -209,7 +211,13 @@ static int run(int argc, char **argv, char **envp, int interpret, int reap_desce
         call(NR_CLOSE, ready[1], 0, 0, 0, 0, 0);
         return setup_error("process-group", group_result);
     }
-    long child = call(NR_FORK, 17, 0, 0, 0, 0, 0);
+    /* A test may exit or hit its own watchdog before unmounting the
+     * scratch partition. Its mount tree ends with the last descendant. */
+#ifdef CASE_HOST
+    long child = call(NR_FORK, 0, 0, 0, 0, 0, 0);
+#else
+    long child = call(NR_CLONE, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0, 0);
+#endif
     if (child < 0) {
         call(NR_SETPGID, 0, original_group, 0, 0, 0, 0);
         call(NR_CLOSE, ready[0], 0, 0, 0, 0, 0);
