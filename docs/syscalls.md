@@ -193,7 +193,7 @@
 | [`munlock`](syscalls/memory.md#munlock) | 229，已接入 | 229，已接入 | 229，已接入 | 解除区间页面的内存锁定标志与未来锁定状态并归还 `RLIMIT_MEMLOCK` 记账。 |
 | [`mlockall`](syscalls/memory.md#mlockall) | 230，已接入 | 230，已接入 | 230，已接入 | 锁定进程现有与/或未来所有映射：`flags` 支持 `MCL_CURRENT(1)`、`MCL_FUTURE(2)` 与 `MCL_ONFAULT(4)` 合法组合，受 `RLIMIT_MEMLOCK` 限制。 |
 | [`munlockall`](syscalls/memory.md#munlockall) | 231，已接入 | 231，已接入 | 231，已接入 | 解除当前进程全部映射的物理驻留锁定并清除 `MCL_FUTURE` 策略。 |
-| [`mincore`](syscalls/memory.md#mincore) | 232，已接入 | 232，已接入 | 232，已接入 | 按页检测从页对齐 `start` 起区间内页框、大页、内存对象及页缓存的实际驻留状态，每页写入 1 字节 `0/1`（不触发缺页）。 |
+| [`mincore`](syscalls/memory.md#mincore) | 232，已接入 | 232，已接入 | 232，已接入 | 按页检测从页对齐 `start` 起区间内页框、大页、内存对象、文件缓存及交换缓存的实际驻留状态，每页写入 1 字节 `0/1`（不触发缺页）。 |
 | [`swapon`](syscalls/memory.md#swapon) | 224，部分支持 | 224，部分支持 | 224，部分支持 | 在专用设备、分区或已分配磁盘块的普通文件上启用交换区。 |
 | [`swapoff`](syscalls/memory.md#swapoff) | 225，部分支持 | 225，部分支持 | 225，部分支持 | 将指定交换区仍在使用的页读回内存后，解除对文件或设备的占用。 |
 | [`madvise`](syscalls/memory.md#madvise) | 233，部分支持 | 233，部分支持 | 233，部分支持 | 支持 `MADV_NORMAL/RANDOM/SEQUENTIAL`、`WILLNEED`、`DONTNEED`、`FREE`、`REMOVE`、`DONTFORK/DOFORK`、`WIPEONFORK/KEEPONFORK`、`DONTDUMP/DODUMP`、`HUGEPAGE/NOHUGEPAGE/COLLAPSE` 与 `POPULATE_READ/WRITE`；支持以 `MADV_PAGEOUT` 换出私有匿名页、共享匿名页和 System V 共享内存的基页。`MADV_COLD`/`MERGEABLE`/`DONTNEED_LOCKED` 返回 `-EINVAL`。 |
@@ -364,9 +364,9 @@
 | [`semtimedop`](syscalls/ipc.md#semtimedop) | 192，已接入 | 192，已接入 | 192，已接入 | 原子应用 `1..500` 个信号量操作（支持加减、等零、`IPC_NOWAIT` 与进程退出回滚 `SEM_UNDO`）并支持相对单调超时。 |
 | [`semop`](syscalls/ipc.md#semop) | 193，已接入 | 193，已接入 | 193，已接入 | 无超时限制版 `semtimedop`，原子提交或阻塞等待全部信号量操作完成。 |
 | [`shmget`](syscalls/ipc.md#shmget) | 194，已接入 | 194，已接入 | 194，已接入 | 创建或打开 System V 共享内存段（支持 `IPC_CREAT/EXCL`、`SHM_NORESERVE` 及受权控制的 `SHM_HUGETLB` 默认大页）。 |
-| [`shmctl`](syscalls/ipc.md#shmctl) | 195，已接入 | 195，已接入 | 195，已接入 | 支持 `IPC_RMID`（挂起至零引用回收）、`IPC_SET/STAT/INFO`、`SHM_STAT/INFO/STAT_ANY` 与 `SHM_LOCK/UNLOCK`（检查 `CAP_IPC_LOCK` 与 `RLIMIT_MEMLOCK`）。 |
+| [`shmctl`](syscalls/ipc.md#shmctl) | 195，已接入 | 195，已接入 | 195，已接入 | 查询段属性、限额及驻留和换出页数，修改权限或锁定、解锁共享段。`IPC_RMID` 立即撤下键，仍有附加时延迟销毁。 |
 | [`shmat`](syscalls/ipc.md#shmat) | 196，已接入 | 196，已接入 | 196，已接入 | 将共享内存段映射到进程虚拟地址空间，支持 `SHM_RDONLY`、`SHM_RND`、`SHM_REMAP` 与 `SHM_EXEC`。 |
-| [`shmdt`](syscalls/ipc.md#shmdt) | 197，已接入 | 197，已接入 | 197，已接入 | 按映射首地址解除当前进程由 `shmat` 建立的整段共享内存附着。 |
+| [`shmdt`](syscalls/ipc.md#shmdt) | 197，已接入 | 197，已接入 | 197，已接入 | 用一次附加的原始起始地址解除其剩余映射，保留同一段的其他附加。 |
 
 ---
 

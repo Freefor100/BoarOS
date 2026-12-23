@@ -198,52 +198,60 @@
 
 ## System V 共享内存（`194..197`）
 
-默认限制（[include/kernel/shm.h](../../include/kernel/shm.h)）：`KERNEL_SHMMIN = 1`、`KERNEL_SHMMNI = 128`（可调至 `32768`）、`KERNEL_SHMMAX = 1 GiB`、`KERNEL_SHMALL = KERNEL_SHMMAX >> 12`（支持 sysctl 调节）。
+以下四个接口在三种架构上使用相同的编号。下文给出 C 库调用方式，错误用 `errno` 的符号名表示。共享段的页面如何换出、读回和释放，见[System V 共享内存](../modules/sysv-shm.md)。
 
 ### `shmget`
 
-- **编号与原型**：RV64 / LA64 / AArch64 `194`（实现于 [mm/shm.c](../../mm/shm.c)）
-  ```c
-  int shmget(key_t key, size_t size, int shmflg);
-  ```
-- **参数与宏解析**：
-  - `size`：字节大小（页向上对齐，`SHMMIN <= size <= SHMMAX`，否则 `-EINVAL`）。
-  - `shmflg`：`IPC_CREAT`、`IPC_EXCL`、`0777` 权限位，及可选：
-    - `SHM_HUGETLB(04000)`：使用大页后备（需 `CAP_IPC_LOCK` 或属组 `0`；大页编码位移 `SHM_HUGE_SHIFT = 26` 仅支持 `0` 或当前架构默认大页阶 `BOAROS_PAGE_SHIFT + ARCH_MMU_HUGE_ORDER`）。
-    - `SHM_NORESERVE(010000)`：跳过预先配额/内存预留记账。
-- **BoarOS 支持范围与限制**：
-  - 完整校验大小、`key` 冲突与共享内存总页上限 `SHMALL`（超限返 `-ENOSPC`）。
+系统调用号 194。成功返回非负的段标识符，失败返回 `-1`。
+
+```c
+int shmget(key_t key, size_t size, int shmflg);
+```
+
+- `shmget(IPC_PRIVATE, size, 0600)` 每次创建新段。使用非零键时，`IPC_CREAT` 允许在键不存在时创建，配合 `IPC_EXCL` 可在键已存在时得到 `EEXIST`。未指定 `IPC_CREAT` 且键不存在时返回 `ENOENT`。权限取 `shmflg` 的低九位。
+- 新段的 `size` 以字节为单位，须在 1 与当前命名空间的 `shmmax` 之间。查找已有段可传 0，传入超过原段长度的值会得到 `EINVAL`。新建段超出段数上限 `shmmni` 或基页总数上限 `shmall` 时返回 `ENOSPC`。[运行时限额](../modules/sysv-shm.md#运行时限额)列出了默认值和配置路径。
+- `SHM_HUGETLB`（八进制 `04000`）请求原生大页，要求调用者具备 `CAP_IPC_LOCK` 或属于 0 号组。从第 26 位（`SHM_HUGE_SHIFT`）开始的六位可填 0 或当前架构的原生大页尺寸编码。`SHM_NORESERVE`（八进制 `010000`）让大页段跳过大页池的预留，段数和总页数仍在创建时计入限额。
 
 ### `shmctl`
 
-- **编号与原型**：RV64 / LA64 / AArch64 `195`
-  ```c
-  int shmctl(int shmid, int cmd, struct shmid_ds *buf);
-  ```
-- **支持的 `cmd`**：
-  - `IPC_RMID(0)`：立即从键表摘除，若有存活映射或附着（`nattch > 0 || attachments > 0`）则置 `SHM_DEST` 标记延迟至最后 `shmdt`/退出后释放物理对象。
-  - `IPC_SET(1)`、`IPC_STAT(2)`、`IPC_INFO(3)`、`SHM_STAT(13)`、`SHM_INFO(14)`、`SHM_STAT_ANY(15)`。调用 `shmctl(0, SHM_INFO, (struct shmid_ds *)&info)` 时，`info` 应声明为 `struct shm_info`。其中 `shm_rss` 和 `shm_swp` 分别统计当前进程间通信命名空间内的驻留页数和换出页数。同一段的多个映射只计一次。`/proc/sysvipc/shm` 中每段的 `rss` 和 `swap` 列使用字节为单位。
-  - `SHM_LOCK(11)`、`SHM_UNLOCK(12)`：锁定或解锁整段物理页面防止换出/计入非大页 **`RLIMIT_MEMLOCK`**（需 `CAP_IPC_LOCK` 或 `euid` 匹配属主/创建者）。
-- **BoarOS 支持范围与限制**：
-  - 原生剥离 `IPC_64(0x0100)`；非大页锁定超 `RLIMIT_MEMLOCK` 返回 `-ENOMEM`。
+系统调用号 195。内核按 `cmd` 选择 `buf` 的结构和读写方向，识别命令时会去掉兼容标志 `IPC_64`（`0x0100`）。失败返回 `-1`，例如所需的用户缓冲区无法读写时，错误码为 `EFAULT`。
+
+```c
+int shmctl(int shmid, int cmd, struct shmid_ds *buf);
+```
+
+下表中的 `ds`、`limits` 和 `info` 分别声明为 `struct shmid_ds`、`struct shminfo` 和 `struct shm_info`。`slot` 是当前命名空间的段表槽号。
+
+| 调用 | 参数含义与成功结果 |
+| --- | --- |
+| `shmctl(shmid, IPC_STAT, &ds)`（2） | 按完整标识符查询段属性，写入 `ds` 并返回 0 |
+| `shmctl(slot, SHM_STAT, &ds)`（13）或 `shmctl(slot, SHM_STAT_ANY, &ds)`（15） | 取参数低 15 位选择槽位，写入 `ds` 并返回当前完整标识符。`IPC_STAT` 与 `SHM_STAT` 要求读权限或 `CAP_IPC_OWNER`，`SHM_STAT_ANY` 允许在当前命名空间内免读权限枚举 |
+| `shmctl(shmid, IPC_SET, &ds)`（1） | 从 `ds.shm_perm` 读取属主、属组和权限低九位，成功返回 0。段已标记删除时返回 `EIDRM` |
+| `shmctl(shmid, IPC_RMID, NULL)`（0） | 标记删除并返回 0。命名段的键立即失效。映射和正在进行的附加仍持有段，最后一个引用归还后才销毁 |
+| `shmctl(0, IPC_INFO, (struct shmid_ds *)&limits)`（3） | 写入当前命名空间的配置上限，返回最高活跃槽号，空表返回 0 |
+| `shmctl(0, SHM_INFO, (struct shmid_ds *)&info)`（14） | 写入当前命名空间的段数、总页数、驻留页数和换出页数，返回值同 `IPC_INFO`。详见[统计口径](../modules/sysv-shm.md#怎样读懂统计数字) |
+| `shmctl(shmid, SHM_LOCK, NULL)`（11）或 `shmctl(shmid, SHM_UNLOCK, NULL)`（12） | 保护普通段免于后续换出，或解除该保护，成功返回 0。加锁不会主动分配未访问的页或读回已换出的页 |
+
+`IPC_SET` 和 `IPC_RMID` 要求调用者是所有者、创建者或具有 `CAP_SYS_ADMIN`。`SHM_LOCK` 和 `SHM_UNLOCK` 要求调用者是所有者、创建者或具有 `CAP_IPC_LOCK`。权限不足返回 `EPERM`。没有 `CAP_IPC_LOCK` 时，加锁还要检查调用者的 `RLIMIT_MEMLOCK` 软上限。上限为零时返回 `EPERM`，首次锁定普通段使账户累计用量超限时返回 `ENOMEM`。
 
 ### `shmat`
 
-- **编号与原型**：RV64 / LA64 / AArch64 `196`（实现于 [mm/shm.c](../../mm/shm.c) 与 [mm/mm.c](../../mm/mm.c)）
-  ```c
-  void *shmat(int shmid, const void *shmaddr, int shmflg);
-  ```
-- **参数与宏解析**：
-  - `shmaddr`：若传 `NULL` 由内核自动挑选未映射虚址区间；否则结合 `SHM_RND` 向下对齐到 `SHMLBA`。
-  - `shmflg`：`SHM_RDONLY(010000)`（只读映射）、`SHM_RND(020000)`（将 `shmaddr` 向下圆整）、`SHM_REMAP(040000)`（允许原子覆盖 `shmaddr` 起原有映射，不可传 `NULL`）、`SHM_EXEC(0100000)`（授予 `PROT_EXEC`）。
-- **BoarOS 支持范围与限制**：
-  - 按 `SHM_RDONLY` 决定需求是 `MAY_READ` 还是 `MAY_READ | MAY_WRITE`（无权限返 `-EACCES`）；地址冲突且未传 `SHM_REMAP` 或未对齐返回 `-EINVAL`。
+系统调用号 196。成功返回本次附加的起始地址，失败返回 `(void *)-1`。
+
+```c
+void *shmat(int shmid, const void *shmaddr, int shmflg);
+```
+
+`shmat(shmid, NULL, 0)` 由内核选择空闲地址并请求读写权限。`SHM_RDONLY`（八进制 `010000`）改为只读，`SHM_EXEC`（`0100000`）额外请求执行权限。内核按请求检查段的权限位，缺少所需权限且没有 `CAP_IPC_OWNER` 时返回 `EACCES`。
+
+指定地址时，`SHM_RND`（`020000`）将地址按基页向下取整，大页段的最终地址还须按大页对齐。`SHM_REMAP`（`040000`）允许替换指定区间已有的映射，要求 `shmaddr` 非空。地址对齐不符合要求，或区间已被占用且未指定 `SHM_REMAP` 时返回 `EINVAL`。
 
 ### `shmdt`
 
-- **编号与原型**：RV64 / LA64 / AArch64 `197`
-  ```c
-  int shmdt(const void *shmaddr);
-  ```
-- **BoarOS 支持范围与限制**：
-  - `shmaddr` 必须页对齐（否则 `-EINVAL`）且精确命中当前进程已附着的某段 SysV 共享内存；成功解除整个段在进程内的映射并递减 `nattch`（若此前标记了 `IPC_RMID` 且归零则回收对象）。
+系统调用号 197。成功返回 0，失败返回 `-1`。
+
+```c
+int shmdt(const void *shmaddr);
+```
+
+传入 `shmat()` 返回的起始地址。内核解除这次附加仍然存在的全部片段。同一进程在另一个地址附加的同一段仍然有效。地址未按页对齐或找不到对应附加时返回 `EINVAL`。段在解除附加后能否继续使用，取决于[删除标记和剩余引用](../modules/sysv-shm.md#四解除附加与最终释放)。
