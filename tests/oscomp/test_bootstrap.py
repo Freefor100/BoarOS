@@ -95,7 +95,12 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             config = json.loads(target.read_text())
             script = config['argv'][3]
-            start = script.index('if [ "$group" = ltp ]; then')
+            group = script.index('for group in $groups; do')
+            mount = script.index('mount -t cgroup2 cgroup2 /tmp/cgroup_unified', group)
+            loop = script.index('for libc in glibc musl; do', mount)
+            start = script.index('if [ "$group" = ltp ]; then', loop)
+            self.assertIn('if [ "$group" = ltp ]; then', script[group:mount])
+            self.assertGreater(script.index('umount /tmp/cgroup_unified'), start)
             end = script.index('sh /tmp/boaros-ltp-hook.sh', start)
             self.assertIn('export LTP_TIMEOUT_MUL=3\n', script[start:end])
             self.assertNotIn('LTP_TIMEOUT_MUL=3', config['envp'])

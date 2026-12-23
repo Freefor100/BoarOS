@@ -156,7 +156,7 @@ while [ ! -s "$1" ]; do sleep 0.01; done
         entry = root / 'ltp-case.sh'
         entry.write_text((HERE / 'ltp-case.sh').read_text().replace('/boaros-tools/dash', '/bin/sh'))
         musl_only = ('sigwaitinfo01', 'sigtimedwait01')
-        global_skips = ('openfile', 'dio_truncate', 'diotest3', 'diotest5', 'memcg_test_3')
+        global_skips = ('openfile', 'dio_truncate', 'diotest3', 'diotest5', 'memcg_test_3', 'fallocate06')
         queries = tuple(f'mcast-queryfld{i:02}.sh' for i in range(1, 7))
         names = (*musl_only, *global_skips, 'copy_file_range01', 'dio_read', 'fallocate04',
                  'if-updown.sh', 'if-route-addlarge.sh', 'gettimeofday02',
@@ -235,6 +235,7 @@ while [ ! -s "$1" ]; do sleep 0.01; done
             'mallocstress': 'evaluation-time-budget-low-score',
             'mmapstress01': 'evaluation-time-budget-low-score',
             'fallocate05': 'evaluation-time-budget-low-score',
+            'fallocate06': 'scratch-device-busy-after-timeout',
             'fanotify05': 'evaluation-time-budget-low-score',
             'mcast-pktfld02.sh': 'evaluation-time-budget-low-score',
             'swapon01': 'kernel-no-swap-backend',

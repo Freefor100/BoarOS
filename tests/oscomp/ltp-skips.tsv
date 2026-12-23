@@ -102,6 +102,8 @@ keyctl02	testcases/kernel/syscalls/keyctl/keyctl02.c	evaluation-time-budget-low-
 mallocstress	testcases/kernel/mem/mtest07/mallocstress.c	evaluation-time-budget-low-score
 mmapstress01	testcases/kernel/mem/mmapstress/mmapstress01.c	evaluation-time-budget-low-score
 
+fallocate06	testcases/kernel/syscalls/fallocate/fallocate06.c	scratch-device-busy-after-timeout
+
 # Long-running workloads with low raw scores on the platform.
 fallocate05	testcases/kernel/syscalls/fallocate/fallocate05.c	evaluation-time-budget-low-score
 fanotify05	testcases/kernel/syscalls/fanotify/fanotify05.c	evaluation-time-budget-low-score

@@ -59,6 +59,11 @@ case " $groups " in
         ;;
 esac
 for group in $groups; do
+    if [ "$group" = ltp ]; then
+        # 两组共用客机的控制组层级，由启动脚本持有挂载，测例管理自己的子组。
+        $BB mkdir -p /tmp/cgroup_unified
+        $BB mount -t cgroup2 cgroup2 /tmp/cgroup_unified
+    fi
     for libc in glibc musl; do
         (
             cd /$libc
@@ -126,5 +131,8 @@ for group in $groups; do
             echo "BOAROS-EVAL EXIT $group-$libc status=$result"
         )
     done
+    if [ "$group" = ltp ]; then
+        $BB umount /tmp/cgroup_unified
+    fi
 done
 echo 'BOAROS-EVAL COMPLETE'
