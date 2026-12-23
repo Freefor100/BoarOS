@@ -153,6 +153,7 @@ int kernel_vfs_check_mapping_domain(const struct kernel_vfs_node *,
     const struct kernel_heap *, const struct physical_page_allocator *);
 struct kernel_record_lock_state;
 
+int kernel_vfs_bmap(struct kernel_vfs_file *,int32_t *);
 struct kernel_vfs_node *kernel_vfs_file_node(
     const struct kernel_vfs_file *file);
 /* Per-call NOAPPEND cannot bypass inode format restrictions. */

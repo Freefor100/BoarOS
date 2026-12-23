@@ -4096,6 +4096,62 @@ static int ext4_backend_complete_data_batch(const struct kernel_vfs_data_range *
     return complete_data_result(adapter, ext4_fdata_complete_batch(files, count));
 }
 
+static int ext4_bmap(struct kernel_vfs_node *node,uint32_t index,uint64_t *block)
+{
+    struct lwext4_mount_adapter *adapter=lwext4_instance(node->instance);
+    struct ext4_inode_ref ref={0};
+    struct ext4_inode_block_range range={0};
+    adapter->locks.read_lock(adapter->locks.context);
+    int error=ext4_fs_get_inode_ref_read(adapter->device.fs,lwext4_node_file(node)->inode,&ref);
+    if(!error) {
+        error=ext4_fs_get_inode_dblk_range(&ref,index,1,false,&range);
+        int put=ext4_fs_put_inode_ref(&ref);
+        if(!error)error=put;
+    }
+    adapter->locks.unlock(adapter->locks.context);
+    *block=range.unwritten?0:range.block;
+    return lwext4_error(error);
+}
+
+/* Both written and preallocated extents own stable disk blocks. The VFS excludes layout changes throughout
+ * activation and use. Drop the filesystem read lock between bounded runs. */
+static int ext4_swap_map(struct kernel_vfs_node *node,uint64_t *offsets,uint32_t pages)
+{
+    struct lwext4_mount_adapter *adapter=lwext4_instance(node->instance);
+    struct ext4_fs *fs=adapter->device.fs;
+    unsigned block=fs->bdev->lg_bsize;
+    if(!block || BOAROS_PAGE_SIZE%block)return -KERNEL_EINVAL;
+    unsigned per_page=BOAROS_PAGE_SIZE/block;
+    if(pages>UINT32_MAX/per_page)return -KERNEL_EFBIG;
+    uint32_t total=pages*per_page;
+    for(uint32_t pos=0;pos<total;) {
+        struct ext4_inode_ref ref={0};
+        struct ext4_inode_block_range range={0};
+        adapter->locks.read_lock(adapter->locks.context);
+        int error=ext4_fs_get_inode_ref_read(fs,lwext4_node_file(node)->inode,&ref);
+        if(!error) {
+            error=ext4_fs_get_inode_dblk_range(&ref,pos,total-pos,false,&range);
+            int put=ext4_fs_put_inode_ref(&ref);
+            if(!error)error=put;
+        }
+        adapter->locks.unlock(adapter->locks.context);
+        if(error)return lwext4_error(error);
+        if(!range.block || !range.count || range.count>total-pos)
+            return -KERNEL_EINVAL;
+        for(unsigned i=0;i<range.count;i++,pos++) {
+            uint64_t physical=(range.block+i)*block;
+            if(pos%per_page==0)offsets[pos/per_page]=physical;
+            else if(offsets[pos/per_page]+(pos%per_page)*block!=physical) {
+                /* An indirect block can split one large base page. Never
+                 * treat the intervening metadata as swap space. */
+                if(pos<per_page)return -KERNEL_EINVAL;
+                offsets[pos/per_page]=UINT64_MAX;
+            }
+        }
+    }
+    return 0;
+}
+
 static size_t ext4_backend_direct_alignment(struct kernel_vfs_node *node)
 {
     struct lwext4_mount_adapter *adapter=lwext4_instance(node->instance);
@@ -4847,6 +4903,8 @@ static void initialize_backend(void)
     ops->writeback_size = ext4_backend_writeback_size;
     ops->complete_data_detached = ext4_backend_complete_data_detached;
     ops->direct_io = ext4_backend_direct_io;
+    ops->bmap = ext4_bmap;
+    ops->swap_map = ext4_swap_map;
     ops->direct_alignment = ext4_backend_direct_alignment;
     ops->seek_sparse = ext4_backend_seek_sparse;
     ops->direct_write_limit = ext4_backend_direct_limit;

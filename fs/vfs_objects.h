@@ -152,6 +152,7 @@ struct kernel_vfs_node {
     uint8_t attributes; /* Three Linux inode flags, published after backend acceptance. */
     uint8_t file_seals; /* Protected by the inode I/O qualification. */
     uint8_t memfd;
+    bool swap_active;
     bool detached_read; /* Cold loads can hold a backing read loan instead of the inode lock. */
 #if defined(__loongarch__) && BOAROS_USER_SMP
     uint32_t cache_write_range; /* first page and low three-bit length; inode index owns changes */
@@ -460,6 +461,8 @@ struct kernel_vfs_backend {
         char *name,
         size_t name_size);
     /* Nonzero alignment advertises real synchronous file-data direct I/O. */
+    int (*bmap)(struct kernel_vfs_node *,uint32_t,uint64_t *);
+    int (*swap_map)(struct kernel_vfs_node *,uint64_t *,uint32_t);
     size_t (*direct_alignment)(struct kernel_vfs_node *);
     int (*seek_sparse)(struct kernel_vfs_node *, uint64_t, uint64_t, bool, uint64_t *);
     /* Closed mapping epoch; direction is read=0, write=1, drain-only=-1. */

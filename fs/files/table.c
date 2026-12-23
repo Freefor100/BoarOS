@@ -106,7 +106,7 @@ enum kernel_files_status kernel_files_ioctl(
          !(description->device->caller_termios && (command==0x5401 || command==0x802c542a))) ||
          description->kind==KERNEL_OPEN_FILE_KIND_NAMESPACE || ((command>>8)&0xffU)==0xb7U ||
          description->kind==KERNEL_OPEN_FILE_KIND_SOCKET ||
-         command==UINT32_C(0x80086601) || command==UINT32_C(0x40086602)));
+         command==1 || command==UINT32_C(0x80086601) || command==UINT32_C(0x40086602)));
     if (command == KERNEL_FILES_FIONBIO) {
         int32_t on=0;size_t copied=0;
         if (kernel_copy_from_user(mm,&on,argument,sizeof(on),&copied) || copied!=sizeof(on))
@@ -117,6 +117,21 @@ enum kernel_files_status kernel_files_ioctl(
             if (on) __atomic_fetch_or(&description->open_flags,LINUX_O_NONBLOCK,__ATOMIC_RELAXED);
             else __atomic_fetch_and(&description->open_flags,~(uint32_t)LINUX_O_NONBLOCK,__ATOMIC_RELAXED);
             *linux_result=0;
+        }
+    } else if (command==1 && description->kind==KERNEL_OPEN_FILE_KIND_REGULAR &&
+               !description->device && !description->block) {
+        /* FIBMAP: the signed logical index and the physical result share a word. */
+        int32_t block;
+        size_t copied=0;
+        if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_RAWIO))
+            *linux_result=-KERNEL_EPERM;
+        else if(kernel_copy_from_user(mm,&block,argument,sizeof(block),&copied) || copied!=sizeof(block))
+            *linux_result=-KERNEL_EFAULT;
+        else if(block<0)*linux_result=-KERNEL_EINVAL;
+        else {
+            *linux_result=kernel_vfs_bmap(&description->file,&block);
+            if(kernel_copy_to_user(mm,argument,&block,sizeof(block),&copied) || copied!=sizeof(block))
+                *linux_result=-KERNEL_EFAULT;
         }
     } else if (command==UINT32_C(0x80086601) || command==UINT32_C(0x40086602)) {
         uint32_t flags=0;

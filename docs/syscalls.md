@@ -194,8 +194,8 @@
 | [`mlockall`](syscalls/memory.md#mlockall) | 230，已接入 | 230，已接入 | 230，已接入 | 锁定进程现有与/或未来所有映射：`flags` 支持 `MCL_CURRENT(1)`、`MCL_FUTURE(2)` 与 `MCL_ONFAULT(4)` 合法组合，受 `RLIMIT_MEMLOCK` 限制。 |
 | [`munlockall`](syscalls/memory.md#munlockall) | 231，已接入 | 231，已接入 | 231，已接入 | 解除当前进程全部映射的物理驻留锁定并清除 `MCL_FUTURE` 策略。 |
 | [`mincore`](syscalls/memory.md#mincore) | 232，已接入 | 232，已接入 | 232，已接入 | 按页检测从页对齐 `start` 起区间内页框、大页、内存对象及页缓存的实际驻留状态，每页写入 1 字节 `0/1`（不触发缺页）。 |
-| [`swapon`](syscalls/memory.md#swapon) | 224，部分支持 | 224，部分支持 | 224，部分支持 | 启用一个具有交换区头的块设备或分区。 |
-| [`swapoff`](syscalls/memory.md#swapoff) | 225，部分支持 | 225，部分支持 | 225，部分支持 | 将仍在使用的页读回内存后释放设备。 |
+| [`swapon`](syscalls/memory.md#swapon) | 224，部分支持 | 224，部分支持 | 224，部分支持 | 在专用设备、分区或已分配磁盘块的普通文件上启用交换区。 |
+| [`swapoff`](syscalls/memory.md#swapoff) | 225，部分支持 | 225，部分支持 | 225，部分支持 | 将指定交换区仍在使用的页读回内存后，解除对文件或设备的占用。 |
 | [`madvise`](syscalls/memory.md#madvise) | 233，部分支持 | 233，部分支持 | 233，部分支持 | 支持 `MADV_NORMAL/RANDOM/SEQUENTIAL`、`WILLNEED`、`DONTNEED`、`FREE`、`REMOVE`、`DONTFORK/DOFORK`、`WIPEONFORK/KEEPONFORK`、`DONTDUMP/DODUMP`、`HUGEPAGE/NOHUGEPAGE/COLLAPSE` 与 `POPULATE_READ/WRITE`；支持以 `MADV_PAGEOUT` 换出独占的私有匿名基页。`MADV_COLD`/`MERGEABLE`/`DONTNEED_LOCKED` 返回 `-EINVAL`。 |
 | [`riscv_hwprobe`](syscalls/memory.md#riscv_hwprobe) | 258，部分支持 | 无编号 | 无编号 | 仅限 RV64；支持键 `0..10`（`MVENDORID/MARCHID/MIMPID`、基础行为 `IMA`、拓展位 `FD/C/V/Zba/Zbb/Zbs/Zicboz`、`ZICBOZ_BLOCK_SIZE`、性能查询、最大用户虚地址与时间基频）及 `RISCV_HWPROBE_WHICH_CPUS`；未知键设 `key = -1`。 |
 | [`riscv_flush_icache`](syscalls/memory.md#riscv_flush_icache) | 259，部分支持 | 无编号 | 无编号 | 仅限 RV64；支持全局同步（`flags = 0`）或当前核心局部刷新（`SYS_RISCV_FLUSH_ICACHE_LOCAL = 1`），每次均刷新整个当前地址空间（忽略局部起止参数）。 |

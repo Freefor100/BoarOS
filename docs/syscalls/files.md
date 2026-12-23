@@ -153,6 +153,8 @@
   ```
 - **支持命令家族**：`FIONBIO`/`FIONREAD`/`FIOSETOWN`/`FS_IOC_GET/SETFLAGS`(`IMMUTABLE|APPEND|NODUMP`)；命名空间 `NS_GET_*`；网络接口及默认路由 `SIOC*`；块设备 `BLK*`，其中 `ioctl(fd, BLKZEROOUT, range)` 通过 `uint64_t range[2]` 接收字节偏移和长度，由设备执行清零；`/dev/loop*` 与 `/dev/loop-control`；TTY/PTY `TC*`/`TIOC*`；`/dev/random`(`RNDGETENTCNT`/`RNDADDENTROPY`)；RTC(`RTC_RD/SET_TIME`/`ALM`/`AIE/UIE`/`WKALM`)；Seccomp 监听通知；Perf FD 与 `inotify`/`fanotify` 的 `FIONREAD`。`BLKDISCARD` 返回 `-EOPNOTSUPP`，其余未接入命令返回 `-ENOTTY`/`-ENOTSUP`。
 
+在 ext2、ext3、ext4 和 FAT32 的普通文件上，具备原始设备访问能力 `CAP_SYS_RAWIO` 的进程可以用 `int block = 0; ioctl(fd, FIBMAP, &block);` 查询第一个逻辑块。调用成功时，内核将对应的文件系统物理块号写回 `block`，空洞返回块号 0。一次调用只查询一个块，文件被截断或重新分配后，之前查到的位置可能变化。申请者缺少权限时返回 `EPERM`，传入负数时返回 `EINVAL`，块号超出有符号整数范围时返回 `ERANGE`。
+
 应用声明 `int bytes` 后，可调用 `ioctl(fd, FIONREAD, &bytes)` 查询可读字节数。内核只取一次快照，查询不会消费数据。普通文件返回文件大小减去当前偏移的有符号整数，偏移超过文件尾 3 字节时结果为 `-3`，调用本身仍返回 0。管道的读端和写端都能查询管道内尚未读出的总字节数。本地数据报套接字报告首条报文的长度，流式和有序分组套接字报告全部剩余正文的长度。
 
 ## `flock`

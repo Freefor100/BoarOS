@@ -317,6 +317,13 @@ enum physical_page_status physical_page_resolve(
 uint64_t physical_page_total(
     const struct physical_page_allocator *allocator);
 
+/* Stop speculative page allocations at the low-memory watermark. */
+static inline uint64_t physical_page_min_free(const struct physical_page_allocator *allocator)
+{
+    return physical_page_total(allocator)/128 + 64;
+}
+
+
 uint64_t physical_page_available(
     const struct physical_page_allocator *allocator);
 
