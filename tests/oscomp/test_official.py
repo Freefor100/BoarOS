@@ -159,7 +159,7 @@ while [ ! -s "$1" ]; do sleep 0.01; done
         global_skips = ('openfile', 'dio_truncate', 'diotest3', 'diotest5', 'memcg_test_3', 'fallocate06')
         queries = tuple(f'mcast-queryfld{i:02}.sh' for i in range(1, 7))
         names = (*musl_only, *global_skips, 'copy_file_range01', 'dio_read', 'fallocate04',
-                 'if-updown.sh', 'if-route-addlarge.sh', 'gettimeofday02',
+                 'if-updown.sh', 'if-route-addlarge.sh', 'gettimeofday02', 'swapon02',
                  *queries)
         for arch, libc in product(('riscv', 'loongarch'), ('glibc', 'musl')):
             env = {**os.environ, 'BOAROS_EVAL_ARCH': arch}
@@ -239,7 +239,6 @@ while [ ! -s "$1" ]; do sleep 0.01; done
             'fanotify05': 'evaluation-time-budget-low-score',
             'mcast-pktfld02.sh': 'evaluation-time-budget-low-score',
             'swapon01': 'evaluation-swap-cleanup',
-            'swapon02': 'evaluation-swap-cleanup',
             'swapon03': 'evaluation-swap-cleanup',
         }
         for libc in ('glibc', 'musl'):
