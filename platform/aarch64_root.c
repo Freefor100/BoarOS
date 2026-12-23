@@ -1,3 +1,4 @@
+#include <kernel/swap.h>
 #include <arch/context.h>
 #include <arch/aarch64/psci.h>
 #include <arch/aarch64/smp.h>
@@ -199,7 +200,8 @@ static int release_root(void)
         log_status("AArch64 VirtIO RNG timeouts=", root.rng.device.timeouts);
     }
     kernel_process_acct_shutdown();
-    error = kernel_vfs_disk_cleanup_pending();
+    error = kernel_swap_shutdown();
+    if (!error) error = kernel_vfs_disk_cleanup_pending();
     if (error) return error;
     if (root.mount) {
         error = kernel_loop_shutdown_mounts(root.mount);

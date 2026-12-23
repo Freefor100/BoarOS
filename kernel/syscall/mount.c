@@ -21,6 +21,8 @@
 #include <kernel/devpts.h>
 #include <kernel/tmpfs.h>
 #include <kernel/loop.h>
+#include <kernel/block.h>
+#include <kernel/swap.h>
 #include <kernel/task.h>
 #include <kernel/uaccess.h>
 #include <kernel/vfs.h>
@@ -518,6 +520,41 @@ static __attribute__((noinline)) int filesystem_api(struct kernel_task *caller,s
     return error?error:install_context_file(files,&file,flags&1U);
 }
 
+static __attribute__((noinline)) int swap_control(struct kernel_mm *mm,
+    const struct kernel_fs_context *fs,const struct kernel_syscall_request *request)
+{
+    int enable=request->number==224;
+    unsigned flags=enable?(unsigned)request->arguments[1]:0;
+    if(flags & ~0x7ffffU)return -KERNEL_EINVAL;
+    if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))
+        return -KERNEL_EPERM;
+    if(flags & 0x70000U)return -KERNEL_EOPNOTSUPP;
+    char *name;
+    if(kernel_heap_allocate(fs->heap,KERNEL_FS_PATH_MAX,(void **)&name))return -KERNEL_ENOMEM;
+    int error=import_string(mm,name,KERNEL_FS_PATH_MAX,request->arguments[0]);
+    struct kernel_vfs_path *path=NULL;
+    if(!error) {
+        KERNEL_FS_PATHS(paths,fs);
+        error=kernel_vfs_path_resolve(paths.cwd,paths.root,name,1,&path);
+    }
+    struct kernel_vfs_stat stat;
+    if(!error)error=kernel_vfs_path_stat(path,&stat);
+    if(!error && (stat.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFBLK)
+        error=enable && (stat.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG?-KERNEL_EOPNOTSUPP:-KERNEL_EINVAL;
+    if(!error && path->file.mount->nodev)error=-KERNEL_EACCES;
+    if(!error) {
+        struct kernel_block_device *device=kernel_block_get(stat.rdev);
+        if(!device)error=-KERNEL_ENODEV;
+        else {
+            error=kernel_swap_control(fs->heap,device,name,flags,enable);
+            kernel_block_put(device);
+        }
+    }
+    if(path && kernel_vfs_path_release(&path))__builtin_trap();
+    kernel_heap_release(fs->heap,name);
+    return error;
+}
+
 enum kernel_syscall_status syscall_handle_mount(
     struct kernel_task *caller,
     const struct kernel_syscall_request *request,
@@ -532,7 +569,8 @@ enum kernel_syscall_status syscall_handle_mount(
         kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    decoded->value = request->number>=430 && request->number<=433 ? filesystem_api(caller,mm,fs,request) : (request->number==41 || request->number==428 || request->number==429 || request->number==442)
+    decoded->value = (request->number==224 || request->number==225) ? swap_control(mm,fs,request) :
+        request->number>=430 && request->number<=433 ? filesystem_api(caller,mm,fs,request) : (request->number==41 || request->number==428 || request->number==429 || request->number==442)
         ? mount_api(caller,mm,fs,request) : unmount ? unmount_filesystem(mm, fs, request)
                              : mount_filesystem(mm, fs, request);
     return KERNEL_SYSCALL_STATUS_OK;

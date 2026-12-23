@@ -441,7 +441,7 @@ MADVISE_CASES=('abi-width-alignment-zero-overflow',
     'free-types-lock-and-alignment','free-remote-writes','private-zero-rounding-protection',
     'private-cow-child-preserved','shared-anonymous-and-sysv-content','tmpfs-private-shared-data',
     'ext4-private-shared-data','locked-and-onfault-reject-after-prefix','hole-keeps-mapped-side-effects',
-    'willneed-no-swap-and-file-types','remote-tlb-refault-shared-mm',
+    'willneed-anonymous-and-file-types','remote-tlb-refault-shared-mm',
     'remove-shared-anonymous-and-sysv','remove-tmpfs-shared-file','remove-ext4-shared-file',
     'remove-hole-partial-and-private-anonymous-error',
     'dontfork-partial-dofork-cow','wipe-child-grandchild-and-keep','dontfork-shared-and-shm-attachment',
@@ -526,7 +526,7 @@ def run_loongarch(args):
                 case=work/(f'{platform}-{memory}'+(f'-{cpus}cpu' if args.cpus else ''));case.mkdir()
                 image=harness.fixture(case,program) if args.workload in ('ipv4_basic','pipe','event','altstack','queued','posix','futex','mremap','unix_control','unix_seqpacket','sysv_sem','sysv_msg','memory','cpu','ipc_proc','rt','nproc','pidfd','memlock','acl','vdso_dontneed','bpf_abi','vdso_time','kcmp','ioprio','madvise','shm_lock','shm_query','mount_attributes','remount','mount_bind','mount_move','mount_namespace','execveat','exec_capacity','core_dump','cgroup','chroot','proc_thread_resources','clone_resources','pi','futex_vector') else disk(case,program)
                 if args.workload=='chroot':chroot_fixture(image,case,'loongarch')
-                kernel=profile.linux_kernel(noswap=args.workload=='madvise') if platform=='linux' else args.kernel or ROOT/profile.kernel
+                kernel=profile.linux_kernel() if platform=='linux' else args.kernel or ROOT/profile.kernel
                 snapshot=case/'kernel';shutil.copyfile(kernel,snapshot)
                 command=profile.boot(qemu,snapshot,memory)+['-drive',f'file={image},if=none,format=raw,id=root',
                     '-device',profile.block('modern'),'-net','none']
@@ -608,7 +608,11 @@ def run_smp(args):
     (output/'compile-command.json').write_text(json.dumps(compile_command,indent=2)+'\n')
     variants=[]
     if args.only!='boaros':
-        linux,linux_identity=harness.linux_build(ROOT/'tests/smp/linux-user.config')
+        reference=ROOT/'tests/smp/linux-user.config'
+        if args.workload=='madvise':
+            reference=output/'linux-swap.config'
+            reference.write_text((ROOT/'tests/smp/linux-user.config').read_text()+'\nCONFIG_SWAP=y\n')
+        linux,linux_identity=harness.linux_build(reference)
         config=(linux.parents[3]/'.config').read_text()
         if 'CONFIG_NR_CPUS=8' not in config:raise RuntimeError('eight-CPU reference required')
         variants.append(('linux',linux))

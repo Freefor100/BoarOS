@@ -12,6 +12,7 @@ BUILTINS = {
     'BSD_PROCESS_ACCT': 'kernel/sched/process_acct.c',
     'BSD_PROCESS_ACCT_V3': 'kernel/sched/process_acct.c',
     'EVENTFD': 'fs/event_fd.c',
+    'SWAP': 'mm/mm.c',
     'HUGETLBFS': 'mm/hugetlb.c',
     'NET_NS': 'net/net_namespace.c',
     'PID_NS': 'kernel/namespace.c',
@@ -25,7 +26,7 @@ UNAVAILABLE = (
     'CFS_BANDWIDTH', 'CHECKPOINT_RESTORE', 'DNOTIFY', 'FS_VERITY',
     'HAVE_ARCH_MMAP_RND_BITS', 'HAVE_ARCH_MMAP_RND_COMPAT_BITS', 'KSM',
     'MANDATORY_FILE_LOCKING', 'MEMORY_FAILURE', 'MODULES', 'NF_TABLES',
-    'PREEMPT_RT', 'PREEMPT_RT_FULL', 'SERIO_SERPORT', 'SWAP', 'TIME_NS',
+    'PREEMPT_RT', 'PREEMPT_RT_FULL', 'SERIO_SERPORT', 'TIME_NS',
     'TLS', 'TUN', 'UBSAN_SIGNED_OVERFLOW', 'USER_DECRYPTED_DATA',
     'VHOST_VSOCK', 'VIRTIO_VSOCKETS', 'VSOCKETS_LOOPBACK',
 )

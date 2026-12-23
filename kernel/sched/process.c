@@ -7,6 +7,7 @@
 #include "../../fs/cgroup_internal.h"
 #include "../../fs/open_file_internal.h"
 #include <kernel/reboot.h>
+#include <kernel/swap.h>
 #include <kernel/namespace.h>
 #include <kernel/net_namespace.h>
 #include <kernel/ipc_namespace.h>
@@ -481,8 +482,10 @@ enum kernel_mm_status kernel_scheduler_resolve_current_user_fault(
     enum kernel_mm_status result=kernel_mm_resolve_owned_user_fault(&current->mm,current,virtual_address,access);
     /* Retry the faulting instruction after another group member has freed
      * pages. No address-space gate or page borrow survives to this point. */
-    if (result==KERNEL_MM_STATUS_NO_MEMORY && current->oom_denied &&
-        kernel_cgroup_fault_pressure(current))return KERNEL_MM_STATUS_OK;
+    if (result==KERNEL_MM_STATUS_NO_MEMORY) {
+        if (current->oom_denied ? kernel_cgroup_fault_pressure(current) :
+            (kernel_swap_active() && kernel_swap_reclaim(NULL,1)))return KERNEL_MM_STATUS_OK;
+    }
     return result;
 }
 

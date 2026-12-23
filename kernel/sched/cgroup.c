@@ -8,6 +8,7 @@
 #include <kernel/heap.h>
 #include <kernel/time.h>
 #include <kernel/tick.h>
+#include <kernel/swap.h>
 #include <kernel/memory_cgroup.h>
 
 static struct kernel_cgroup *membership(const struct kernel_task *task)
@@ -122,9 +123,10 @@ uint64_t kernel_cgroup_reclaim_budget(struct kernel_cgroup *owner,
     if(left && scan->fallback && below_low) {
         /* Share the fallback batch across owners, even if a single inode
          * contains long adjacent runs belonging to different groups. */
-        uint64_t used=__atomic_load_n(&owner->memory_pages[CG_MEM_CACHE],__ATOMIC_RELAXED);
+        unsigned type=scan->anonymous?CG_MEM_ANON:CG_MEM_CACHE;
+        uint64_t used=__atomic_load_n(&owner->memory_pages[type],__ATOMIC_RELAXED);
         if(owner->low_scan!=scan->id) {
-            uint64_t total=__atomic_load_n(&root->memory_pages[CG_MEM_CACHE],__ATOMIC_RELAXED);
+            uint64_t total=__atomic_load_n(&root->memory_pages[type],__ATOMIC_RELAXED);
             uint64_t share=used;
             if(total && scan->target<total)share=(used*scan->target+total-1)/total;
             owner->low_floor=used-share;
@@ -392,6 +394,106 @@ static struct kernel_task *representative(struct kernel_task *task, int threads)
     return 0;
 }
 
+int kernel_cgroup_swap_reserve(struct kernel_cgroup *owner)
+{
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
+        if(g->memory_inode && __atomic_load_n(&g->swap_pages,__ATOMIC_RELAXED)>=g->swap_limit)
+            return -KERNEL_ENOSPC;
+    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
+        __atomic_fetch_add(&g->swap_pages,1,__ATOMIC_RELAXED);
+    kernel_cgroup_get(owner);
+    return 0;
+}
+
+void kernel_cgroup_swap_release(struct kernel_cgroup *owner)
+{
+    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
+        __atomic_fetch_sub(&g->swap_pages,1,__ATOMIC_RELAXED);
+    kernel_cgroup_memory_release(owner,0,CG_MEM_ANON);
+}
+
+int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_allocator *a,uint64_t page)
+{
+    /* An ordinary fault retries after dropping the MM writer. Only the
+     * outer pressure path may reclaim or block on another address space. */
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        while(owner->parent && (!owner->linked || !owner->memory_inode))owner=owner->parent;
+        if(!owner->parent)return 0;
+        struct kernel_cgroup *limit=reserve_memory_locked(owner,1,1,CG_MEM_ANON);
+        if(limit) {
+            struct kernel_task *current=kernel_task_current();
+            kernel_cgroup_memory_event(limit,CG_EVENT_MAX);
+            if(!current->arch.user_mode || !kernel_cgroup_memory_contains(limit,current->cgroup))
+                return -KERNEL_EBUSY;
+            current->oom_denied=1;
+            return -KERNEL_ENOMEM;
+        }
+    }
+    physical_page_set_cgroup_owner(a,page,owner,CG_MEM_ANON);
+    return 0;
+}
+
+/* Borrow only the record page across the scheduler lock boundary. A
+ * concurrent exit can release the MM, so the scanner rechecks it under
+ * the operation writer before touching any address-space resources. */
+static uint64_t swap_scan_tasks(struct kernel_cgroup *scope,uint64_t target,int fallback)
+{
+    struct kernel_memory_scan scan={.root=scope,.target=target,.fallback=fallback,.anonymous=1};
+    if(!kernel_swap_active() || !kernel_scheduler_can_sleep() ||
+       kernel_io_context_current()->user_pins)return 0;
+    struct kernel_lock_guard *held=kernel_io_context_current()->locks;
+    if(held && held->lock->rank>=25)return 0;
+    uint64_t freed=0;
+    struct kernel_task *current=kernel_task_current();
+    struct kernel_mm_pagemap local={0};
+    SCHEDULER_TASK_BORROW(cursor,NULL);
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        for(struct kernel_cgroup *g=scope;g && g->parent;g=g->parent)
+            if(g->memory_inode && __atomic_load_n(&g->swap_pages,__ATOMIC_RELAXED)>=g->swap_limit)
+                return 0;
+        if(current->arch.user_mode && current->mm.state==KERNEL_MM_LIVE)
+            kernel_mm_pagemap_hold(&current->mm,&local);
+    }
+    if(local.record) {
+        freed=kernel_swap_scan(&local,&scan,target);
+        kernel_mm_pagemap_put(&local);
+        if(freed>=target)return freed;
+    }
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        cursor=scheduler.all_tasks;
+        if(cursor)scheduler_task_get_locked(cursor);
+    }
+    while(cursor && freed<target) {
+        struct kernel_mm_pagemap view={0};
+        struct kernel_task *next;
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            next=cursor->all_next;
+            if(next)scheduler_task_get_locked(next);
+            struct kernel_task *t=representative(cursor,0);
+            if(t && t->mm.record!=current->mm.record && !t->group_leader->group_exiting && t->mm.state==KERNEL_MM_LIVE)
+                kernel_mm_pagemap_hold(&t->mm,&view);
+        }
+        scheduler_task_put(cursor);
+        cursor=next;
+        if(view.record) {
+            freed+=kernel_swap_scan(&view,&scan,target-freed);
+            kernel_mm_pagemap_put(&view);
+        }
+    }
+    return freed;
+}
+
+uint64_t kernel_swap_reclaim(struct kernel_cgroup *scope,uint64_t target)
+{
+    uint64_t freed=swap_scan_tasks(scope,target,0);
+    return freed?freed:swap_scan_tasks(scope,target,1);
+}
+
 /* Wait for MM release, not waitpid(): a parent may be the allocating task
  * and cannot reap its child while blocked inside the fault. */
 static struct kernel_wait_queue oom_progress=KERNEL_WAIT_QUEUE_STATIC_INITIALIZER;
@@ -472,6 +574,7 @@ static int relieve(struct kernel_cgroup *scope,int fault)
             needed=used-max+fault;
         }
         if(kernel_page_cache_reclaim_group(scope->heap->page_allocator,scope,needed))continue;
+        if(kernel_swap_active() && kernel_swap_reclaim(scope,needed))continue;
         KERNEL_IRQ_SCOPE(irq);
         uint64_t generation,deadline=0;
         int pending;

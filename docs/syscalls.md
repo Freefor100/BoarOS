@@ -13,13 +13,13 @@
 
 ### 三架构覆盖统计
 
-统计范围包括架构陷入入口、公共快速路径和通用分派器。按架构分别统计不同的系统调用编号。比如 `ioctl()` 无论处理多少设备命令，都计作一个入口。三种架构共有 285 个编号，其中包括通过旧编号调用的兼容入口。
+统计范围包括架构陷入入口、公共快速路径和通用分派器。按架构分别统计不同的系统调用编号。比如 `ioctl()` 无论处理多少设备命令，都计作一个入口。三种架构共有 287 个编号，其中包括通过旧编号调用的兼容入口。
 
 | 目标架构 | 已接入 | 部分支持 | BoarOS 旧入口 | 合计 | 公共集合以外的编号 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| RISC-V 64（RV64） | 226 | 62 | 1 | **289** | `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)`、`riscv_flush_icache(259)` |
-| LoongArch 64（LA64） | 224 | 60 | 1 | **285** | 资源限额通过公共入口 `prlimit64(261)` 访问 |
-| AArch64（ARM64） | 228 | 60 | 0 | **288** | `getrlimit(163)`、`setrlimit(164)`、`map_shadow_stack(453)` |
+| RISC-V 64（RV64） | 226 | 64 | 1 | **291** | `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)`、`riscv_flush_icache(259)` |
+| LoongArch 64（LA64） | 224 | 62 | 1 | **287** | 资源限额通过公共入口 `prlimit64(261)` 访问 |
+| AArch64（ARM64） | 228 | 62 | 0 | **290** | `getrlimit(163)`、`setrlimit(164)`、`map_shadow_stack(453)` |
 
 `renameat(38)` 在 AArch64 上属于原生入口，在 RISC-V 和 LoongArch 上属于 BoarOS 保留的旧入口。统计时每个架构只计算一次。三种架构的陷入指令分别见[系统调用分派](modules/kernel-syscall.md)。
 
@@ -194,7 +194,9 @@
 | [`mlockall`](syscalls/memory.md#mlockall) | 230，已接入 | 230，已接入 | 230，已接入 | 锁定进程现有与/或未来所有映射：`flags` 支持 `MCL_CURRENT(1)`、`MCL_FUTURE(2)` 与 `MCL_ONFAULT(4)` 合法组合，受 `RLIMIT_MEMLOCK` 限制。 |
 | [`munlockall`](syscalls/memory.md#munlockall) | 231，已接入 | 231，已接入 | 231，已接入 | 解除当前进程全部映射的物理驻留锁定并清除 `MCL_FUTURE` 策略。 |
 | [`mincore`](syscalls/memory.md#mincore) | 232，已接入 | 232，已接入 | 232，已接入 | 按页检测从页对齐 `start` 起区间内页框、大页、内存对象及页缓存的实际驻留状态，每页写入 1 字节 `0/1`（不触发缺页）。 |
-| [`madvise`](syscalls/memory.md#madvise) | 233，部分支持 | 233，部分支持 | 233，部分支持 | 支持 `MADV_NORMAL/RANDOM/SEQUENTIAL`、`WILLNEED`、`DONTNEED`、`FREE`、`REMOVE`、`DONTFORK/DOFORK`、`WIPEONFORK/KEEPONFORK`、`DONTDUMP/DODUMP`、`HUGEPAGE/NOHUGEPAGE/COLLAPSE` 与 `POPULATE_READ/WRITE`；`MADV_COLD`/`PAGEOUT`/`MERGEABLE`/`DONTNEED_LOCKED` 返回 `-EINVAL`。 |
+| [`swapon`](syscalls/memory.md#swapon) | 224，部分支持 | 224，部分支持 | 224，部分支持 | 启用一个具有交换区头的块设备或分区。 |
+| [`swapoff`](syscalls/memory.md#swapoff) | 225，部分支持 | 225，部分支持 | 225，部分支持 | 将仍在使用的页读回内存后释放设备。 |
+| [`madvise`](syscalls/memory.md#madvise) | 233，部分支持 | 233，部分支持 | 233，部分支持 | 支持 `MADV_NORMAL/RANDOM/SEQUENTIAL`、`WILLNEED`、`DONTNEED`、`FREE`、`REMOVE`、`DONTFORK/DOFORK`、`WIPEONFORK/KEEPONFORK`、`DONTDUMP/DODUMP`、`HUGEPAGE/NOHUGEPAGE/COLLAPSE` 与 `POPULATE_READ/WRITE`；支持以 `MADV_PAGEOUT` 换出独占的私有匿名基页。`MADV_COLD`/`MERGEABLE`/`DONTNEED_LOCKED` 返回 `-EINVAL`。 |
 | [`riscv_hwprobe`](syscalls/memory.md#riscv_hwprobe) | 258，部分支持 | 无编号 | 无编号 | 仅限 RV64；支持键 `0..10`（`MVENDORID/MARCHID/MIMPID`、基础行为 `IMA`、拓展位 `FD/C/V/Zba/Zbb/Zbs/Zicboz`、`ZICBOZ_BLOCK_SIZE`、性能查询、最大用户虚地址与时间基频）及 `RISCV_HWPROBE_WHICH_CPUS`；未知键设 `key = -1`。 |
 | [`riscv_flush_icache`](syscalls/memory.md#riscv_flush_icache) | 259，部分支持 | 无编号 | 无编号 | 仅限 RV64；支持全局同步（`flags = 0`）或当前核心局部刷新（`SYS_RISCV_FLUSH_ICACHE_LOCAL = 1`），每次均刷新整个当前地址空间（忽略局部起止参数）。 |
 | [`process_vm_readv`](syscalls/memory.md#process_vm_readv) | 270，已接入 | 270，已接入 | 270，已接入 | 从目标进程 `pid` 远程向量 `rvec` 跨空间直接读取内存到本地向量 `lvec`，执行 ptrace 等级权限检查，每侧上限 `1024` 段。 |
@@ -419,7 +421,7 @@
 | [`geteuid`](syscalls/security.md#geteuid) | 175，已接入 | 175，已接入 | 175，已接入 | 快路径查询调用线程当前有效用户 ID。 |
 | [`getgid`](syscalls/security.md#getgid) | 176，已接入 | 176，已接入 | 176，已接入 | 快路径查询调用线程当前真实组 ID。 |
 | [`getegid`](syscalls/security.md#getegid) | 177，已接入 | 177，已接入 | 177，已接入 | 快路径查询调用线程当前有效组 ID。 |
-| [`sysinfo`](syscalls/security.md#sysinfo) | 179，已接入 | 179，已接入 | 179，已接入 | 写入 `112` 字节 `struct sysinfo`（运行时间、三阶系统负载、可用/缓存物理内存及运行进程计数，swap 与高位内存置 `0`）。 |
+| [`sysinfo`](syscalls/security.md#sysinfo) | 179，已接入 | 179，已接入 | 179，已接入 | 写入 `112` 字节 `struct sysinfo`（运行时间、三阶系统负载、可用/缓存物理内存及运行进程计数，交换区总量与可用量按字节报告，高位内存置 `0`）。 |
 | [`add_key`](syscalls/security.md#add_key) | 217，已接入 | 217，已接入 | 217，已接入 | 创建或更新密钥并挂载到目标密钥环（支持 `"keyring"`、`"user"`、`"logon"` 类型，遵循每用户密钥数与字节配额限制）。 |
 | [`request_key`](syscalls/security.md#request_key) | 218，部分支持 | 218，部分支持 | 218，部分支持 | 搜索调用者进程/会话/线程/用户密钥环链路（深度 `6`）；尚未提供 `/sbin/request-key` 用户态 upcall，带 `callout_info` 未命中时直接植入 60 秒负密钥并返回 `-ENOKEY`。 |
 | [`keyctl`](syscalls/security.md#keyctl) | 219，部分支持 | 219，部分支持 | 219，部分支持 | 支持密钥管理 `0..11`、`14`、`15`、`17`、`21`、`31`（查找、加入、更新、吊销、属主、权限、描述、清空、链接/解链、搜索、读取、超期、能力查询等）；upcall 实例化类命令返 `-EINVAL`/`-EPERM`，`SESSION_TO_PARENT` 及扩展加密命令返 `-EOPNOTSUPP`。 |
@@ -441,8 +443,6 @@
 | `kexec_load` | 104，尚未接入 | 104，尚未接入 | 104，尚未接入 | [Linux kexec_load(2)](https://man7.org/linux/man-pages/man2/kexec_load.2.html) |
 | `init_module` | 105，尚未接入 | 105，尚未接入 | 105，尚未接入 | [Linux init_module(2)](https://man7.org/linux/man-pages/man2/init_module.2.html) |
 | `delete_module` | 106，尚未接入 | 106，尚未接入 | 106，尚未接入 | [Linux delete_module(2)](https://man7.org/linux/man-pages/man2/delete_module.2.html) |
-| `swapon` | 224，尚未接入 | 224，尚未接入 | 224，尚未接入 | [Linux swapon(2)](https://man7.org/linux/man-pages/man2/swapon.2.html) |
-| `swapoff` | 225，尚未接入 | 225，尚未接入 | 225，尚未接入 | [Linux swapoff(2)](https://man7.org/linux/man-pages/man2/swapoff.2.html) |
 | `remap_file_pages` | 234，尚未接入 | 234，尚未接入 | 234，尚未接入 | [Linux remap_file_pages(2)](https://man7.org/linux/man-pages/man2/remap_file_pages.2.html) |
 | `mbind` | 235，尚未接入 | 235，尚未接入 | 235，尚未接入 | [Linux mbind(2)](https://man7.org/linux/man-pages/man2/mbind.2.html) |
 | `get_mempolicy` | 236，尚未接入 | 236，尚未接入 | 236，尚未接入 | [Linux get_mempolicy(2)](https://man7.org/linux/man-pages/man2/get_mempolicy.2.html) |

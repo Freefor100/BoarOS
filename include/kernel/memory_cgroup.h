@@ -18,7 +18,7 @@ int kernel_cgroup_memory_contains(struct kernel_cgroup *,struct kernel_cgroup *)
 int kernel_cgroup_has_dirty(struct kernel_cgroup *);
 void kernel_cgroup_memory_event(struct kernel_cgroup *,enum kernel_memory_event);
 struct kernel_memory_sweep { uint64_t id,root,revision; };
-struct kernel_memory_scan { struct kernel_cgroup *root; uint64_t id,target; int fallback; };
+struct kernel_memory_scan { struct kernel_cgroup *root; uint64_t id,target; int fallback,anonymous; };
 uint64_t kernel_cgroup_reclaim_budget(struct kernel_cgroup *,struct kernel_memory_sweep *,struct kernel_memory_scan *);
 
 int kernel_cgroup_memory_charge(struct physical_page_allocator *,const uint64_t *,unsigned,unsigned,enum kernel_memory_class);

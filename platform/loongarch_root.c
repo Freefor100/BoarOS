@@ -1,4 +1,5 @@
 #include <kernel/virtio_block.h>
+#include <kernel/swap.h>
 #include "../fs/cgroup_internal.h"
 #include <kernel/hugetlb.h>
 #include <kernel/bpf.h>
@@ -170,7 +171,8 @@ static int release_root(void)
         la_virt_puts(" block-irqs=");la_virt_hex(block_irqs);la_virt_puts("\n");
     }
     kernel_process_acct_shutdown();
-    int error=kernel_vfs_disk_cleanup_pending();
+    int error = kernel_swap_shutdown();
+    if (!error) error = kernel_vfs_disk_cleanup_pending();
     if(error) return error;
     if(root.mount.private_data) {
         error=kernel_loop_shutdown_mounts(&root.mount);

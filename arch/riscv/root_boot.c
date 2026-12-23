@@ -1,3 +1,4 @@
+#include <kernel/swap.h>
 #include "../../fs/cgroup_internal.h"
 #include <kernel/bpf.h>
 #include <kernel/keys.h>
@@ -667,7 +668,8 @@ enum riscv_root_boot_status riscv_root_boot_finish(
         return RISCV_ROOT_BOOT_STATUS_CLEANUP;
     }
     kernel_process_acct_shutdown();
-    error = kernel_vfs_disk_cleanup_pending();
+    error = kernel_swap_shutdown();
+    if (!error) error = kernel_vfs_disk_cleanup_pending();
     if (!error) error = kernel_loop_shutdown_mounts(&root->mount);
     if (!error) kernel_page_cache_stop_worker(&root->page_cache);
     if (error == 0) error = kernel_vfs_unmount(&root->mount);

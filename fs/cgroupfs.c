@@ -14,7 +14,7 @@ enum {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS,
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_EVENTS_LOCAL,
     CG_CPU_MAX, CG_CPU_WEIGHT, CG_MEMORY_CURRENT, CG_MEMORY_MAX, CG_MEMORY_STAT,
-    CG_MEMORY_MIN, CG_MEMORY_LOW, CG_MEMORY_SWAP_MAX, CG_MEMORY_EVENTS, CG_MEMORY_OOM_GROUP,
+    CG_MEMORY_MIN, CG_MEMORY_LOW, CG_MEMORY_SWAP_MAX, CG_MEMORY_EVENTS, CG_MEMORY_OOM_GROUP, CG_MEMORY_SWAP_CURRENT,
 };
 #define CGROUP_CONTROLLERS (CGROUP_PIDS|CGROUP_CPU|CGROUP_MEMORY)
 #define CG_PIDS_UNLIMITED UINT64_C(4194305)
@@ -22,9 +22,9 @@ static const char *names[KERNEL_CGROUP_FILES]={"", "cgroup.procs", "cgroup.threa
     "cgroup.controllers", "cgroup.subtree_control", "cgroup.type", "cgroup.events",
     "pids.max", "pids.current", "pids.peak", "pids.events", "pids.events.local",
     "cpu.max", "cpu.weight", "memory.current", "memory.max", "memory.stat",
-    "memory.min", "memory.low", "memory.swap.max", "memory.events", "memory.oom.group"};
+    "memory.min", "memory.low", "memory.swap.max", "memory.events", "memory.oom.group", "memory.swap.current"};
 static const uint32_t modes[KERNEL_CGROUP_FILES]={0755,0644,0644,0444,0644,0644,0444,
-    0644,0444,0444,0444,0444,0644,0644,0444,0644,0444,0644,0644,0644,0444,0644};
+    0644,0444,0444,0444,0444,0644,0644,0444,0644,0444,0644,0644,0644,0444,0644,0444};
 static struct kernel_cgroup root_group={.refs=1,.id=1,.linked=1};
 struct cgroup_namespace {
     struct kernel_namespace base;
@@ -118,7 +118,7 @@ struct kernel_cgroup *kernel_cgroup_get(struct kernel_cgroup *g)
 }
 static struct kernel_cgroup *free_group(struct kernel_cgroup *g)
 {
-    if(g->linked || g->members || g->dying_members || g->children || g->nodes || cgroup_resident_pages(g))
+    if(g->linked || g->members || g->dying_members || g->children || g->nodes || g->swap_pages || cgroup_resident_pages(g))
         __builtin_trap();
     struct kernel_cgroup *p=g->parent;
     if(g->registered) {
@@ -745,6 +745,7 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
             break;
         }
         case CG_CPU_WEIGHT:value=__atomic_load_n(&g->cpu_weight,__ATOMIC_RELAXED);break;
+        case CG_MEMORY_SWAP_CURRENT:value=__atomic_load_n(&g->swap_pages,__ATOMIC_RELAXED)<<BOAROS_PAGE_SHIFT;break;
         case CG_MEMORY_CURRENT:value=cgroup_resident_pages(g)<<BOAROS_PAGE_SHIFT;break;
         case CG_MEMORY_STAT:
             for(unsigned i=0;i<CG_MEM_COUNT;i++)

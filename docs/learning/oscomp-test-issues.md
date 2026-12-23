@@ -550,7 +550,7 @@ musl 目录没有 `cpuset_cpu_hog`、`cpuset_mem_hog` 和 `cpuset_memory_test`�
 | 普通测例的执行预算 | 2 | `fallocate05` 和 `fanotify05` 在单核 QEMU 下单项耗时过长且得分产出低，按平台总时间预算跳过。 |
 | 缺计分摘要 | 43 | 36 个旧格式测例和辅助脚本、5 个只输出旧格式结果的浮点程序、2 个基准程序。包括 `diotest3`、`diotest5`、`openfile`、`mc_member.sh`、`mmap2`、`mmstress`、`sched_stress.sh`、`ebizzy` 和 `hackbench`。程序可能执行成功，判分器仍以可识别的摘要为准。 |
 | 旧应用二进制接口（Application Binary Interface，ABI） | 64 | RISC-V 与 LoongArch 的原生 64 位系统调用表省略了 16 位身份接口。这些程序使用旧入口。通过 C 库调用现行接口的 `getegid02_16` 继续执行。 |
-| 内核功能缺口 | 3 | `swapon01`、`swapon02`、`swapon03` 依赖启用交换空间的后端。 |
+| 内核功能缺口 | 3 | `swapon01`、`swapon02`、`swapon03` 用普通文件建立交换区。BoarOS 当前支持专用块设备和分区，尚未支持普通交换文件。 |
 
 下列 18 项压力负载适合单独运行。判断固定时长测例是否适合初赛时，要区分脚本规定的客机等待时间和占用的宿主评测时间。采用指令计时后，客机空闲时可以跳到下一次定时事件，持续发包期间则仍需执行协议处理。
 
