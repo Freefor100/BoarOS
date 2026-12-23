@@ -7,6 +7,7 @@
 #include <kernel/sync.h>
 #include <kernel/errno.h>
 #include <kernel/irq.h>
+#include <kernel/swap.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -15,12 +16,12 @@
 /* Exchange four inline bucket pointers for the first page record. */
 #define SHARED_ANON_INITIAL_BUCKETS 4U
 
-enum page_publication { PAGE_DIRECT, PAGE_PREPARING, PAGE_ADOPTED };
+enum page_publication { PAGE_DIRECT, PAGE_PREPARING, PAGE_ADOPTED, PAGE_SWAPPED };
 
 struct kernel_memory_object_page {
     struct kernel_memory_object_page *next;
     uint64_t index;
-    uint64_t physical_address;
+    union {uint64_t physical_address;struct swap_slot *slot;};
     uint32_t preparations;
     uint32_t publication : 2;
     uint32_t preallocated : 1;
@@ -34,14 +35,15 @@ struct kernel_memory_object {
     struct kernel_memory_mapping *mappings;
     uint64_t epoch;
     uint32_t mapping_borrows;
-    unsigned closing;
+    unsigned closing,swap_locked;
     struct kernel_memory_budget *budget;
     struct kernel_heap *heap;
     struct physical_page_allocator *allocator;
     struct kernel_memory_object_page **buckets;
     struct kernel_memory_object_page *initial_buckets[SHARED_ANON_INITIAL_BUCKETS];
     size_t bucket_count;
-    size_t page_count;
+    size_t page_count,swapped;
+    uint64_t reclaim_cursor;
     uint64_t mapping_size;
     uint32_t references;
     unsigned inline_used;
@@ -200,6 +202,18 @@ static void release_page_record(struct kernel_memory_object *object,
         kernel_heap_release(object->heap, page);
 }
 
+static void release_backing(struct kernel_memory_object *object,struct kernel_memory_object_page *page)
+{
+    if(page->publication==PAGE_SWAPPED) {
+        __atomic_fetch_sub(&object->swapped,1,__ATOMIC_RELAXED);
+        kernel_swap_drop_shared(page->slot);
+    } else {
+        unaccount_page(object);
+        if(physical_page_release(object->allocator,page->physical_address))__builtin_trap();
+    }
+    release_page_record(object,page);
+}
+
 void kernel_memory_object_release(struct kernel_memory_object **object)
 {
     struct kernel_memory_object *owner;
@@ -218,11 +232,7 @@ void kernel_memory_object_release(struct kernel_memory_object **object)
             struct kernel_memory_object_page *next = page->next;
 
             if (page->preparations) __builtin_trap();
-            if (physical_page_release(owner->allocator,
-                                      page->physical_address) !=
-                PHYSICAL_PAGE_STATUS_OK) __builtin_trap();
-            release_page_record(owner,page);
-            unaccount_page(owner);
+            release_backing(owner,page);
             page = next;
         }
     }
@@ -313,6 +323,31 @@ static struct kernel_memory_object_page *adopted_page(struct kernel_memory_objec
     return page && page->publication == PAGE_ADOPTED && !page->preallocated ? page : NULL;
 }
 
+/* Every alias resolves this one object entry. Its writer serializes
+ * competing faults with swapoff and final destruction. */
+static int restore_backing(struct kernel_memory_object *object,struct kernel_memory_object_page *page)
+{
+    uint64_t physical;
+    struct swap_slot *slot=page->slot;
+    int error=kernel_swap_load_shared(slot,&physical);
+    if(error)return error;
+    page->physical_address=physical;
+    page->publication=PAGE_ADOPTED;
+    if(!charge(&object->allocator->shared_anon_pages,0))__builtin_trap();
+    __atomic_fetch_sub(&object->swapped,1,__ATOMIC_RELAXED);
+    kernel_swap_drop_shared(slot);
+    return 0;
+}
+
+int kernel_memory_object_drain_slot(struct kernel_memory_object *object,uint64_t index,struct swap_slot *slot)
+{
+    KERNEL_LOCK_SCOPE(guard);
+    kernel_mutex_lock(&object->lock,&guard);
+    struct kernel_memory_object_page *page=lookup_page_locked(object,index);
+    if(!page || page->publication!=PAGE_SWAPPED || page->slot!=slot)return 0;
+    return restore_backing(object,page);
+}
+
 static enum kernel_memory_object_status get_page_locked(
     struct kernel_memory_object *object, uint64_t page_index,
     uint64_t *physical_address, int *created, int preparing, int *pending,
@@ -323,6 +358,10 @@ static enum kernel_memory_object_status get_page_locked(
     size_t bucket = bucket_for(page_index, object->bucket_count);
     for (page = object->buckets[bucket]; page != 0; page = page->next) {
         if (page->index != page_index) continue;
+        if(page->publication==PAGE_SWAPPED) {
+            int error=restore_backing(object,page);
+            if(error)return error==-KERNEL_ENOMEM?KERNEL_MEMORY_OBJECT_NO_MEMORY:KERNEL_MEMORY_OBJECT_STATE;
+        }
         if (write) {
             void *bytes;
             if (physical_page_map_owned(object->allocator,page->physical_address,&bytes))
@@ -649,6 +688,7 @@ enum kernel_memory_object_status kernel_memory_object_find_page(
     kernel_mutex_lock(&object->lock, &guard);
     struct kernel_memory_object_page *p = lookup_page_locked(object, index);
     if (p) {
+        if(p->publication==PAGE_SWAPPED && restore_backing(object,p))return KERNEL_MEMORY_OBJECT_NO_MEMORY;
         if (physical_page_acquire(object->allocator, p->physical_address) != PHYSICAL_PAGE_STATUS_OK)
             __builtin_trap();
         if (p->publication == PAGE_PREPARING) p->publication = PAGE_ADOPTED;
@@ -667,7 +707,8 @@ void kernel_memory_object_mincore(struct kernel_memory_object *object, uint64_t 
         if (present[i]) continue;
         const struct kernel_memory_object_page *page = lookup_page_locked(object, first + i);
         /* Observation must not adopt an uncommitted fault candidate. */
-        present[i] = page && page->publication != PAGE_PREPARING;
+        present[i] = page && page->publication != PAGE_PREPARING &&
+            (page->publication!=PAGE_SWAPPED || kernel_swap_resident(page->slot));
     }
 }
 
@@ -706,8 +747,16 @@ int kernel_memory_object_seek_sparse(struct kernel_memory_object *object, uint64
     return 0;
 }
 
+uint64_t kernel_memory_object_swapped_pages(const struct kernel_memory_object *object)
+{ return __atomic_load_n(&object->swapped,__ATOMIC_RELAXED); }
+void kernel_memory_object_swap_lock(struct kernel_memory_object *object,int locked)
+{ __atomic_store_n(&object->swap_locked,locked,__ATOMIC_RELEASE); }
 uint64_t kernel_memory_object_resident_pages(const struct kernel_memory_object *object)
-{ if (!object || !__atomic_load_n(&object->references, __ATOMIC_ACQUIRE)) __builtin_trap(); return __atomic_load_n(&object->page_count, __ATOMIC_ACQUIRE); }
+{
+    uint64_t total=__atomic_load_n(&object->page_count,__ATOMIC_ACQUIRE);
+    uint64_t swapped=kernel_memory_object_swapped_pages(object);
+    return total>swapped?total-swapped:0;
+}
 
 void kernel_memory_object_truncate(struct kernel_memory_object *object, uint64_t size)
 {
@@ -723,9 +772,7 @@ void kernel_memory_object_truncate(struct kernel_memory_object *object, uint64_t
             if (page->index > last || (page->index == last && !tail)) {
                 *link = page->next;
                 __atomic_fetch_sub(&object->page_count, 1, __ATOMIC_RELEASE);
-                unaccount_page(object);
-                (void)physical_page_release(object->allocator, page->physical_address);
-                release_page_record(object,page);
+                release_backing(object,page);
                 continue;
             }
             if (tail && page->index == last) {
@@ -760,9 +807,7 @@ void kernel_memory_object_punch(struct kernel_memory_object *object, uint64_t st
             if (!first && last == BOAROS_PAGE_SIZE) {
                 *link = page->next;
                 __atomic_fetch_sub(&object->page_count, 1, __ATOMIC_RELEASE);
-                unaccount_page(object);
-                if (physical_page_release(object->allocator, page->physical_address)) __builtin_trap();
-                release_page_record(object,page);
+                release_backing(object,page);
                 continue;
             }
             void *bytes;
@@ -867,10 +912,73 @@ void kernel_memory_object_wait(struct kernel_memory_object *object)
     }
 }
 
-void kernel_memory_object_remove(struct kernel_memory_object *object,uint64_t start,uint64_t end)
+static int reclaimable(struct kernel_memory_object *object,struct kernel_memory_object_page *p,
+                       struct kernel_memory_scan *scan)
+{
+    if(!p || p->publication!=PAGE_ADOPTED || p->preparations || p->preallocated)return 0;
+    return !scan->root || kernel_cgroup_memory_contains(scan->root,
+        physical_page_charge_owner(object->allocator,p->physical_address));
+}
+
+static __attribute__((noinline)) int store_run(struct kernel_memory_object *object,uint64_t index,
+                                        unsigned limit,struct kernel_memory_scan *scan)
+{
+    struct kernel_memory_object_page *pages[KERNEL_SWAP_BATCH];
+    struct swap_slot *slots[KERNEL_SWAP_BATCH];
+    uint64_t physical[KERNEL_SWAP_BATCH];
+    unsigned n=0;
+    for(;n<limit;n++) {
+        pages[n]=adopted_page(object,index+n);
+        if(!pages[n] || pages[n]->preparations)break;
+        physical[n]=pages[n]->physical_address;
+    }
+    if(!n)return 0;
+    int status=kernel_swap_store_shared(object,object->allocator,index,physical,n,scan,slots);
+    if(status<=0)return status;
+    if(__atomic_load_n(&object->swap_locked,__ATOMIC_ACQUIRE)) {
+        for(int i=0;i<status;i++)kernel_swap_drop_shared(slots[i]);
+        return -KERNEL_EBUSY;
+    }
+    for(int i=0;i<status;i++) {
+        pages[i]->slot=slots[i];
+        pages[i]->publication=PAGE_SWAPPED;
+    }
+    __atomic_fetch_add(&object->swapped,status,__ATOMIC_RELAXED);
+    __atomic_fetch_sub(&object->allocator->shared_anon_pages,status,__ATOMIC_RELAXED);
+    physical_page_release_batch(object->allocator,physical,status);
+    return status;
+}
+
+static uint64_t mutate_backing(struct kernel_memory_object *object,uint64_t start,uint64_t end,
+    int pageout,struct kernel_memory_scan *scan,uint64_t target)
 {
     KERNEL_LOCK_SCOPE(mutation);
     kernel_mutex_lock(&object->mutation,&mutation);
+    /* Choose an actual resident run before closing aliases. With a small
+     * deficit, removing every PTE can itself free a leaf table which the
+     * next fault then has to allocate again. */
+    if(pageout && scan) {
+        KERNEL_LOCK_SCOPE(select);
+        kernel_mutex_lock(&object->lock,&select);
+        uint64_t first=start>>BOAROS_PAGE_SHIFT,last=end>>BOAROS_PAGE_SHIFT;
+        uint64_t cursor=object->reclaim_cursor;
+        if(cursor<first || cursor>=last)cursor=first;
+        uint64_t selected=reclaimable(object,lookup_page_locked(object,cursor),scan)?cursor:UINT64_MAX;
+        for(size_t bucket=0;selected!=cursor && bucket<object->bucket_count;bucket++) {
+            for(struct kernel_memory_object_page *p=object->buckets[bucket];p;p=p->next) {
+                if(p->index<first || p->index>=last || !reclaimable(object,p,scan))continue;
+                if(selected==UINT64_MAX || (p->index-cursor)<(selected-cursor))selected=p->index;
+            }
+            if(selected==cursor)break;
+        }
+        if(selected==UINT64_MAX)return 0;
+        start=selected<<BOAROS_PAGE_SHIFT;
+        if(last-selected>target)last=selected+target;
+        end=last<<BOAROS_PAGE_SHIFT;
+        object->reclaim_cursor=last;
+    }
+    int eligible=1;
+    uint64_t freed=0;
     struct kernel_memory_mapping *mapping;
     { KERNEL_RAW_SCOPE(guard,&object->mapping_metadata);
       if (object->closing || object->epoch==UINT64_MAX) __builtin_trap();
@@ -879,15 +987,55 @@ void kernel_memory_object_remove(struct kernel_memory_object *object,uint64_t st
     while (mapping) {
         int active;
         { KERNEL_RAW_SCOPE(guard,&object->mapping_metadata);active=mapping->previous!=0; }
-        if (active) mapping->invalidate(mapping->owner,object,start,end);
+        if(active && eligible) {
+            if(pageout)eligible=kernel_swap_unmap_shared(mapping->owner,object,start,end);
+            else mapping->invalidate(mapping->owner,object,start,end);
+        }
         struct kernel_memory_mapping *next;
         { KERNEL_RAW_SCOPE(guard,&object->mapping_metadata);
           next=mapping->previous?mapping->next:mapping->retired_next;mapping_borrow(object,next); }
         mapping_put(object,mapping);mapping=next;
     }
-    kernel_memory_object_punch(object,start,end);
+    if(!pageout)kernel_memory_object_punch(object,start,end);
+    else if(eligible) {
+        KERNEL_LOCK_SCOPE(io);
+        kernel_mutex_lock(&object->lock,&io);
+        uint64_t first=start>>BOAROS_PAGE_SHIFT,last=end>>BOAROS_PAGE_SHIFT;
+        if(last-first>object->page_count*4) {
+            /* A sparse multi-gigabyte mapping can have only a handful of pages. */
+            for(size_t i=0;i<object->bucket_count && freed<target;i++)
+                for(struct kernel_memory_object_page *p=object->buckets[i];p && freed<target;p=p->next) {
+                    if(p->index<first || p->index>=last)continue;
+                    int status=store_run(object,p->index,1,scan);
+                    if(status<0)goto done;
+                    freed+=status;
+                }
+        } else while(first<last && freed<target) {
+            uint64_t count=last-first;
+            if(count>KERNEL_SWAP_BATCH)count=KERNEL_SWAP_BATCH;
+            if(count>target-freed)count=target-freed;
+            int status=store_run(object,first,count,scan);
+            if(status<0)break;
+            first+=status?status:1;
+            freed+=status;
+        }
+done:
+        (void)0;
+    }
     { KERNEL_RAW_SCOPE(guard,&object->mapping_metadata);object->closing=0; }
     mapping_changed(object);
+    return freed;
+}
+
+void kernel_memory_object_remove(struct kernel_memory_object *object,uint64_t start,uint64_t end)
+{ (void)mutate_backing(object,start,end,0,NULL,0); }
+
+uint64_t kernel_memory_object_pageout(struct kernel_memory_object *object,uint64_t start,uint64_t end,
+                                      struct kernel_memory_scan *scan,uint64_t target)
+{
+    if(object->budget || __atomic_load_n(&object->swap_locked,__ATOMIC_ACQUIRE) ||
+       !kernel_memory_object_resident_pages(object))return 0;
+    return mutate_backing(object,start,end,1,scan,target);
 }
 
 void kernel_memory_object_set_budget(struct kernel_memory_object *object,

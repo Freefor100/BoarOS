@@ -329,8 +329,8 @@ static void configured_capacity(void)
     uint32_t cursor = KERNEL_SHMMNI_MAX - 1U;
     uint64_t rss;
     struct kernel_shmid64_ds row;
-    assert(kernel_shm_proc_next(tiny, NULL, &cursor, &id, &row, &rss) && id == last);
-    assert(!kernel_shm_proc_next(tiny, NULL, &cursor, &id, &row, &rss));
+    assert(kernel_shm_proc_next(tiny, NULL, &cursor, &id, &row, &rss,NULL) && id == last);
+    assert(!kernel_shm_proc_next(tiny, NULL, &cursor, &id, &row, &rss,NULL));
     assert(!ctl(last, KERNEL_IPC_RMID, NULL));
     assert(kernel_shm_get(NULL, KERNEL_IPC_PRIVATE, 1, 0600, &id) == -KERNEL_ENOSPC);
     assert(!kernel_ipc_shm_limit_set(limits, KERNEL_SHM_LIMIT_MNI, KERNEL_SHMMNI_MAX));
@@ -373,8 +373,8 @@ static void pid_views(void)
     assert(!kernel_shm_at_mm((struct kernel_mm *)1,identity_caller,id,0,0,&address));
     assert(!ctl(id,KERNEL_IPC_STAT,&row)&&!row.shm_cpid&&row.shm_lpid==1);
     uint32_t cursor=0;int32_t row_id;uint64_t rss;
-    assert(kernel_shm_proc_next(kernel_ipc_initial(),&spaces[0],&cursor,&row_id,&row,&rss)&&row_id==id&&row.shm_cpid==1&&!row.shm_lpid);
-    cursor=0;assert(kernel_shm_proc_next(kernel_ipc_initial(),&scheduler.identities,&cursor,&row_id,&row,&rss)&&row.shm_cpid==2&&row.shm_lpid==3);
+    assert(kernel_shm_proc_next(kernel_ipc_initial(),&spaces[0],&cursor,&row_id,&row,&rss,NULL)&&row_id==id&&row.shm_cpid==1&&!row.shm_lpid);
+    cursor=0;assert(kernel_shm_proc_next(kernel_ipc_initial(),&scheduler.identities,&cursor,&row_id,&row,&rss,NULL)&&row.shm_cpid==2&&row.shm_lpid==3);
 
     identity_caller=&actors[1];assert(!ctl(id,KERNEL_IPC_STAT,&row)&&row.shm_cpid==1&&!row.shm_lpid);
     identity_caller=&actors[0];

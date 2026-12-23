@@ -2908,10 +2908,10 @@ static size_t proc_ipc_row(uint64_t inode, struct kernel_namespace *ns,struct ke
         struct kernel_shmid64_ds shm;
     } row = {0};
     int32_t id;
-    uint64_t rss = 0;
+    uint64_t rss = 0,swap = 0;
     int found = inode == PROC_SYSVIPC_MSG_INODE ? kernel_msg_proc_next(ns,view,cursor, &id, &row.msg) :
         inode == PROC_SYSVIPC_SEM_INODE ? kernel_sem_proc_next(ns,cursor, &id, &row.sem) :
-        kernel_shm_proc_next(ns,view,cursor, &id, &row.shm, &rss);
+        kernel_shm_proc_next(ns,view,cursor, &id, &row.shm, &rss,&swap);
     if (!found) return 0;
     const struct kernel_ipc64_perm *permission = inode == PROC_SYSVIPC_MSG_INODE
         ? &row.msg.msg_perm : inode == PROC_SYSVIPC_SEM_INODE ? &row.sem.sem_perm : &row.shm.shm_perm;
@@ -2951,7 +2951,7 @@ static size_t proc_ipc_row(uint64_t inode, struct kernel_namespace *ns,struct ke
         IPC_COLUMN(row.shm.shm_dtime, 10, 10, 1);
         IPC_COLUMN(row.shm.shm_ctime, 10, 10, 1);
         IPC_COLUMN(rss, 21, 10, 1);
-        IPC_COLUMN(0, 21, 10, 1); /* The shared-memory object has no swap backing. */
+        IPC_COLUMN(swap, 21, 10, 1);
     }
 #undef IPC_COLUMN
     line[used++] = '\n';
@@ -3620,7 +3620,10 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
         uint64_t bytes[] = {memory.total, memory.free, memory.available,
             memory.buffers, memory.cached, memory.shared, memory.dirty,
             memory.writeback, 0, 0, 0, 0};
-        if(kernel_swap_active())kernel_swap_totals(&bytes[9],&bytes[10]);
+        if(kernel_swap_active()) {
+            kernel_swap_totals(&bytes[9],&bytes[10]);
+            bytes[11]=kernel_swap_cached_bytes();
+        }
         for (unsigned i = 0; i < sizeof(bytes) / sizeof(bytes[0]); i++)
             used += append_kib(data + used, names[i], bytes[i]);
         used+=append_kib(data+used,"AnonHugePages:  ",

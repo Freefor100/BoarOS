@@ -167,7 +167,7 @@ static uint64_t shm_resident_pages(const struct kernel_shm_segment *seg)
 }
 
 int kernel_shm_proc_next(struct kernel_namespace *ns,struct kernel_pid_registry *view, uint32_t *cursor, int32_t *id,
-                         struct kernel_shmid64_ds *row, uint64_t *rss)
+                         struct kernel_shmid64_ds *row, uint64_t *rss, uint64_t *swap)
 {
     struct kernel_ipc_namespace *ipc = kernel_ipc_namespace_state(ns);
     KERNEL_RAW_SCOPE(guard, &ipc->shm_lock);
@@ -181,6 +181,7 @@ int kernel_shm_proc_next(struct kernel_namespace *ns,struct kernel_pid_registry 
     *id = seg->shmid;
     shm_descriptor(seg, row, view);
     *rss = shm_resident_pages(seg) * BOAROS_PAGE_SIZE;
+    if(swap)*swap=seg->memory?kernel_memory_object_swapped_pages(seg->memory)*BOAROS_PAGE_SIZE:0;
     return 1;
 }
 
@@ -211,6 +212,7 @@ struct shm_retired {
 
 static void shm_retire_unlock(struct kernel_shm_segment *seg, struct shm_retired *old)
 {
+    if(seg->lock_account)kernel_memory_object_swap_lock(seg->memory,0);
     old->account = seg->lock_account;
     old->pages = seg->aligned_size >> BOAROS_PAGE_SHIFT;
     seg->lock_account = NULL;
@@ -658,7 +660,11 @@ int kernel_shm_ctl_mm(struct kernel_mm *mm, int32_t shmid, int32_t cmd,
                 snapshot.usage.shm_tot = table->total_pages;
                 for (uint32_t slot = shm_next_slot(table, 0); slot < KERNEL_SHMMNI_MAX;
                      slot = shm_next_slot(table, slot + 1U))
-                    snapshot.usage.shm_rss += shm_resident_pages(shm_slot(table, slot));
+                {
+                    struct kernel_shm_segment *seg=shm_slot(table,slot);
+                    snapshot.usage.shm_rss+=shm_resident_pages(seg);
+                    if(seg->memory)snapshot.usage.shm_swp+=kernel_memory_object_swapped_pages(seg->memory);
+                }
                 result = shm_highest_slot(table);
             }
             size = sizeof(snapshot.usage);
@@ -719,6 +725,7 @@ int kernel_shm_ctl_mm(struct kernel_mm *mm, int32_t shmid, int32_t cmd,
                     seg->aligned_size>>BOAROS_PAGE_SHIFT,limit>>BOAROS_PAGE_SHIFT);
                 if(status){return status;}
                 /* memory_object 已持有实际驻留页；LOCK 不触页，也不逐页加 pin。 */
+                kernel_memory_object_swap_lock(seg->memory,1);
                 seg->lock_account=cred->account;
             }
         } else shm_retire_unlock(seg, &old);
