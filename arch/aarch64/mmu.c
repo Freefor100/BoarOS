@@ -608,7 +608,7 @@ static enum arch_mmu_status init_user_space(struct arch_mmu_user_space *space,
     uint64_t root = allocate_table(allocator);
     if (!root) return ARCH_MMU_STATUS_NO_MEMORY;
     *space = (struct arch_mmu_user_space){
-        .allocator = allocator, .root_address = root, .state = ARCH_MMU_USER_SPACE_LIVE,
+        .allocator = allocator, .root_address = root, .table_pages = 1, .state = ARCH_MMU_USER_SPACE_LIVE,
         .asid = allocate_asid(),
     };
     return ARCH_MMU_STATUS_OK;
@@ -977,11 +977,13 @@ static enum arch_mmu_status install_prepared_leaf(struct arch_mmu_user_space *sp
         if (!(missing & 1U)) __asm__ volatile("dsb ishst" ::: "memory");
         *middle_slot = leaf_address | PTE_TABLE_PAGE;
         prepared->tables[1] = KERNEL_MM_NO_PAGE;
+        space->table_pages++;
     }
     if (missing & 1U) {
         __asm__ volatile("dsb ishst" ::: "memory");
         *root_slot = middle_address | PTE_TABLE_PAGE;
         prepared->tables[0] = KERNEL_MM_NO_PAGE;
+        space->table_pages++;
     }
     return ARCH_MMU_STATUS_OK;
 }
@@ -1564,6 +1566,7 @@ void arch_mmu_user_thp_install_split(struct arch_mmu_user_space *space,
     /* The caller already withdrew the block and completed invalidation. */
     __asm__ volatile("dsb ishst" ::: "memory");
     *slot = table | PTE_TABLE_PAGE;
+    space->table_pages++;
     if (leaf->permissions) {
         space->protected_pages -= TABLE_ENTRIES;
         space->leaf_pages += TABLE_ENTRIES;
@@ -1689,6 +1692,7 @@ static uint64_t *fork_child_slot(struct arch_mmu_user_space *child, uint64_t add
             uint64_t table = allocate_table(child->allocator);
             if (!table) return NULL;
             *slot = table | PTE_TABLE_PAGE;
+            child->table_pages++;
         }
         slot = &table_address(*slot)[(address >> shift) & (TABLE_ENTRIES - 1U)];
         if (shift == leaf_shift) return slot;
@@ -1910,11 +1914,13 @@ enum arch_mmu_status arch_mmu_user_detach_range(struct arch_mmu_user_space *spac
             }
             if (address == leaf_end && user_table_empty(leaves)) {
                 kernel_mm_retirement_add(retired, *middle_slot & PTE_ADDRESS_MASK, 1);
+                space->table_pages--;
                 *middle_slot = 0;
             }
         }
         if (address == middle_end && user_table_empty(middle)) {
             kernel_mm_retirement_add(retired, *root_slot & PTE_ADDRESS_MASK, 1);
+            space->table_pages--;
             *root_slot = 0;
         }
     }

@@ -169,6 +169,10 @@ static int charge_pages(struct physical_page_allocator *allocator,const uint64_t
             if(!owner || !owner->parent)return 0;
             limit=reserve_memory_locked(owner,pages,count,type);
             if(!limit)break;
+            /* A base-page fault window is speculative. If it cannot fit,
+             * the caller retries just the faulting page, which can reclaim
+             * when necessary. Never evict pages to satisfy prepopulation. */
+            if(type==CG_MEM_ANON && count>1)return -KERNEL_ENOMEM;
             if(stalled || pages>limit->memory_limit) {
                 if(!explicit_owner)kernel_task_current()->oom_denied=1;
                 return -KERNEL_ENOMEM;

@@ -6849,9 +6849,7 @@ uint64_t kernel_mm_oom_pages(const struct kernel_mm *mm)
     const struct arch_mmu_user_space *space=&mm->record->space;
     uint64_t pages=__atomic_load_n(&space->leaf_pages,__ATOMIC_RELAXED);
     pages+=__atomic_load_n(&space->protected_pages,__ATOMIC_RELAXED);
-#if !defined(BOAROS_ARCH_AARCH64)
     pages+=__atomic_load_n(&space->table_pages,__ATOMIC_RELAXED);
-#endif
     return pages;
 }
 

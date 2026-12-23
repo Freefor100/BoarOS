@@ -4454,11 +4454,13 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
                         (uint64_t)((node->mode & 06000U) != 0U);
     if (__builtin_expect(head_bad != 0U, 0)) return false;
     struct jbd_journal *journal = fs->jbd_journal;
-    uint64_t fs_bad = (uint64_t)(journal == NULL) |
-                      (uint64_t)(fs->read_only != 0) |
-                      (uint64_t)(kernel_io_context_inline()->ext4_operations != NULL);
-    if (__builtin_expect(fs_bad != 0U, 0)) return false;
-    if (__builtin_expect(journal->error != 0, 0)) return false;
+    if (fs->read_only || kernel_io_context_inline()->ext4_operations) return false;
+    if (!journal) {
+        /* Only continue a previously accepted partial block. A fresh legacy
+         * allocation still needs the mount writer and full ENOSPC handling. */
+        if (!fs->ext2_format || offset!=node->size || ext->write_completion ||
+            __atomic_load_n(&fs->nojournal_error,__ATOMIC_ACQUIRE)) return false;
+    } else if (__builtin_expect(journal->error != 0, 0)) return false;
     ext4_file *file = lwext4_node_file(node);
     if (__builtin_expect(!ext4_file_uses_clock(file, vfs_realtime), 0))
         return false;
@@ -4503,6 +4505,7 @@ static bool ext4_backend_prepare_resident_write(struct kernel_vfs_node *node, ui
 #endif
     }
     if (update_time) return false;
+    if (!journal) return ext4_file_extend_reserved(file,offset,length);
 #if BOAROS_MAX_CPUS == 1 && BOAROS_PAGE_SIZE > 4096U
     if (length>1024U) {
         /* An incumbent filesystem writer or waiter keeps its qualification. */

@@ -4870,8 +4870,9 @@ bool ext4_file_extend_reserved(const ext4_file *file, uint64_t offset, size_t le
 {
     struct ext4_delalloc *da = file->delalloc;
     struct ext4_fs *fs = &file->mp->fs;
-    if (!da || !fs->jbd_journal || fs->read_only || ext4_current_operation(fs))
-        return false;
+    if (!da || fs->read_only || ext4_current_operation(fs)) return false;
+    if (!fs->jbd_journal && (!fs->ext2_format ||
+        __atomic_load_n(&fs->nojournal_error, __ATOMIC_ACQUIRE))) return false;
     uint64_t block = fs->bdev->lg_bsize;
     unsigned within = offset % block;
     if (!within || length > block - within) return false;

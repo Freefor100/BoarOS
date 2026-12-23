@@ -345,14 +345,15 @@ static int check_copy_on_write(struct arch_mmu_user_space *space, struct aarch64
     if (!allocate_table_candidates(allocator, &prepared, 1)) return 0;
     uint64_t middle = prepared.tables[0];
     uint64_t prepared_pages = physical_page_available(allocator);
+    uint32_t before_tables = space->table_pages;
     if (arch_mmu_user_map_prepared_page(space, address, original, read_write, 0,
             &prepared) != ARCH_MMU_STATUS_NEED_TABLES ||
         prepared.table_mask != 3 || prepared.tables[0] != middle ||
-        physical_page_available(allocator) != prepared_pages ||
+        physical_page_available(allocator) != prepared_pages || space->table_pages != before_tables ||
         arch_mmu_user_leaf_probe(space, address, &leaf, &missing) != ARCH_MMU_STATUS_NOT_MAPPED ||
         missing != 3 || !allocate_table_candidates(allocator, &prepared, 2) ||
         arch_mmu_user_map_prepared_page(space, address, original, read_write, 0, &prepared) ||
-        prepared.table_mask != 3 ||
+        prepared.table_mask != 3 || space->table_pages != before_tables + 2 ||
         prepared.tables[0] != KERNEL_MM_NO_PAGE || prepared.tables[1] != KERNEL_MM_NO_PAGE)
         return 0;
 
@@ -370,6 +371,8 @@ static int check_copy_on_write(struct arch_mmu_user_space *space, struct aarch64
         arch_mmu_user_leaf_snapshot(space, address, &leaf) || leaf.cow ||
         leaf.permissions != (read_write | ARCH_MMU_USER)) return 0;
 
+    uint32_t cloned_tables = clone.table_pages;
+    if (cloned_tables < 3 || before_fork - physical_page_available(allocator) != cloned_tables) return 0;
     int cow;
     uint64_t shared;
     cursor = address;
@@ -380,7 +383,7 @@ static int check_copy_on_write(struct arch_mmu_user_space *space, struct aarch64
         arch_mmu_user_owned_snapshot(&clone, address, &shared, &cow) || shared != original || !cow ||
         arch_mmu_user_leaf_snapshot(&clone, frame->x[9], &leaf) || leaf.cow ||
         leaf.permissions != (read_write | ARCH_MMU_USER) ||
-        arch_mmu_user_space_move(&peer, &clone) ||
+        arch_mmu_user_space_move(&peer, &clone) || clone.table_pages || peer.table_pages != cloned_tables ||
         arch_mmu_user_space_context(&clone, &peer_root) != ARCH_MMU_STATUS_STATE ||
         arch_mmu_user_space_context(&peer, &peer_root)) return 0;
 
@@ -503,7 +506,7 @@ static int check_sparse_retirement(struct physical_page_allocator *allocator)
 
     uint32_t no_access = 0;
     uint64_t cursor = start;
-    if (space.leaf_pages != 23 || space.protected_pages != 1 || space.peak_resident_pages != 24 ||
+    if (space.table_pages != 7 || space.leaf_pages != 23 || space.protected_pages != 1 || space.peak_resident_pages != 24 ||
         arch_mmu_user_protect_batch(&space, &cursor, start, end, uniform_protection, &no_access) ||
         cursor != start + 16 * BOAROS_PAGE_SIZE || space.leaf_pages != 7 || space.protected_pages != 17 ||
         arch_mmu_user_protect_batch(&space, &cursor, start, end, uniform_protection, &no_access) ||
@@ -522,7 +525,7 @@ static int check_sparse_retirement(struct physical_page_allocator *allocator)
         arch_mmu_user_leaf_snapshot(&space, neighbor, &retained) == ARCH_MMU_STATUS_OK &&
         retained.permissions == (read_write | ARCH_MMU_USER) &&
         arch_mmu_user_leaf_snapshot(&space, 2 * boundary, &retained) == ARCH_MMU_STATUS_NOT_MAPPED &&
-        space.leaf_pages == 1 && !space.protected_pages && space.peak_resident_pages == 24;
+        space.table_pages == 3 && space.leaf_pages == 1 && !space.protected_pages && space.peak_resident_pages == 24;
 out:
     return !arch_mmu_user_space_destroy(&space) && passed && physical_page_available(allocator) == pages;
 }
@@ -554,7 +557,9 @@ static int check_block_split(struct arch_mmu_user_space *space, struct aarch64_u
         entries[i] = arch_mmu_user_thp_base_entry(physical + (uint64_t)i * BOAROS_PAGE_SIZE, &original);
     physical_page_mark_thp(allocator, physical);
     physical_page_split_thp(allocator, physical, original.order);
+    uint32_t tables = space->table_pages;
     arch_mmu_user_thp_install_split(space, &original, table);
+    if (space->table_pages != tables + 1) return 0;
     aarch64_user_sync_translations(space, base, ARCH_MMU_HUGE_SIZE);
     aarch64_user_resume(frame, test_context(space), fpsimd);
     if (!is_syscall(frame, 0x3b) || space->leaf_pages != resident || space->protected_pages != protected ||
