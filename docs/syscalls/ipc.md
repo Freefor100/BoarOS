@@ -222,7 +222,7 @@
   ```
 - **支持的 `cmd`**：
   - `IPC_RMID(0)`：立即从键表摘除，若有存活映射或附着（`nattch > 0 || attachments > 0`）则置 `SHM_DEST` 标记延迟至最后 `shmdt`/退出后释放物理对象。
-  - `IPC_SET(1)`、`IPC_STAT(2)`、`IPC_INFO(3)`、`SHM_STAT(13)`、`SHM_INFO(14)`、`SHM_STAT_ANY(15)`；
+  - `IPC_SET(1)`、`IPC_STAT(2)`、`IPC_INFO(3)`、`SHM_STAT(13)`、`SHM_INFO(14)`、`SHM_STAT_ANY(15)`。调用 `shmctl(0, SHM_INFO, (struct shmid_ds *)&info)` 时，`info` 应声明为 `struct shm_info`。其中 `shm_rss` 和 `shm_swp` 分别统计当前进程间通信命名空间内的驻留页数和换出页数。同一段的多个映射只计一次。`/proc/sysvipc/shm` 中每段的 `rss` 和 `swap` 列使用字节为单位。
   - `SHM_LOCK(11)`、`SHM_UNLOCK(12)`：锁定或解锁整段物理页面防止换出/计入非大页 **`RLIMIT_MEMLOCK`**（需 `CAP_IPC_LOCK` 或 `euid` 匹配属主/创建者）。
 - **BoarOS 支持范围与限制**：
   - 原生剥离 `IPC_64(0x0100)`；非大页锁定超 `RLIMIT_MEMLOCK` 返回 `-ENOMEM`。

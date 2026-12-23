@@ -123,7 +123,7 @@ uint64_t kernel_cgroup_reclaim_budget(struct kernel_cgroup *owner,
     if(left && scan->fallback && below_low) {
         /* Share the fallback batch across owners, even if a single inode
          * contains long adjacent runs belonging to different groups. */
-        unsigned type=scan->anonymous?CG_MEM_ANON:CG_MEM_CACHE;
+        enum kernel_memory_class type=scan->type;
         uint64_t used=__atomic_load_n(&owner->memory_pages[type],__ATOMIC_RELAXED);
         if(owner->low_scan!=scan->id) {
             uint64_t total=__atomic_load_n(&root->memory_pages[type],__ATOMIC_RELAXED);
@@ -417,7 +417,7 @@ void kernel_cgroup_swap_release(struct kernel_cgroup *owner)
     kernel_cgroup_memory_release(owner,0,CG_MEM_ANON);
 }
 
-int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_allocator *a,uint64_t page,unsigned window)
+int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_allocator *a,uint64_t page,unsigned window,int shared)
 {
     /* An ordinary fault retries after dropping the MM writer. Only the
      * outer pressure path may reclaim or block on another address space. */
@@ -425,7 +425,7 @@ int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         while(owner->parent && (!owner->linked || !owner->memory_inode))owner=owner->parent;
         if(!owner->parent)return 0;
-        struct kernel_cgroup *limit=reserve_memory_locked(owner,1,1,CG_MEM_ANON);
+        struct kernel_cgroup *limit=reserve_memory_locked(owner,1,1,shared?CG_MEM_SHMEM:CG_MEM_ANON);
         if(limit) {
             if(!window)return -KERNEL_ENOMEM;
             struct kernel_task *current=kernel_task_current();
@@ -436,7 +436,7 @@ int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_
             return -KERNEL_ENOMEM;
         }
     }
-    physical_page_set_cgroup_owner(a,page,owner,CG_MEM_ANON);
+    physical_page_set_cgroup_owner(a,page,owner,shared?CG_MEM_SHMEM:CG_MEM_ANON);
     return 0;
 }
 
@@ -445,7 +445,7 @@ int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_
  * the operation writer before touching any address-space resources. */
 static uint64_t swap_scan_tasks(struct kernel_cgroup *scope,uint64_t target,int fallback)
 {
-    struct kernel_memory_scan scan={.root=scope,.target=target,.fallback=fallback,.anonymous=1};
+    struct kernel_memory_scan scan={.root=scope,.target=target,.fallback=fallback,.type=CG_MEM_ANON};
     if(!kernel_swap_active() || !kernel_scheduler_can_sleep() ||
        kernel_io_context_current()->user_pins)return 0;
     struct kernel_lock_guard *held=kernel_io_context_current()->locks;
@@ -456,9 +456,10 @@ static uint64_t swap_scan_tasks(struct kernel_cgroup *scope,uint64_t target,int 
     SCHEDULER_TASK_BORROW(cursor,NULL);
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-        for(struct kernel_cgroup *g=scope;g && g->parent;g=g->parent)
-            if(g->memory_inode && __atomic_load_n(&g->swap_pages,__ATOMIC_RELAXED)>=g->swap_limit)
-                return 0;
+        if(!kernel_swap_cached_bytes())
+            for(struct kernel_cgroup *g=scope;g && g->parent;g=g->parent)
+                if(g->memory_inode && __atomic_load_n(&g->swap_pages,__ATOMIC_RELAXED)>=g->swap_limit)
+                    return 0;
         if(current->arch.user_mode && current->mm.state==KERNEL_MM_LIVE)
             kernel_mm_pagemap_hold(&current->mm,&local);
     }
@@ -495,7 +496,12 @@ static uint64_t swap_scan_tasks(struct kernel_cgroup *scope,uint64_t target,int 
 
 uint64_t kernel_swap_reclaim(struct kernel_cgroup *scope,uint64_t target)
 {
+    if(!scope && kernel_swap_cached_bytes()) {
+        uint64_t freed=kernel_swap_cache_reclaim(NULL,target);
+        if(freed)return freed;
+    }
     uint64_t freed=swap_scan_tasks(scope,target,0);
+    if(!freed && scope && kernel_swap_cached_bytes())freed=kernel_swap_cache_reclaim(scope,target);
     return freed?freed:swap_scan_tasks(scope,target,1);
 }
 

@@ -167,9 +167,9 @@ void kernel_shm_attachment_close_for_task(struct kernel_shm_attachment *,const s
 void kernel_shm_attachment_close(struct kernel_shm_attachment *attachment);
 
 /* CPU0 namespace caller, as with shmget/shmctl. Includes attached RMID segments;
- * rss is resident bytes, copied while the segment's memory owner is stable. */
+ * rss and swap report bytes, copied while the segment's memory owner is stable. */
 struct kernel_pid_registry;
 int kernel_shm_proc_next(struct kernel_namespace *,struct kernel_pid_registry *,uint32_t *cursor, int32_t *id,
-                         struct kernel_shmid64_ds *row, uint64_t *rss);
+                         struct kernel_shmid64_ds *row, uint64_t *rss, uint64_t *swap);
 
 #endif /* BOAROS_KERNEL_SHM_H */

@@ -10,6 +10,7 @@
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <sys/stat.h>
+#include <sys/shm.h>
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
@@ -54,6 +55,118 @@ static void child_ok(pid_t pid)
 {
     int status;CHECK(waitpid(pid,&status,0)==pid);if(status)printf("child status %x\n",status);CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
 }
+static unsigned long cached_kib(void)
+{
+    char b[2048]={0};
+    int fd=open("/proc/meminfo",O_RDONLY);
+    CHECK(fd>=0 && read(fd,b,sizeof(b)-1)>0);
+    close(fd);
+    char *p=strstr(b,"SwapCached:");
+    CHECK(p);
+    return strtoul(p+11,NULL,10);
+}
+
+static void aliases(const char *dev)
+{
+    unsigned char *p=allocate(4*page);
+    CHECK(!madvise(p,4*page,MADV_PAGEOUT) && used()==4*page);
+    CHECK(cached_kib()==4*page/1024);
+    unsigned char vec[4];
+    CHECK(!mincore(p,4*page,vec) && (vec[0]&1) && (vec[3]&1));
+    uint64_t original=entry(p);
+    pid_t pid=fork();CHECK(pid>=0);
+    if(!pid) {
+        close(map);map=open("/proc/self/pagemap",O_RDONLY);
+        CHECK(entry(p)==original && used()==4*page);
+        p[0]=44;
+        CHECK(p[0]==44 && used()==4*page);
+        CHECK(!munmap(p,4*page));
+        _exit(0);
+    }
+    child_ok(pid);
+    CHECK(entry(p)==original && used()==4*page);
+    verify(p,4*page);
+    CHECK(!munmap(p,4*page) && !used() && !cached_kib());
+    puts("SWAP fork inherits slots, private writes isolated");
+
+    p=allocate(3*page);
+    int ready[2],resume[2];CHECK(!pipe(ready) && !pipe(resume));
+    pid=fork();CHECK(pid>=0);
+    if(!pid) {
+        uint64_t slot;
+        close(map);map=open("/proc/self/pagemap",O_RDONLY);
+        close(resume[0]);close(ready[1]);
+        CHECK(read(ready[0],&slot,sizeof(slot))==sizeof(slot));
+        CHECK(!madvise(p,3*page,MADV_PAGEOUT));
+        CHECK(entry(p)==slot && used()==3*page);
+        CHECK(write(resume[1],"d",1)==1);
+        char c;
+        CHECK(read(ready[0],&c,1)==1);
+        verify(p,3*page);
+        _exit(0);
+    }
+    close(resume[1]);close(ready[0]);
+    CHECK(!madvise(p,3*page,MADV_PAGEOUT) && used()==3*page);
+    original=entry(p);
+    CHECK(write(ready[1],&original,sizeof(original))==sizeof(original));
+    char done;
+    CHECK(read(resume[0],&done,1)==1);
+    CHECK(!syscall(SYS_swapoff,dev));
+    p[0]=77;CHECK(write(ready[1],"a",1)==1);
+    child_ok(pid);
+    close(ready[1]);close(resume[0]);
+    CHECK(!munmap(p,3*page) && !cached_kib());
+    CHECK(!syscall(SYS_swapon,dev,0x8007));
+    puts("SWAP resident COW aliases and concurrent drain passed");
+
+    p=mmap(NULL,4*page,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    CHECK(p!=MAP_FAILED);
+    for(size_t i=0;i<4*page;i++)p[i]=(unsigned char)(i*13+i/page+1);
+    int sync[2];CHECK(!pipe(sync));pid=fork();CHECK(pid>=0);
+    if(!pid) {
+        char token;
+        close(sync[1]);CHECK(read(sync[0],&token,1)==1);
+        close(map);map=open("/proc/self/pagemap",O_RDONLY);
+        CHECK(entry(p)>>62==1);
+        verify(p,4*page);
+        p[0]=73;
+        _exit(0);
+    }
+    close(sync[0]);
+    CHECK(!madvise(p,4*page,MADV_PAGEOUT));
+    printf("SWAP shared used=%lu entry=%llx\n",used(),(unsigned long long)entry(p));
+    CHECK(used()==4*page && entry(p)>>62==1);
+    CHECK(!mincore(p,4*page,vec) && (vec[0]&1) && (vec[3]&1));
+    CHECK(write(sync[1],"x",1)==1);close(sync[1]);child_ok(pid);
+    CHECK(p[0]==73 && !used());
+    CHECK(!madvise(p,4*page,MADV_PAGEOUT) && used()==4*page);
+    CHECK(!madvise(p,page,MADV_REMOVE) && !*p && used()==3*page);
+    CHECK(!munmap(p,4*page) && !used());
+    puts("SWAP anonymous shared aliases and discard passed");
+
+    int id=shmget(IPC_PRIVATE,page*4,0600|IPC_CREAT);
+    CHECK(id>=0);
+    p=shmat(id,NULL,0);unsigned char *q=shmat(id,NULL,0);
+    CHECK(p!=(void *)-1 && q!=(void *)-1);
+    *p=58;CHECK(*q==58);
+    CHECK(!shmctl(id,SHM_LOCK,NULL));
+    CHECK(!madvise(p,page,MADV_PAGEOUT) && !used());
+    CHECK(!shmctl(id,SHM_UNLOCK,NULL));
+    CHECK(!madvise(p,page,MADV_PAGEOUT) && used()==page);
+    CHECK(entry(p)==entry(q) && entry(p)>>62==1);
+    struct shm_info info;
+    CHECK(syscall(SYS_shmctl,0,SHM_INFO,&info)>=0 && info.shm_swp==1);
+    CHECK(*q==58);*q=65;CHECK(*p==65);
+    CHECK(!madvise(q,page,MADV_PAGEOUT) && used()==page);
+    CHECK(!shmdt(q) && !shmdt(p) && used()==page);
+    CHECK(!syscall(SYS_swapoff,dev));
+    p=shmat(id,NULL,0);CHECK(p!=(void *)-1 && *p==65);
+    CHECK(!syscall(SYS_swapon,dev,0x8007));
+    CHECK(!madvise(p,page,MADV_PAGEOUT) && used()==page);
+    CHECK(!shmctl(id,IPC_RMID,NULL) && !shmdt(p) && !used() && !cached_kib());
+    puts("SWAP System V lock, aliases, swapoff and removal passed");
+}
+
 static void file_area(void)
 {
     const char *path="/swap-test";
@@ -116,6 +229,7 @@ int main(int argc,char **argv)
     CHECK(fd>=0 && read(fd,report,sizeof(report)-1)>0 && strstr(report,dev));close(fd);
     puts("SWAP activated");
     file_area();
+    aliases(dev);
     size_t len=32*page;
     unsigned char *p=allocate(len);
     CHECK(!madvise(p,len,MADV_PAGEOUT));
@@ -161,6 +275,25 @@ int main(int argc,char **argv)
     }
     child_ok(child);
     CHECK(!used() && !get("/cg/a/memory.swap.current"));
+    child=fork();CHECK(child>=0);
+    if(!child) {
+        put("/cg/a/cgroup.procs","0");
+        size_t size=64*page;
+        unsigned char *b=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+        CHECK(b!=MAP_FAILED);
+        for(size_t i=0;i<size;i++)b[i]=(unsigned char)(i*13+i/page+1);
+        char limit[32];snprintf(limit,sizeof(limit),"%zu",48*page);
+        put("/cg/a/memory.max",limit);
+        CHECK(get("/cg/a/memory.swap.current")>=16*page);
+        verify(b,size);
+        CHECK(get("/cg/a/memory.current")<=48*page);
+        put("/cg/a/memory.max","max");
+        CHECK(!munmap(b,size));
+        _exit(0);
+    }
+    child_ok(child);
+    CHECK(!used() && !get("/cg/a/memory.swap.current"));
+    puts("SWAP shared reclaim under memory.max passed");
     CHECK(!rmdir("/cg/a") && !umount("/cg"));
     p=allocate(len);
     CHECK(!madvise(p,len,MADV_PAGEOUT) && used()==len);

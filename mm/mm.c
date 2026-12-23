@@ -2400,7 +2400,7 @@ int kernel_mm_pagemap_read(const struct kernel_mm_pagemap *view, uint64_t first,
         struct kernel_mm_leaf leaf;
         enum arch_mmu_status status = arch_mmu_user_leaf_snapshot(&record->space, address, &leaf);
         if (status == ARCH_MMU_STATUS_NOT_MAPPED) {
-            entries[i] = record->swapped ? swap_pagemap(record,address,show_pfn) : 0;
+            entries[i] = (record->swapped || kernel_swap_active()) ? swap_pagemap(record,address,show_pfn) : 0;
             continue;
         }
         if (status != ARCH_MMU_STATUS_OK) return -KERNEL_EIO;
@@ -7855,11 +7855,8 @@ enum kernel_mm_status kernel_mm_fork_context(struct kernel_mm *destination,
         __atomic_fetch_sub(&record->aio_fork_waiters,1,__ATOMIC_ACQ_REL);
         if (op_status) return op_status;
     }
-    if(record->swapped) {
-        op_status=swap_restore_range(record,0,UINT64_MAX);
-        if(op_status)return op_status;
-    }
     close_pins(&operation, 1);
+    if(record->swapped)return swap_fork(destination,source,record,context);
     return mm_fork_impl(destination, source, operation.record, context);
 }
 
@@ -12176,6 +12173,15 @@ int kernel_mm_madvise(struct kernel_mm *mm, uint64_t address, uint64_t length, i
             if(kernel_swap_active() && swap_eligible(&vma) && !current_pins(mm)) {
                 if(!operation.pins_closed)close_pins(&operation,0);
                 swap_range(record,mm->record_page_address,&vma,address,finish,NULL,UINT64_MAX);
+            } else if(kernel_swap_active() && !current_pins(mm) &&
+                      (vma.kind==KERNEL_VMA_KIND_ANON_SHARED || vma.kind==KERNEL_VMA_KIND_SYSV_SHM)) {
+                struct kernel_memory_object *object=vma.backing;
+                if(kernel_memory_object_acquire(object))return -KERNEL_EAGAIN;
+                uint64_t offset=vma.backing_offset+address-vma.start;
+                mm_operation_end(&operation);
+                kernel_memory_object_pageout(object,offset,offset+finish-address,NULL,UINT64_MAX);
+                kernel_memory_object_release(&object);
+                if(mm_operation_begin(mm,&operation))return -KERNEL_EAGAIN;
             }
         } else if (advice == KERNEL_MM_ADVICE_DONTNEED) {
             if (vma.flags & KERNEL_VMA_LOCKED) return -KERNEL_EINVAL;
@@ -12435,6 +12441,11 @@ int kernel_mm_mincore(struct kernel_mm *mm, uint64_t address, unsigned count,
         } else if (vma.kind == KERNEL_VMA_KIND_ANON_SHARED || vma.kind == KERNEL_VMA_KIND_SYSV_SHM)
             object = vma.backing;
         int all_owned = mincore_owned_pages(record, address, batch, present);
+        if(!all_owned && record->swapped && vma.kind==KERNEL_VMA_KIND_ANONYMOUS)
+            for(unsigned j=0;j<batch;j++)if(!present[j]) {
+                struct swap_slot *s=swap_find(record,address+j*BOAROS_PAGE_SIZE);
+                if(s)present[j]=kernel_swap_resident(s);
+            }
         if (vma.kind == KERNEL_VMA_KIND_HUGETLB_SHARED && !file)
             mincore_huge_pages(vma.backing, offset, batch, present);
         /* The MM writer still fixes the VMA and owned translations.

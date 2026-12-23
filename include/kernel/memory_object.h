@@ -38,8 +38,9 @@ enum kernel_memory_object_status {
  * held by MM backing registries, independently of VMA array movement.
  * Every operation needs an actual live object owner; acquire cannot stabilize
  * an unprotected raw pointer. Last release destroys only after all such owners
- * end. Page index/publication keeps the rank35 mutex; no MM lock or I/O callback
- * is entered from it. Returned get/find references belong to the caller. */
+ * end. The rank-35 object writer serializes swap transfers and publication.
+ * Alias invalidation takes MM locks before acquiring this writer.
+ * Returned get/find references belong to the caller. */
 enum kernel_memory_object_status kernel_memory_object_check_domain(
     const struct kernel_memory_object *, const struct kernel_heap *,
     const struct physical_page_allocator *);
@@ -141,6 +142,8 @@ int kernel_memory_object_epoch(struct kernel_memory_object *, uint64_t *);
 void kernel_memory_object_wait(struct kernel_memory_object *);
 /* The caller drops MM qualification and keeps an actual object reference. */
 void kernel_memory_object_remove(struct kernel_memory_object *, uint64_t start, uint64_t end);
+uint64_t kernel_memory_object_swapped_pages(const struct kernel_memory_object *);
+void kernel_memory_object_swap_lock(struct kernel_memory_object *,int);
 uint64_t kernel_memory_object_resident_pages(const struct kernel_memory_object *object);
 
 #endif

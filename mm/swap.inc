@@ -1,9 +1,19 @@
 /* Included by mm.c: a swapped leaf is owned by the address space's operation
  * writer. The registry protects device publication and slot lifetime only.
  * No block operation, allocation or TLB shootdown holds the registry lock. */
-#define SWAP_BATCH 8U
+#define SWAP_BATCH KERNEL_SWAP_BATCH
+#define SWAP_CACHE_ENTRIES 64U
+struct swap_cached_page {
+    struct swap_slot *slot;
+    struct swap_cached_page *next,**prev;
+    uint64_t physical;
+};
 struct swap_slot {
     struct swap_area *dev;
+    /* The embedded slot owns the disk bytes and the single swap charge.
+     * Extra private PTEs have independent lifetime and name this slot. */
+    struct swap_slot *base,*aliases;
+    struct kernel_memory_object *object;
     struct kernel_mm_record *owner;
     struct kernel_cgroup *charge;
     uint64_t address,record_page;
@@ -21,6 +31,7 @@ struct swap_area {
     struct kernel_vfs_file file;
     uint64_t *offsets;
     struct swap_slot *slots;
+    struct swap_cached_page cache[SWAP_CACHE_ENTRIES];
     struct swap_cluster *clusters,*free;
     uint32_t capacity,used,preparing,bad,type;
     int priority,draining;
@@ -29,6 +40,15 @@ struct swap_area {
 static struct swap_slot *swap_index[1024];
 static struct swap_area *areas[KERNEL_SWAP_AREAS];
 static struct swap_area *preferred;
+/* The cache owns a physical reference until the reverse index is removed,
+ * so a recycled frame can never find a previous occupant's swap slot. */
+static struct swap_cached_page *swap_frames[128];
+static uint64_t swap_cache_bytes;
+uint64_t kernel_swap_cached_bytes(void)
+{ return __atomic_load_n(&swap_cache_bytes,__ATOMIC_RELAXED); }
+
+static struct swap_slot *backing_slot(struct swap_slot *s)
+{ return s->base?s->base:s; }
 static struct kernel_raw_lock swap_guard={
     .rank=KERNEL_RAW_RANK_OBJECT,.initialized=KERNEL_RAW_INITIALIZED
 };
@@ -53,7 +73,19 @@ static struct swap_slot *swap_find(struct kernel_mm_record *r,uint64_t address)
 static uint64_t swap_pagemap(struct kernel_mm_record *r,uint64_t address,int reveal)
 {
     struct swap_slot *s=swap_find(r,address);
+    if(!s && r->vmas) {
+        struct kernel_vma v;
+        if(kernel_vma_set_lookup(r->vmas,address,&v) ||
+           (v.kind!=KERNEL_VMA_KIND_ANON_SHARED && v.kind!=KERNEL_VMA_KIND_SYSV_SHM))return 0;
+        uint64_t index=(v.backing_offset+address-v.start)>>BOAROS_PAGE_SHIFT;
+        KERNEL_RAW_SCOPE(lock,&swap_guard);
+        for(s=swap_index[index%1024];s;s=s->hash_next)
+            if(s->object==v.backing && s->address==index)
+                return (UINT64_C(1)<<62) | (reveal?(((uint64_t)(s-s->dev->slots)<<5)|s->dev->type):0);
+        return 0;
+    }
     if(!s)return 0;
+    s=backing_slot(s);
     return (UINT64_C(1)<<62) | (reveal?(((uint64_t)(s-s->dev->slots)<<5)|s->dev->type):0);
 }
 
@@ -77,7 +109,7 @@ static void return_slot(struct swap_slot *s)
     struct swap_cluster *c=&d->clusters[index/64];
     if(!c->available) {c->next=d->free;d->free=c;}
     c->available|=UINT64_C(1)<<(index%64);
-    s->owner=NULL;
+    s->owner=NULL;s->object=NULL;s->aliases=NULL;s->charge=NULL;
     if(!d->draining && (!preferred || d->priority>preferred->priority))preferred=d;
 }
 
@@ -107,24 +139,176 @@ static unsigned take_slots(unsigned count,struct swap_slot **first)
 
 static uint64_t disk_offset(struct swap_slot *s)
 {
+    s=backing_slot(s);
     uint64_t page=s-s->dev->slots;
     return s->dev->offsets?s->dev->offsets[page]:page<<BOAROS_PAGE_SHIFT;
 }
 
-static void swap_remove(struct swap_slot *s)
+/* Cache references are detached under the registry lock. Page allocator
+ * calls always run after unlock, including eviction by a hash collision. */
+static struct swap_cached_page *cache_entry(struct swap_slot *slot)
+{
+    struct swap_area *d=slot->dev;
+    return &d->cache[(slot-d->slots)%SWAP_CACHE_ENTRIES];
+}
+
+int kernel_swap_resident(struct swap_slot *s)
+{
+    struct swap_slot *base=backing_slot(s);
+    KERNEL_RAW_SCOPE(lock,&swap_guard);
+    return cache_entry(base)->slot==base;
+}
+
+static uint64_t cache_detach_locked(struct swap_slot *slot)
+{
+    struct swap_cached_page *c=cache_entry(slot);
+    if(c->slot!=slot)return KERNEL_MM_NO_PAGE;
+    *c->prev=c->next;
+    if(c->next)c->next->prev=c->prev;
+    c->slot=NULL;
+    __atomic_fetch_sub(&swap_cache_bytes,BOAROS_PAGE_SIZE,__ATOMIC_RELAXED);
+    return c->physical;
+}
+
+static void cache_retain(struct swap_slot *slot,uint64_t physical)
+{
+    struct physical_page_allocator *a=slot->dev->heap->page_allocator;
+    if(physical_page_acquire(a,physical))__builtin_trap();
+    uint64_t old=KERNEL_MM_NO_PAGE;
+    {
+        KERNEL_RAW_SCOPE(lock,&swap_guard);
+        struct swap_cached_page *c=cache_entry(slot);
+        if(c->slot)old=cache_detach_locked(c->slot);
+        struct swap_cached_page **head=&swap_frames[(physical>>BOAROS_PAGE_SHIFT)%128];
+        *c=(struct swap_cached_page){.slot=slot,.physical=physical,.prev=head,.next=*head};
+        if(*head)(*head)->prev=&c->next;
+        *head=c;
+        __atomic_fetch_add(&swap_cache_bytes,BOAROS_PAGE_SIZE,__ATOMIC_RELAXED);
+    }
+    if(old!=KERNEL_MM_NO_PAGE)physical_page_release(a,old);
+}
+
+uint64_t kernel_swap_cache_reclaim(struct kernel_cgroup *scope,uint64_t limit)
+{
+    uint64_t freed=0;
+    for(unsigned i=0;i<KERNEL_SWAP_AREAS && freed<limit;i++) {
+        for(unsigned j=0;j<SWAP_CACHE_ENTRIES && freed<limit;j++) {
+            struct physical_page_allocator *a;
+            uint64_t physical;
+            {
+                KERNEL_RAW_SCOPE(lock,&swap_guard);
+                struct swap_area *d=areas[i];
+                if(!d)break;
+                struct swap_slot *s=d->cache[j].slot;
+                if(!s || (scope && (!s->charge || !kernel_cgroup_memory_contains(scope,s->charge))))continue;
+                a=d->heap->page_allocator;
+                physical=cache_detach_locked(d->cache[j].slot);
+            }
+            physical_page_release(a,physical);
+            freed++;
+        }
+    }
+    return freed;
+}
+
+static void swap_link_locked(struct swap_slot *s,struct kernel_mm_record *r,uint64_t record_page,
+                             uint64_t address,struct swap_slot *base)
+{
+    struct swap_slot **bucket=&swap_index[swap_hash(r,address)];
+    *s=(struct swap_slot){.dev=base->dev,.owner=r,.charge=base->charge,.address=address,
+        .record_page=record_page,.next=r->swapped,.previous=&r->swapped,
+        .hash_next=*bucket,.hash_previous=bucket};
+    if(s!=base) {
+        s->base=base;
+        s->aliases=base->aliases;
+        base->aliases=s;
+    }
+    if(s->next)s->next->previous=&s->next;
+    if(s->hash_next)s->hash_next->hash_previous=&s->hash_next;
+    *bucket=s;r->swapped=s;
+}
+
+static void swap_unlink_locked(struct swap_slot *s)
+{
+    *s->previous=s->next;
+    if(s->next)s->next->previous=s->previous;
+    *s->hash_previous=s->hash_next;
+    if(s->hash_next)s->hash_next->hash_previous=s->hash_previous;
+    __atomic_fetch_sub(&s->owner->swap_count,1,__ATOMIC_RELAXED);
+    s->owner=NULL;
+}
+
+/* A contiguous fault window excludes alias records. The MM writer pins
+ * its entries and the read path already detached their cache references. */
+static void swap_finish_run(struct swap_slot *s,unsigned count)
 {
     struct kernel_cgroup *charge=s->charge;
     {
         KERNEL_RAW_SCOPE(lock,&swap_guard);
-        *s->previous=s->next;
-        if(s->next)s->next->previous=s->previous;
-        *s->hash_previous=s->hash_next;
-        if(s->hash_next)s->hash_next->hash_previous=s->hash_previous;
-        __atomic_fetch_sub(&s->owner->swap_count,1,__ATOMIC_RELAXED);
-        s->dev->used--;
-        return_slot(s);
+        s->dev->used-=count;
+        for(unsigned i=0;i<count;i++) {
+            swap_unlink_locked(s+i);
+            return_slot(s+i);
+        }
     }
+    if(charge)for(unsigned i=0;i<count;i++)kernel_cgroup_swap_release(charge);
+}
+
+static void swap_remove(struct swap_slot *s)
+{
+    struct swap_slot *base=backing_slot(s);
+    struct kernel_heap *heap=base->dev->heap;
+    struct kernel_cgroup *charge=NULL;
+    uint64_t cached=KERNEL_MM_NO_PAGE;
+    {
+        KERNEL_RAW_SCOPE(lock,&swap_guard);
+        swap_unlink_locked(s);
+        if(s!=base) {
+            struct swap_slot **link=&base->aliases;
+            while(*link!=s)link=&(*link)->aliases;
+            *link=s->aliases;
+        }
+        if(!base->owner && !base->aliases) {
+            charge=base->charge;
+            cached=cache_detach_locked(base);
+            base->dev->used--;
+            return_slot(base);
+        }
+    }
+    if(cached!=KERNEL_MM_NO_PAGE)physical_page_release(heap->page_allocator,cached);
     if(charge)kernel_cgroup_swap_release(charge);
+    if(s!=base)kernel_heap_release(heap,s);
+}
+
+/* Reserve all alias records before fork can publish a child. The parent
+ * writer keeps every original reference alive across the page table copy. */
+static enum kernel_mm_status swap_fork(struct kernel_mm *destination,struct kernel_mm *source,
+                                       struct kernel_mm_record *r,uint64_t *context)
+{
+    struct swap_slot *list=NULL;
+    enum kernel_mm_status status=KERNEL_MM_STATUS_NO_MEMORY;
+    for(struct swap_slot *s=r->swapped;s;s=s->next) {
+        struct kernel_vma v;
+        if(kernel_vma_set_lookup(r->vmas,s->address,&v))__builtin_trap();
+        if(v.flags&(KERNEL_VMA_DONTFORK|KERNEL_VMA_WIPEONFORK))continue;
+        struct swap_slot *copy;
+        if(kernel_heap_allocate(s->dev->heap,sizeof(*copy),(void **)&copy))goto finish;
+        copy->base=backing_slot(s);copy->address=s->address;
+        copy->next=list;list=copy;
+    }
+    status=mm_fork_impl(destination,source,r,context);
+finish:
+    while(list) {
+        struct swap_slot *s=list;
+        list=s->next;
+        if(status)kernel_heap_release(s->base->dev->heap,s);
+        else {
+            KERNEL_RAW_SCOPE(lock,&swap_guard);
+            swap_link_locked(s,destination->record,destination->record_page_address,s->address,s->base);
+            __atomic_fetch_add(&destination->record->swap_count,1,__ATOMIC_RELAXED);
+        }
+    }
+    return status;
 }
 
 static void swap_discard(struct kernel_mm_record *r,uint64_t start,uint64_t end)
@@ -152,12 +336,40 @@ static int swap_eligible(const struct kernel_vma *v)
     return 1;
 }
 
+/* Reuse the immutable snapshot when another process still maps the
+ * same write-protected frame. No device write or second swap charge. */
+static int swap_join_cow(struct kernel_mm_record *r,uint64_t record_page,uint64_t va,
+                         uint64_t physical,struct kernel_cgroup *charge)
+{
+    struct swap_slot *alias;
+    if(kernel_heap_allocate(r->vma_heap,sizeof(*alias),(void **)&alias))return 0;
+    int joined=0;
+    {
+        KERNEL_RAW_SCOPE(lock,&swap_guard);
+        for(struct swap_cached_page *c=swap_frames[(physical>>BOAROS_PAGE_SHIFT)%128];c;c=c->next) {
+            struct swap_slot *base=c->slot;
+            if(c->physical!=physical || base->dev->draining || base->charge!=charge ||
+               base->dev->heap!=r->vma_heap || (!base->owner && !base->aliases))continue;
+            swap_link_locked(alias,r,record_page,va,base);
+            __atomic_fetch_add(&r->swap_count,1,__ATOMIC_RELAXED);
+            joined=1;
+            break;
+        }
+    }
+    if(!joined)kernel_heap_release(r->vma_heap,alias);
+    else if(unmap_space_range_mode(r,va,va+BOAROS_PAGE_SIZE,0))__builtin_trap();
+    return joined;
+}
+
 static __attribute__((noinline)) int swap_evict(struct kernel_mm_record *r,uint64_t record_page,
     const struct kernel_vma *v,uint64_t va,struct kernel_memory_scan *scan,
     struct kernel_memory_sweep *sweep,uint64_t limit)
 {
     struct physical_page_allocator *a=r->space.allocator;
     struct kernel_block_span writes[SWAP_BATCH];
+    uint64_t physical[SWAP_BATCH];
+    int cow=0;
+    unsigned shared_frames=0;
     struct kernel_cgroup *charge=NULL;
     unsigned n=0;
     for(;n<SWAP_BATCH && n<limit;n++) {
@@ -165,8 +377,12 @@ static __attribute__((noinline)) int swap_evict(struct kernel_mm_record *r,uint6
         uint64_t addr=va+(uint64_t)n*BOAROS_PAGE_SIZE;
         uint32_t refs;
         if(arch_mmu_user_leaf_snapshot(&r->space,addr,&leaf) || leaf.order || leaf.file_backed ||
-           leaf.cow || !leaf.permissions || lazy_find(r,addr) ||
-           physical_page_reference_count(a,leaf.physical_address,&refs) || refs!=1)break;
+           !leaf.permissions || leaf.physical_address==r->anonymous_zero_page || lazy_find(r,addr) ||
+           physical_page_reference_count(a,leaf.physical_address,&refs) || (!leaf.cow && refs!=1))break;
+        if(n && (unsigned)cow!=leaf.cow)break;
+        cow=leaf.cow;
+        if(cow && refs>1)shared_frames|=1U<<n;
+        physical[n]=leaf.physical_address;
         struct kernel_cgroup *owner=physical_page_charge_owner(a,leaf.physical_address);
         if(!n) {
             charge=owner;
@@ -176,6 +392,8 @@ static __attribute__((noinline)) int swap_evict(struct kernel_mm_record *r,uint6
                 if(!budget)return 0;
                 if(limit>budget)limit=budget;
             }
+            if(cow && refs>1 && kernel_swap_cached_bytes() &&
+               swap_join_cow(r,record_page,va,physical[n],owner))return 1;
         } else if(owner!=charge)break;
         void *bytes;
         if(physical_page_map_owned(a,leaf.physical_address,&bytes))__builtin_trap();
@@ -191,13 +409,20 @@ static __attribute__((noinline)) int swap_evict(struct kernel_mm_record *r,uint6
     int result=-KERNEL_ENOSPC;
     if(n) {
         struct kernel_vma_edit edit={.start=va,.end=va+n*BOAROS_PAGE_SIZE};
-        if(protect_vma_pages(r,&edit))__builtin_trap();
+        if(!cow && protect_vma_pages(r,&edit))__builtin_trap();
         if(kernel_block_write_batch(d->device,writes,n)) {
             edit.permissions=v->permissions;
-            if(protect_vma_pages(r,&edit))__builtin_trap();
+            if(!cow && protect_vma_pages(r,&edit))__builtin_trap();
             if(charge)for(unsigned i=0;i<n;i++)kernel_cgroup_swap_release(charge);
             result=-KERNEL_EIO;
         } else {
+            /* Retaining an entire stream only evicts its own prefix. Keep
+             * the tail or an already shared frame whose remaining aliases
+             * can reuse this slot. The frame retains its resident charge. */
+            int tail=!scan && !charge && limit<=SWAP_CACHE_ENTRIES;
+            if((tail || shared_frames) && physical_page_available(a)>physical_page_min_free(a)+n)
+                for(unsigned i=0;i<n;i++)
+                    if(tail || (shared_frames&(1U<<i)))cache_retain(s+i,physical[i]);
             if(unmap_space_range_mode(r,va,edit.end,0))__builtin_trap();
             result=(int)n;
         }
@@ -207,12 +432,8 @@ static __attribute__((noinline)) int swap_evict(struct kernel_mm_record *r,uint6
     for(unsigned i=result>0?n:0;i<reserved;i++)return_slot(s+i);
     if(result<0)return result;
     for(unsigned i=0;i<n;i++,va+=BOAROS_PAGE_SIZE,s++) {
-        struct swap_slot **bucket=&swap_index[swap_hash(r,va)];
-        *s=(struct swap_slot){.dev=d,.owner=r,.charge=charge,.address=va,.record_page=record_page,
-            .next=r->swapped,.previous=&r->swapped,.hash_next=*bucket,.hash_previous=bucket};
-        if(s->next)s->next->previous=&s->next;
-        if(s->hash_next)s->hash_next->hash_previous=&s->hash_next;
-        *bucket=s;r->swapped=s;
+        s->charge=charge;
+        swap_link_locked(s,r,record_page,va,s);
     }
     __atomic_fetch_add(&r->swap_count,n,__ATOMIC_RELAXED);
     d->used+=n;
@@ -240,25 +461,43 @@ static __attribute__((noinline)) enum kernel_mm_status swap_restore(
         memset(table,0,BOAROS_PAGE_SIZE);
     }
     unsigned window=1;
+    struct swap_slot *base=backing_slot(s);
+    uint64_t hit=KERNEL_MM_NO_PAGE;
+    int shared;
     int sequential=fault==2 || r->swap_next==va;
-    if(fault && (fault==2 || !(vma.flags&KERNEL_VMA_RANDOM_READ)) &&
-       physical_page_available(a)>physical_page_min_free(a)+SWAP_BATCH) {
+    int prefetch=fault && (fault==2 || !(vma.flags&KERNEL_VMA_RANDOM_READ)) &&
+                 physical_page_available(a)>physical_page_min_free(a)+SWAP_BATCH;
+    {
         KERNEL_RAW_SCOPE(lock,&swap_guard);
-        struct swap_cluster *cluster=&s->dev->clusters[(s-s->dev->slots)/64];
-        /* A sparse probe costs one page. After demand faults have visited
-         * an eighth of this cluster, fetch short runs even out of order. */
-        unsigned limit=sequential?SWAP_BATCH:(++cluster->faults>=8?4U:1U);
-        while(window<limit && s+window<=s->dev->slots+s->dev->capacity) {
-            uint64_t next=va+(uint64_t)window*BOAROS_PAGE_SIZE;
-            if(next>=vma.end || ((va^next)>>21) || s[window].owner!=r ||
-               s[window].address!=next || s[window].charge!=s->charge)break;
-            window++;
+        shared=base->aliases!=NULL;
+        hit=cache_detach_locked(base);
+        if(!shared && !s->base && prefetch) {
+            struct swap_cluster *cluster=&s->dev->clusters[(s-s->dev->slots)/64];
+            /* Count demand misses, not prefetched pages. Increase a local
+             * window only after repeated accesses to the same cluster. */
+            unsigned misses=sequential || hit!=KERNEL_MM_NO_PAGE?0:++cluster->faults;
+            unsigned limit=sequential || hit!=KERNEL_MM_NO_PAGE || misses>=8?
+                SWAP_BATCH:misses>=4?4U:1U;
+            while(window<limit && s+window<=s->dev->slots+s->dev->capacity) {
+                uint64_t next=va+(uint64_t)window*BOAROS_PAGE_SIZE;
+                if(next>=vma.end || ((va^next)>>21) || s[window].owner!=r ||
+                   s[window].address!=next || s[window].charge!=s->charge || s[window].aliases ||
+                   (cache_entry(s+window)->slot==s+window)!=(hit!=KERNEL_MM_NO_PAGE))break;
+                /* Cached neighbours need neither an allocation nor a disk
+                 * request. Transfer their references to one PTE batch. */
+                if(hit!=KERNEL_MM_NO_PAGE)physical[window]=cache_detach_locked(s+window);
+                window++;
+            }
         }
+    }
+    if(hit!=KERNEL_MM_NO_PAGE) {
+        physical[0]=hit;
+        n=window;
     }
     for(;n<window;n++) {
         if(physical_page_allocate(a,&physical[n]))break;
         if(s->charge) {
-            int denied=kernel_cgroup_swap_restore(s->charge,a,physical[n],n?0:(sequential?window:1));
+            int denied=kernel_cgroup_swap_restore(s->charge,a,physical[n],n?0:(sequential?window:1),0);
             if(denied) {
                 physical_page_release(a,physical[n]);
                 if(denied==-KERNEL_EBUSY)result=KERNEL_MM_STATUS_BUS_FAULT;
@@ -270,8 +509,8 @@ static __attribute__((noinline)) enum kernel_mm_status swap_restore(
         reads[n]=(struct block_read_span){.offset=disk_offset(s+n),.buffer=bytes,.size=BOAROS_PAGE_SIZE};
     }
     if(!n)goto fail;
-    if(n==1?kernel_block_read_at(s->dev->device,reads[0].offset,reads[0].buffer,BOAROS_PAGE_SIZE):
-       kernel_block_read_batch(s->dev->device,reads,n,NULL)) {
+    if(hit==KERNEL_MM_NO_PAGE && (n==1?kernel_block_read_at(s->dev->device,reads[0].offset,reads[0].buffer,BOAROS_PAGE_SIZE):
+       kernel_block_read_batch(s->dev->device,reads,n,NULL))) {
         /* A failed speculative read must not turn a good demand page into
          * a bus error. Keep the remaining slots for later faults. */
         if(n==1 || kernel_block_read_at(s->dev->device,reads[0].offset,reads[0].buffer,BOAROS_PAGE_SIZE)) {
@@ -280,6 +519,13 @@ static __attribute__((noinline)) enum kernel_mm_status swap_restore(
         }
         while(n>1)physical_page_release(a,physical[--n]);
     }
+    int cow=0;
+    if(shared) {
+        cache_retain(base,physical[0]);
+        cow=1;
+    } else if(hit!=KERNEL_MM_NO_PAGE) {
+        cow=((1U<<n)-1U)&~physical_page_exclusive_mask(a,physical,n);
+    }
     struct kernel_mm_retirement batch={0};
     uint32_t targets;
     int execute=(vma.permissions&KERNEL_MM_EXECUTE)!=0;
@@ -287,12 +533,13 @@ static __attribute__((noinline)) enum kernel_mm_status swap_restore(
         KERNEL_RAW_WRITE_SCOPE(guard,&r->metadata);
         for(unsigned i=0;i<n;i++)
             if(arch_mmu_user_map_prepared_page(&r->space,va+i*BOAROS_PAGE_SIZE,physical[i],
-                backend_permissions_from_mm(vma.permissions),0,&prepared))__builtin_trap();
+                backend_permissions_from_mm(vma.permissions),(cow&(1U<<i))?KERNEL_MM_LEAF_COW:0,&prepared))__builtin_trap();
         targets=note_tlb_change_locked(r,&batch,execute);
     }
     finish_tlb_change(r,&batch,targets,va,n*BOAROS_PAGE_SIZE,execute);
     if(fault==1)r->swap_next=va+n*BOAROS_PAGE_SIZE;
-    for(unsigned i=0;i<n;i++)swap_remove(s+i);
+    if(n>1)swap_finish_run(s,n);
+    else swap_remove(s);
     return KERNEL_MM_STATUS_OK;
 fail:
     for(unsigned i=0;i<2;i++)if(prepared.tables[i]!=KERNEL_MM_NO_PAGE)
@@ -332,7 +579,7 @@ static uint64_t swap_range(struct kernel_mm_record *r,uint64_t record_page,
     return freed;
 }
 
-uint64_t kernel_swap_scan(struct kernel_mm_pagemap *view,struct kernel_memory_scan *scan,uint64_t target)
+static uint64_t scan_private(struct kernel_mm_pagemap *view,struct kernel_memory_scan *scan,uint64_t target)
 {
     struct kernel_mm_record *r=view->record;
     struct mm_operation op __attribute__((cleanup(mm_operation_end)))={.record=r};
@@ -369,23 +616,186 @@ uint64_t kernel_swap_scan(struct kernel_mm_pagemap *view,struct kernel_memory_sc
     return freed;
 }
 
+uint64_t kernel_swap_scan(struct kernel_mm_pagemap *view,struct kernel_memory_scan *scan,uint64_t target)
+{
+    uint64_t freed=scan_private(view,scan,target);
+    if(freed)return freed;
+    struct kernel_lock_guard *held=kernel_io_context_current()->locks;
+    if(held && held->lock->rank>=20)return 0;
+    struct kernel_mm_record *r=view->record;
+    struct kernel_memory_scan shared=*scan;
+    shared.type=CG_MEM_SHMEM;
+    shared.id=0;
+    uint64_t va=0;
+    while(va<ARCH_MMU_USER_LIMIT) {
+        struct kernel_vma v;
+        {
+            struct mm_gate_scope gate __attribute__((cleanup(mm_gate_scope_end)))={.record=r};
+            if(!kernel_rwlock_try_write(&r->operations,&gate.guard))break;
+            if(!kernel_mm_pagemap_live(view) || r->stage!=KERNEL_MM_RECORD_LIVE || !r->vmas ||
+               !r->shared_anon)break;
+            do {
+                if(kernel_vma_set_lookup(r->vmas,va,&v) && kernel_vma_set_next(r->vmas,va,&v))return 0;
+                va=v.end;
+            } while((v.kind!=KERNEL_VMA_KIND_ANON_SHARED && v.kind!=KERNEL_VMA_KIND_SYSV_SHM) ||
+                    (v.flags&KERNEL_VMA_LOCK_MASK));
+            if(kernel_memory_object_acquire(v.backing))continue;
+        }
+        struct kernel_memory_object *object=v.backing;
+        freed=kernel_memory_object_pageout(object,v.backing_offset,
+            v.backing_offset+(v.end-v.start),&shared,target);
+        kernel_memory_object_release(&object);
+        if(freed)break;
+    }
+    return freed;
+}
+
+/* The object epoch closes new faults while mappings are withdrawn.
+ * A concurrent pin or locked alias makes this a skipped reclaim candidate. */
+int kernel_swap_unmap_shared(void *owner,struct kernel_memory_object *object,uint64_t start,uint64_t end)
+{
+    struct kernel_mm_record *r=owner;
+    struct mm_gate_scope gate __attribute__((cleanup(mm_gate_scope_end)))={.record=r};
+    if(!kernel_rwlock_try_write(&r->operations,&gate.guard))return 0;
+    if(r->stage!=KERNEL_MM_RECORD_LIVE)return 1;
+    for(uint32_t i=0;i<kernel_vma_set_count(r->vmas);i++) {
+        struct kernel_vma v;
+        if(kernel_vma_set_get_at(r->vmas,i,&v))__builtin_trap();
+        if(v.backing==object && v.backing_offset<end && start<v.backing_offset+v.end-v.start &&
+           (v.flags&KERNEL_VMA_LOCK_MASK))return 0;
+    }
+    {
+        KERNEL_RAW_WRITE_SCOPE(guard,&r->metadata);
+        if(pin_state_read(&r->access_pins) || pin_admission_closed(r))return 0;
+        pin_admission_close(r,0);
+    }
+    unmap_object_ranges(r,object,start,end);
+    { KERNEL_RAW_WRITE_SCOPE(guard,&r->metadata);pin_admission_open(r); }
+    wake_pin_waiters(r);
+    return 1;
+}
+
+int kernel_swap_store_shared(struct kernel_memory_object *object,struct physical_page_allocator *a,
+    uint64_t index,const uint64_t *physical,unsigned count,struct kernel_memory_scan *scan,
+    struct swap_slot **out)
+{
+    struct kernel_cgroup *charge=physical_page_charge_owner(a,*physical);
+    if(scan) {
+        struct kernel_memory_sweep sweep={0};
+        uint64_t budget=charge?kernel_cgroup_reclaim_budget(charge,&sweep,scan):scan->root?0:count;
+        if(count>budget)count=budget;
+    }
+    if(!count)return 0;
+    unsigned exclusive=physical_page_exclusive_mask(a,physical,count);
+    struct kernel_block_span writes[SWAP_BATCH];
+    unsigned n=0;
+    for(;n<count && (exclusive&(1U<<n));n++) {
+        if(n && physical_page_charge_owner(a,physical[n])!=charge)break;
+        void *bytes;
+        if(physical_page_map_owned(a,physical[n],&bytes))__builtin_trap();
+        writes[n]=(struct kernel_block_span){0,bytes,BOAROS_PAGE_SIZE};
+    }
+    if(!n)return 0;
+    struct swap_slot *s;
+    unsigned reserved=take_slots(n,&s);
+    if(!reserved)return -KERNEL_ENOSPC;
+    struct swap_area *d=s->dev;
+    n=charge?kernel_cgroup_swap_reserve(charge,reserved):reserved;
+    for(unsigned i=0;i<n;i++)writes[i].offset=disk_offset(s+i);
+    int error=0;
+    if(!n)error=-KERNEL_ENOSPC;
+    else if(kernel_block_write_batch(d->device,writes,n)) {
+        if(charge)for(unsigned i=0;i<n;i++)kernel_cgroup_swap_release(charge);
+        error=-KERNEL_EIO;
+    } else if(!scan && !charge && physical_page_available(a)>physical_page_min_free(a)+n)
+        for(unsigned i=0;i<n;i++)cache_retain(s+i,physical[i]);
+    KERNEL_RAW_SCOPE(lock,&swap_guard);
+    d->preparing-=reserved;
+    for(unsigned i=error?0:n;i<reserved;i++)return_slot(s+i);
+    if(error)return error;
+    for(unsigned i=0;i<n;i++,s++,index++) {
+        struct swap_slot **bucket=&swap_index[index%1024];
+        *s=(struct swap_slot){.object=object,.dev=d,.charge=charge,.address=index,
+                              .hash_next=*bucket,.hash_previous=bucket};
+        if(*bucket)(*bucket)->hash_previous=&s->hash_next;
+        *bucket=s;
+        out[i]=s;
+    }
+    d->used+=n;
+    return n;
+}
+
+void kernel_swap_drop_shared(struct swap_slot *s)
+{
+    struct kernel_cgroup *charge=s->charge;
+    struct physical_page_allocator *a=s->dev->heap->page_allocator;
+    uint64_t cached;
+    {
+        KERNEL_RAW_SCOPE(lock,&swap_guard);
+        *s->hash_previous=s->hash_next;
+        if(s->hash_next)s->hash_next->hash_previous=s->hash_previous;
+        cached=cache_detach_locked(s);
+        s->dev->used--;
+        return_slot(s);
+    }
+    if(cached!=KERNEL_MM_NO_PAGE)physical_page_release(a,cached);
+    if(charge)kernel_cgroup_swap_release(charge);
+}
+
+int kernel_swap_load_shared(struct swap_slot *s,uint64_t *physical)
+{
+    struct physical_page_allocator *a=s->dev->heap->page_allocator;
+    {
+        KERNEL_RAW_SCOPE(lock,&swap_guard);
+        *physical=cache_detach_locked(s);
+    }
+    if(*physical!=KERNEL_MM_NO_PAGE)return 0;
+    if(physical_page_allocate(a,physical))return -KERNEL_ENOMEM;
+    int error=s->charge?kernel_cgroup_swap_restore(s->charge,a,*physical,1,1):0;
+    if(!error) {
+        void *bytes;
+        if(physical_page_map_owned(a,*physical,&bytes))__builtin_trap();
+        if(kernel_block_read_at(s->dev->device,disk_offset(s),bytes,BOAROS_PAGE_SIZE))
+            error=-KERNEL_EIO;
+    }
+    if(error)physical_page_release(a,*physical);
+    return error;
+}
+
 static int swap_drain(struct swap_area *dev)
 {
-    for(uint32_t i=1;i<=dev->capacity;i++) {
+    for(uint64_t i=1;i<=dev->capacity;) {
         struct kernel_mm_pagemap view={0};
-        struct swap_slot *s=&dev->slots[i];
+        struct swap_slot *base=&dev->slots[i];
+        uint64_t address;
+        struct kernel_memory_object *object=NULL;
         {
             KERNEL_RAW_SCOPE(lock,&swap_guard);
             if(!dev->used)break;
-            if(!s->owner)continue;
-            view=(struct kernel_mm_pagemap){s->owner,dev->heap->page_allocator,s->record_page};
-            __atomic_fetch_add(&s->owner->record_references,1,__ATOMIC_RELAXED);
+            if(base->object) {
+                object=base->object;
+                address=base->address;
+                if(kernel_memory_object_acquire(object))return -KERNEL_EBUSY;
+            } else {
+                struct swap_slot *s=base->owner?base:base->aliases;
+                if(!s){i++;continue;}
+                address=s->address;
+                view=(struct kernel_mm_pagemap){s->owner,dev->heap->page_allocator,s->record_page};
+                __atomic_fetch_add(&s->owner->record_references,1,__ATOMIC_RELAXED);
+            }
+        }
+        if(object) {
+            int error=kernel_memory_object_drain_slot(object,address,base);
+            kernel_memory_object_release(&object);
+            if(error)return error;
+            continue;
         }
         enum kernel_mm_status status=KERNEL_MM_STATUS_OK;
         {
             KERNEL_LOCK_SCOPE(gate);
             kernel_rwlock_write(&view.record->operations,&gate);
-            if(s->owner==view.record) {
+            struct swap_slot *s=swap_find(view.record,address);
+            if(s && backing_slot(s)==base) {
                 if(!kernel_mm_pagemap_live(&view))status=KERNEL_MM_STATUS_STATE;
                 else status=swap_restore(view.record,s,2);
             }

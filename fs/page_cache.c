@@ -9539,7 +9539,7 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
     int second_chance,struct kernel_cgroup *scope,int fallback)
 {
     struct kernel_page_cache_record *r=cache->record;
-    struct kernel_memory_scan scan={.root=scope,.target=target_pages,.fallback=fallback};
+    struct kernel_memory_scan scan={.root=scope,.target=target_pages,.fallback=fallback,.type=CG_MEM_CACHE};
     int controlled=scope || (second_chance && kernel_memory_control_active());
     uint64_t released=0,scanned=0,limit;
 #if BOAROS_MAX_CPUS > 1

@@ -50,12 +50,12 @@ int kernel_sem_proc_next(struct kernel_namespace *ns,uint32_t *cursor, int32_t *
     *row = (struct kernel_semid64_ds){.sem_nsems = 9, .sem_otime = 222, .sem_ctime = 333};
     return next(cursor, id, &row->sem_perm);
 }
-int kernel_shm_proc_next(struct kernel_namespace *ns,struct kernel_pid_registry *view,uint32_t *cursor, int32_t *id, struct kernel_shmid64_ds *row, uint64_t *rss)
+int kernel_shm_proc_next(struct kernel_namespace *ns,struct kernel_pid_registry *view,uint32_t *cursor, int32_t *id, struct kernel_shmid64_ds *row, uint64_t *rss, uint64_t *swap)
 {
     assert(ns==&ipc_namespace&&!view);
     *row = (struct kernel_shmid64_ds){.shm_segsz = 123456, .shm_nattch = 2,
         .shm_cpid = 44, .shm_lpid = 55, .shm_atime = 111, .shm_dtime = 222, .shm_ctime = 333};
-    *rss = BOAROS_PAGE_SIZE;
+    *rss = BOAROS_PAGE_SIZE;*swap=2*BOAROS_PAGE_SIZE;
     return next(cursor, id, &row->shm_perm);
 }
 
@@ -179,7 +179,7 @@ int main(void)
         if (i == 0) {
             assert(fields == 16 && values[0] == 123456 && values[1] == 44 && values[2] == 55 &&
                 values[3] == 2 && values[4] == 1001 && values[7] == 1004 && values[8] == 111 &&
-                values[10] == 333 && values[11] == BOAROS_PAGE_SIZE && values[12] == 0);
+                values[10] == 333 && values[11] == BOAROS_PAGE_SIZE && values[12] == 2*BOAROS_PAGE_SIZE);
         } else if (i == 1) {
             assert(fields == 10 && values[0] == 9 && values[1] == 1001 && values[4] == 1004 &&
                 values[5] == 222 && values[6] == 333);
