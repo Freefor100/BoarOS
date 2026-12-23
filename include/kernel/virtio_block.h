@@ -9,6 +9,8 @@
 #include <kernel/scheduler.h>
 
 #include <stdbool.h>
+
+void virtio_block_idle_poll(void);
 #include <stdint.h>
 
 enum virtio_block_status {

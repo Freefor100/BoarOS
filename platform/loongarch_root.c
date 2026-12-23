@@ -1,3 +1,4 @@
+#include <kernel/virtio_block.h>
 #include "../fs/cgroup_internal.h"
 #include <kernel/hugetlb.h>
 #include <kernel/bpf.h>
@@ -402,6 +403,7 @@ int la_root_boot(struct physical_page_allocator *allocator)
 #if BOAROS_MAX_CPUS > 1
         la_smp_idle();
 #else
+        virtio_block_idle_poll();
         arch_cpu_wait();
 #endif
     }

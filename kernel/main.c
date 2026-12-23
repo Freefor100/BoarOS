@@ -1,3 +1,4 @@
+#include <kernel/virtio_block.h>
 #include <arch/riscv/vector.h>
 #include <arch/context.h>
 #include <arch/riscv/direct_map.h>
@@ -1144,6 +1145,7 @@ static void kernel_main_high(void)
 #if BOAROS_MAX_CPUS > 1
         riscv_smp_idle();
 #else
+        virtio_block_idle_poll();
         asm volatile("wfi");
 #endif
     }

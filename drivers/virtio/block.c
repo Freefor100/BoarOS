@@ -945,6 +945,22 @@ static int completion_wait_needed(struct virtio_block_device *device, const stru
     }
     return device_live(device) && (!request || request->state == 2);
 }
+#if BOAROS_VIRTIO_ICOUNT
+/* Single virtual CPU. Poll only from the idle thread with IRQs enabled.
+ * Sleeping immediately lets icount jump to the next timer even when the
+ * host is still executing the request. Bound each poll by one recheck. */
+static unsigned completion_waiters;
+static uint64_t poll_until;
+
+void virtio_block_idle_poll(void)
+{
+    while (__atomic_load_n(&completion_waiters, __ATOMIC_RELAXED) &&
+           time_now() < __atomic_load_n(&poll_until, __ATOMIC_RELAXED)) {
+        if (kernel_cpu_schedule_requested(kernel_cpu_current())) break;
+    }
+}
+#endif
+
 static enum kernel_wait_wake_reason wait_for_progress(
     struct virtio_block_device *device, struct kernel_wait_queue *queue,
     uint64_t deadline, const struct block_request *request, int submitted,
@@ -988,6 +1004,12 @@ static enum kernel_wait_wake_reason wait_for_progress(
     if (needed) {
         if (submitted) device->statistics.sleeps++; else device->statistics.queue_waits++;
     }
+#if BOAROS_VIRTIO_ICOUNT
+    if (needed && recheck) {
+        __atomic_store_n(&poll_until, deadline, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&completion_waiters, 1, __ATOMIC_RELAXED);
+    }
+#endif
     /* 条件和登记连续完成；DMA/另一CPU的通知在解锁后也能命中PREPARED。 */
     kernel_irq_lock_release(guard);
     if (needed) {
@@ -995,6 +1017,9 @@ static enum kernel_wait_wake_reason wait_for_progress(
     }
     if (kernel_wait_finish(&token) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
     block_lock(device,guard);
+#if BOAROS_VIRTIO_ICOUNT
+    if (needed && recheck) __atomic_fetch_sub(&completion_waiters, 1, __ATOMIC_RELAXED);
+#endif
     /* A legacy capacity waiter can relinquish the reserved floor just by
      * unbinding its registration, without returning a slot or descriptor. */
     if (device->single_read_first &&
