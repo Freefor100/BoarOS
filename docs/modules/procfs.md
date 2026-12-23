@@ -20,7 +20,7 @@
 | `/proc/filesystems`、`/proc/mounts` | 只读快照 / 符号链接 | 已注册文件系统类型表（非块设备带 `nodev`）；`/proc/mounts` 指向 `self/mounts` |
 | `/proc/self`、`/proc/thread-self` | 动态符号链接 | 每次解析动态返回调用者的 `<TGID>` 或 `<TGID>/task/<TID>`（在当前挂载的 PID 命名空间不可见时返回 `-ENOENT`） |
 | `/proc/kpageflags` | 二进制只读（属主可读） | 按物理页帧号（PFN × 8）查询 `KPF_DIRTY`、`KPF_WRITEBACK`、`KPF_BUDDY` 三项真实标志 |
-| `/proc/sysvipc/{shm,sem,msg}` | 只读快照（`0444`） | 打开时捕获当前 IPC 与 PID 命名空间，按槽位枚举共享内存、信号量与消息队列元数据 |
+| `/proc/sysvipc/{shm,sem,msg}` | 只读快照（`0444`） | 打开时捕获当前 IPC 与 PID 命名空间，按槽位枚举共享内存、信号量与消息队列元数据。共享段的 `rss` 和 `swap` 列分别以字节报告驻留量和换出量，见[共享段统计示例](sysv-shm.md#怎样读懂统计数字) |
 | `/proc/net/route` | 只读快照（`0444`） | 当前网络接口的默认路由与直连子网路由表 |
 | `/proc/sys/kernel/*` | 控制文件（`0644`；`pid_max` 为 `0444`） | `sched_rt_period_us`、`sched_rt_runtime_us`、`sched_rr_timeslice_ms`、`pid_max`、`unprivileged_bpf_disabled`、`hostname`、`domainname` |
 | `/proc/sys/kernel/{shmmax,shmall,shmmni}` | 控制文件（`0644`） | 当前进程间通信命名空间的 System V 共享内存单段字节数、总基础页面数与段数上限。打开的文件描述符保留原配置，命名空间销毁后访问返回 `ENOENT`。 |
@@ -110,6 +110,8 @@ flowchart LR
   - `/proc/self/ns/net` 观察进程目录对应任务的网络命名空间，`/proc/thread-self/ns/net` 观察调用线程当前的网络命名空间。用进程文件描述符调用 `setns()` 可以一次取得目标的多类命名空间，所有准备完成后才交换调用线程的引用。将命名空间链接绑定挂载到现有文件时，命名空间文件系统（namespace filesystem，nsfs）的挂载实例持有同一对象。原进程退出后仍能用这个文件进入对应命名空间，已打开的描述符也可在挂载摘除后继续使用。
 
 ### 4.2 逐页内存观测（`pagemap` 与 `kpageflags`）
+
+进程页表和共享段统计回答的问题不同。假设两个进程都映射了同一段。一个进程换入某页后，`/proc/sysvipc/shm` 会把该页计入段的 `rss`。另一个进程的页表项可能仍然缺失，直到它再次访问这个地址。将两个进程的驻留量相加也会重复计算已经共同映射的物理页。
 
 为了支持调试器、性能分析工具和内存管理测试观察虚拟页与物理页帧的真实映射状态，BoarOS 实现了两个 8 字节对齐的二进制逐页查询接口：
 - **`/proc/<pid>/pagemap`**（及线程 `task/<tid>/pagemap`）：字节偏移为 `虚拟页号 × 8`，分批检查页表项而不触发缺页，正确反映 `PROT_NONE` 已驻留页、大页内各基页真实偏移、文件/共享页标志（私有文件页经写时复制后清除文件页标志）。打开时校验跨进程观察权限并获取目标 MM 弱引用，换出页的第 62 位置一，第 63 位清零。只有打开者具备 `CAP_SYS_ADMIN` 时才显示物理页帧号或交换槽编号（从第 5 位开始，低 5 位为交换区编号）；目标地址空间释放后读取返回 EOF，不会随 `exec` 或 PID 复用切换目标。
