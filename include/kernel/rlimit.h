@@ -48,6 +48,7 @@ struct kernel_resource_limits {
     uint32_t acct_last_uid, acct_last_gid;
     char acct_last_comm[16];
     unsigned acct_last_nonleader, acct_finalized;
+    int16_t oom_score_adj,oom_score_adj_min;
 };
 /* A task owns one reference; clone threads share, fork takes a value copy. */
 struct kernel_resource_limits *kernel_resource_limits_create(struct kernel_heap *,

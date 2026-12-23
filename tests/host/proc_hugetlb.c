@@ -19,11 +19,26 @@ int kernel_hstate_set_default_pool(struct kernel_heap *h,uint64_t count)
     huge_model.total=huge_model.free=huge_model.persistent=count>4?4:count;
     return 0;
 }
+static int adjustment;
+int kernel_proc_oom_adjust(kernel_pid_t p,uint64_t i,int t,int *v,int w)
+{
+    assert(p==42 && i==7 && !t);
+    if(w)adjustment=*v;else *v=adjustment;
+    return 0;
+}
 #ifndef PROC_FILTER_PROVIDER
 int kernel_proc_coredump_filter(kernel_pid_t p,uint64_t i,int t,unsigned *v,int w)
 {(void)p;(void)i;(void)t;(void)v;(void)w;abort();}
 #endif
 /* Other generated controls are outside the large-page fixture. */
+int kernel_netns_ipv4_redirect_control(enum kernel_ipv4_redirect_control c,unsigned k,int w,unsigned *v)
+{ (void)c;(void)k;(void)w;(void)v;abort(); }
+int kernel_netns_ipv4_tag_control(unsigned k,int w,int32_t *v)
+{ (void)k;(void)w;(void)v;abort(); }
+int kernel_netns_igmp_control(enum kernel_igmp_control c,unsigned k,int w,unsigned *v)
+{ (void)c;(void)k;(void)w;(void)v;abort(); }
+unsigned kernel_socket_buffer_max(int s){ (void)s;abort(); }
+int kernel_set_socket_buffer_max(int s,unsigned v){ (void)s;(void)v;abort(); }
 int kernel_userns_control(struct kernel_namespace *ns,enum kernel_userns_control kind,int write,
     const struct kernel_credentials *opener,uint64_t *offset,char *data,size_t capacity,size_t *count)
 { (void)ns; (void)kind; (void)write; (void)opener; (void)offset; (void)data; (void)capacity; (void)count; abort(); }

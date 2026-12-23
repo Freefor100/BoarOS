@@ -491,8 +491,150 @@ static int cgroup_resource_case(void)
     return 0;
 }
 
+struct holder { pid_t pid; int release; };
+
+static void fill_anon(unsigned mib)
+{
+    size_t bytes=(size_t)mib<<20, page=sysconf(_SC_PAGESIZE);
+    volatile char *p=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(p!=MAP_FAILED && madvise((void *)p,bytes,MADV_NOHUGEPAGE)==0);
+    for(size_t i=0;i<bytes;i+=page)p[i]=1;
+}
+
+static struct holder hold_pages(int group,unsigned mib,const char *adjust,int file)
+{
+    int started[2],stop[2];
+    CHECK(!pipe(started) && !pipe(stop));
+    pid_t pid=fork();CHECK(pid>=0);
+    if(!pid) {
+        close(started[0]);close(stop[1]);
+        put_at(group,"cgroup.procs","0");
+        if(adjust) {
+            put_at(AT_FDCWD,"/proc/self/oom_score_adj",adjust);
+            char value[24];contents_at(AT_FDCWD,"/proc/thread-self/oom_score_adj",value,sizeof(value));
+            CHECK(atoi(value)==atoi(adjust));
+        }
+        if(file<0)fill_anon(mib);
+        else {
+            static char data[16384];
+            memset(data,0x5a,sizeof(data));
+            for(unsigned i=0;i<mib*64;i++)
+                CHECK(write(file,data,sizeof(data))==sizeof(data));
+        }
+        write_fd(started[1],"a");
+        char token;CHECK(read(stop[0],&token,1)==1);
+        _exit(0);
+    }
+    close(started[1]);close(stop[0]);
+    char token;CHECK(read(started[0],&token,1)==1);close(started[0]);
+    return (struct holder){pid,stop[1]};
+}
+
+static void finish_holder(struct holder h,int killed)
+{
+    if(killed) {
+        int status;CHECK(waitpid(h.pid,&status,0)==h.pid);
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+    } else {
+        write_fd(h.release,"q");wait_ok(h.pid);
+    }
+    close(h.release);
+}
+
+static int oom_case(void)
+{
+    CHECK(!unshare(CLONE_NEWNS));
+    CHECK(!mount(NULL,"/",NULL,MS_PRIVATE|MS_REC,NULL));
+    CHECK(!mkdir("/tmp/cg-oom",0755) && !mount("none","/tmp/cg-oom","cgroup2",0,NULL));
+    int top=open("/tmp/cg-oom",O_DIRECTORY|O_RDONLY);CHECK(top>=0);
+    put_at(top,"cgroup.subtree_control","+memory");
+    CHECK(!mkdirat(top,"parent",0755));
+    int parent=openat(top,"parent",O_RDONLY|O_DIRECTORY);CHECK(parent>=0);
+    put_at(parent,"cgroup.subtree_control","+memory");
+    CHECK(!mkdirat(parent,"leaf",0755) && !mkdirat(parent,"other",0755));
+    int leaf=openat(parent,"leaf",O_RDONLY|O_DIRECTORY);
+    int other=openat(parent,"other",O_RDONLY|O_DIRECTORY);
+    CHECK(leaf>=0 && other>=0);
+    int file=open("/cg-oom-data",O_CREAT|O_EXCL|O_RDWR,0600);
+    CHECK(file>=0 && !unlink("/cg-oom-data"));
+    struct holder cached=hold_pages(leaf,8,NULL,file);
+    CHECK(limit_value(parent,"memory.current")>=(8U<<20));
+    int max=openat(parent,"memory.max",O_WRONLY|O_NONBLOCK);CHECK(max>=0);
+    write_fd(max,"4M");
+    CHECK(limit_value(parent,"memory.current")>(4U<<20));
+    CHECK(!fcntl(max,F_SETFL,0));
+    write_fd(max,"4M");
+    CHECK(limit_value(parent,"memory.current")<=(4U<<20));
+    CHECK(!close(max));
+    finish_holder(cached,0);
+    unsigned char data[4096];
+    CHECK(pread(file,data,sizeof(data),0)==sizeof(data));
+    for(unsigned i=0;i<sizeof(data);i++)CHECK(data[i]==0x5a);
+    CHECK(!close(file));
+    puts("CGROUP nonblocking and synchronous reclaim PASS");fflush(stdout);
+
+    put_at(parent,"memory.max","max");
+    CHECK(!mkdirat(top,"outside",0755));
+    int outside=openat(top,"outside",O_RDONLY|O_DIRECTORY);CHECK(outside>=0);
+    struct holder unrelated=hold_pages(outside,28,NULL,-1);
+    struct holder big=hold_pages(leaf,12,NULL,-1);
+    struct holder small=hold_pages(other,3,NULL,-1);
+    put_at(parent,"memory.max","6M");
+    CHECK(limit_value(parent,"memory.current")<=(6U<<20));
+    finish_holder(big,1); finish_holder(small,0);
+    puts("CGROUP largest address space PASS");fflush(stdout);
+
+    put_at(parent,"memory.max","16M");
+    big=hold_pages(leaf,12,NULL,-1);
+    small=hold_pages(other,6,NULL,-1);
+    finish_holder(big,1);finish_holder(small,0);
+    puts("CGROUP smaller allocating process survived PASS");fflush(stdout);
+
+    put_at(parent,"memory.max","max");
+    big=hold_pages(leaf,9,NULL,-1);
+    small=hold_pages(other,4,"1000",-1);
+    put_at(parent,"memory.max","10M");
+    /* Linux scales the adjustment in whole units of limit_pages/1000. */
+    int adjusted=((10U<<20)/sysconf(_SC_PAGESIZE))>=1000;
+    finish_holder(adjusted?small:big,1);finish_holder(adjusted?big:small,0);
+    put_at(parent,"memory.max","max");
+    big=hold_pages(leaf,20,NULL,-1);
+    small=hold_pages(other,8,"1000",-1);
+    put_at(parent,"memory.max","24M");
+    finish_holder(small,1);finish_holder(big,0);
+    puts("CGROUP score adjustment PASS");fflush(stdout);
+
+    put_at(parent,"memory.max","max");
+    put_at(parent,"memory.oom.group","1");
+    struct holder exempt=hold_pages(other,10,"-1000",-1);
+    big=hold_pages(leaf,6,NULL,-1);
+    small=hold_pages(other,2,NULL,-1);
+    put_at(parent,"memory.max","13M");
+    finish_holder(big,1);finish_holder(small,1);finish_holder(exempt,0);
+    finish_holder(unrelated,0);
+    CHECK(!close(outside) && !unlinkat(top,"outside",AT_REMOVEDIR));
+    char events[512];contents_at(parent,"memory.events",events,sizeof(events));
+    printf("%s",events);
+    CHECK(strstr(events,"oom_group_kill 1\n") && strstr(events,"oom_kill 6\n"));
+    /* The new limit remains visible even if every process is exempt. */
+    put_at(parent,"memory.oom.group","0");
+    put_at(parent,"memory.max","max");
+    struct holder survivor=hold_pages(leaf,5,"-1000",-1);
+    put_at(parent,"memory.max","2M");
+    CHECK(limit_value(parent,"memory.max")==2U<<20);
+    CHECK(limit_value(parent,"memory.current")>2U<<20);
+    put_at(parent,"memory.max","max");
+    finish_holder(survivor,0);
+    CHECK(!close(leaf) && !close(other));
+    CHECK(!unlinkat(parent,"leaf",AT_REMOVEDIR) && !unlinkat(parent,"other",AT_REMOVEDIR));
+    CHECK(!close(parent) && !unlinkat(top,"parent",AT_REMOVEDIR));
+    CHECK(!close(top) && !umount("/tmp/cg-oom") && !rmdir("/tmp/cg-oom"));
+    puts("CGROUP OOM COMPLETE");return 0;
+}
+
 int main(int argc,char **argv)
 {
+    if(argc==2 && !strcmp(argv[1],"oom"))return oom_case();
     if(argc==2 && !strcmp(argv[1],"namespace"))return cgroup_namespace_case();
     if(argc==2 && !strcmp(argv[1],"resources"))return cgroup_resource_case();
     if (argc==2 && !strcmp(argv[1],"exec-child")) {location("0::/boaros-test/a\n");return 0;}

@@ -6842,6 +6842,19 @@ enum kernel_mm_status kernel_mm_release_for_task(struct kernel_mm *mm,const stru
     return status;
 }
 
+/* The scheduler holds the live task's MM stable under wait_domain. The
+ * approximate counters avoid acquiring MM metadata in reverse lock order. */
+uint64_t kernel_mm_oom_pages(const struct kernel_mm *mm)
+{
+    const struct arch_mmu_user_space *space=&mm->record->space;
+    uint64_t pages=__atomic_load_n(&space->leaf_pages,__ATOMIC_RELAXED);
+    pages+=__atomic_load_n(&space->protected_pages,__ATOMIC_RELAXED);
+#if !defined(BOAROS_ARCH_AARCH64)
+    pages+=__atomic_load_n(&space->table_pages,__ATOMIC_RELAXED);
+#endif
+    return pages;
+}
+
 uint64_t kernel_mm_peak_resident_pages(const struct kernel_mm *mm)
 {
     struct kernel_mm_record *record;

@@ -3,6 +3,7 @@
 #include <kernel/credentials.h>
 #include <kernel/errno.h>
 #include <kernel/open_file.h>
+#include <kernel/files.h>
 #include <kernel/namespace.h>
 #include <kernel/page.h>
 #include <kernel/time.h>
@@ -13,7 +14,7 @@ enum {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS,
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_EVENTS_LOCAL,
     CG_CPU_MAX, CG_CPU_WEIGHT, CG_MEMORY_CURRENT, CG_MEMORY_MAX, CG_MEMORY_STAT,
-    CG_MEMORY_MIN, CG_MEMORY_LOW, CG_MEMORY_SWAP_MAX, CG_MEMORY_EVENTS,
+    CG_MEMORY_MIN, CG_MEMORY_LOW, CG_MEMORY_SWAP_MAX, CG_MEMORY_EVENTS, CG_MEMORY_OOM_GROUP,
 };
 #define CGROUP_CONTROLLERS (CGROUP_PIDS|CGROUP_CPU|CGROUP_MEMORY)
 #define CG_PIDS_UNLIMITED UINT64_C(4194305)
@@ -21,9 +22,9 @@ static const char *names[KERNEL_CGROUP_FILES]={"", "cgroup.procs", "cgroup.threa
     "cgroup.controllers", "cgroup.subtree_control", "cgroup.type", "cgroup.events",
     "pids.max", "pids.current", "pids.peak", "pids.events", "pids.events.local",
     "cpu.max", "cpu.weight", "memory.current", "memory.max", "memory.stat",
-    "memory.min", "memory.low", "memory.swap.max", "memory.events"};
+    "memory.min", "memory.low", "memory.swap.max", "memory.events", "memory.oom.group"};
 static const uint32_t modes[KERNEL_CGROUP_FILES]={0755,0644,0644,0444,0644,0644,0444,
-    0644,0444,0444,0444,0444,0644,0644,0444,0644,0444,0644,0644,0644,0444};
+    0644,0444,0444,0444,0444,0644,0644,0444,0644,0444,0644,0644,0644,0444,0644};
 static struct kernel_cgroup root_group={.refs=1,.id=1,.linked=1};
 struct cgroup_namespace {
     struct kernel_namespace base;
@@ -221,6 +222,7 @@ static void enable_controller(struct kernel_cgroup *g,unsigned bit,
     } else {
         __atomic_store_n(&g->memory_limit,UINT64_MAX,__ATOMIC_RELAXED);
         g->memory_min=g->memory_low=0;
+        g->oom_group=false;
         g->swap_limit=UINT64_MAX;
     }
     __atomic_store_n(controller_inode(g,bit),next_id++,__ATOMIC_RELEASE);
@@ -379,6 +381,7 @@ static int open_inode(struct kernel_vfs_mount *m,const char *path,uint64_t id,ui
             n->inode=id;n->backend_data=kernel_cgroup_get(g);n->mode=g->stat[k].mode;n->uid=g->stat[k].uid;n->gid=g->stat[k].gid;
             if(k){
                 if(modes[k]&0222)n->generated_control=KERNEL_VFS_CONTROL_WRITE;
+                if(k==CG_MEMORY_MAX)n->generated_control|=KERNEL_VFS_CONTROL_SYSTEM;
                 if(k!=CG_PROCS && k!=CG_THREADS)n->generated_control|=KERNEL_VFS_CONTROL_READ;
                 n->max_size=UINT64_MAX;}
             cn->next=g->nodes;g->nodes=cn;
@@ -658,7 +661,8 @@ static const char *decimal(uint64_t number,const char *prefix,char buffer[32])
 }
 static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *offset,char *bytes,size_t size,size_t *count)
 {
-    const struct kernel_namespace *ns=context;
+    const struct kernel_cgroup_control *open=context;
+    const struct kernel_namespace *ns=open?open->ns:NULL;
     struct kernel_cgroup *g=n->backend_data;unsigned k=kind(n->inode);*count=0;
     if(write) {
         if(!size)return 0;
@@ -692,17 +696,27 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
             int error=cpu_configuration(g,k,bytes+begin,end-begin);
             if(error)return error;
             kernel_cgroup_cpu_changed_locked();
+        }else if(k==CG_MEMORY_OOM_GROUP) {
+            if(end-begin!=1 || (bytes[begin]!='0' && bytes[begin]!='1'))return -KERNEL_EINVAL;
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            if(!node_live(n,g))return -KERNEL_ENODEV;
+            g->oom_group=bytes[begin]=='1';
         }else if(k==CG_MEMORY_MAX || k==CG_MEMORY_MIN || k==CG_MEMORY_LOW || k==CG_MEMORY_SWAP_MAX) {
             uint64_t max;
             int error=memory_limit_value(bytes+begin,end-begin,&max);
             if(error)return error;
-            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-            if(!node_live(n,g))return -KERNEL_ENODEV;
-            ++kernel_memory_revision;
-            if(k==CG_MEMORY_MIN)g->memory_min=max;
-            else if(k==CG_MEMORY_LOW)g->memory_low=max;
-            else if(k==CG_MEMORY_SWAP_MAX)g->swap_limit=max;
-            else __atomic_store_n(&g->memory_limit,max,__ATOMIC_RELEASE);
+            {
+                KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+                if(!node_live(n,g))return -KERNEL_ENODEV;
+                ++kernel_memory_revision;
+                if(k==CG_MEMORY_MIN)g->memory_min=max;
+                else if(k==CG_MEMORY_LOW)g->memory_low=max;
+                else if(k==CG_MEMORY_SWAP_MAX)g->swap_limit=max;
+                else __atomic_store_n(&g->memory_limit,max,__ATOMIC_RELEASE);
+            }
+            if(k==CG_MEMORY_MAX && !(open && (open->flags&KERNEL_FILES_O_NONBLOCK)) &&
+               cgroup_resident_pages(g)>max)
+                kernel_cgroup_enforce_max(g);
         }else if(k==CG_TYPE){return end-begin==8&&!memcmp(bytes+begin,"threaded",8)?-KERNEL_EOPNOTSUPP:-KERNEL_EINVAL;}
         else return -KERNEL_EACCES;
         *count=size;*offset+=size;return 0;
@@ -736,6 +750,7 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
             for(unsigned i=0;i<CG_MEM_COUNT;i++)
                 stats[i]=__atomic_load_n(&g->memory_pages[i],__ATOMIC_RELAXED);
             break;
+        case CG_MEMORY_OOM_GROUP:value=g->oom_group;break;
         case CG_MEMORY_EVENTS:
             for(unsigned i=0;i<CG_EVENT_COUNT;i++)
                 stats[i]=__atomic_load_n(&g->memory_events[i],__ATOMIC_RELAXED);
@@ -754,6 +769,7 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
     if(k==CG_MEMORY_STAT || k==CG_MEMORY_EVENTS) {
         static const char *const event_keys[CG_EVENT_COUNT]={
             [CG_EVENT_LOW]="low ", [CG_EVENT_MAX]="max ", [CG_EVENT_OOM]="oom ", [CG_EVENT_KILL]="oom_kill ",
+            [CG_EVENT_GROUP_KILL]="oom_group_kill ",
         };
         static const char *const keys[CG_MEM_COUNT]={
             [CG_MEM_ANON]="anon ", [CG_MEM_CACHE]="file ", [CG_MEM_SHMEM]="shmem ",

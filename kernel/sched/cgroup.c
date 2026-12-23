@@ -3,7 +3,11 @@
 #include <kernel/credentials.h>
 #include <kernel/errno.h>
 #include <kernel/task.h>
+#include <kernel/signal.h>
+#include <kernel/irq.h>
+#include <kernel/heap.h>
 #include <kernel/time.h>
+#include <kernel/tick.h>
 #include <kernel/memory_cgroup.h>
 
 static struct kernel_cgroup *membership(const struct kernel_task *task)
@@ -165,9 +169,11 @@ static int charge_pages(struct physical_page_allocator *allocator,const uint64_t
             if(!owner || !owner->parent)return 0;
             limit=reserve_memory_locked(owner,pages,count,type);
             if(!limit)break;
-            if(stalled)return -KERNEL_ENOMEM;
+            if(stalled || pages>limit->memory_limit) {
+                if(!explicit_owner)kernel_task_current()->oom_denied=1;
+                return -KERNEL_ENOMEM;
+            }
             kernel_cgroup_memory_event(limit,CG_EVENT_MAX);
-            if(pages>limit->memory_limit)return -KERNEL_ENOMEM;
             kernel_cgroup_get(limit);
         }
         /* Reclaim can sleep. A concurrent migration or limit update requires
@@ -382,7 +388,132 @@ static struct kernel_task *representative(struct kernel_task *task, int threads)
     return 0;
 }
 
-#include <kernel/heap.h>
+/* Wait for MM release, not waitpid(): a parent may be the allocating task
+ * and cannot reap its child while blocked inside the fault. */
+static struct kernel_wait_queue oom_progress=KERNEL_WAIT_QUEUE_STATIC_INITIALIZER;
+static uint64_t oom_generation;
+
+void kernel_cgroup_oom_done(struct kernel_task *task)
+{
+    KERNEL_IRQ_SCOPE(irq);
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        task->oom_reaping=0;
+        __atomic_fetch_add(&oom_generation,1,__ATOMIC_RELEASE);
+    }
+    if(kernel_wait_queue_wake_all(&oom_progress))__builtin_trap();
+}
+
+static struct kernel_task *oom_member(struct kernel_task *leader,struct kernel_cgroup *scope)
+{
+    if(leader!=leader->group_leader || leader==scheduler.init_task ||
+       leader->group_exiting || leader->group_execing)return NULL;
+    struct kernel_task *t=representative(leader,0);
+    if(!t || !t->limits || t->limits->oom_score_adj==-1000 || t->vfork_child ||
+       t->terminate_requested || t->mm.state!=KERNEL_MM_LIVE ||
+       !kernel_cgroup_memory_contains(scope,t->cgroup))return NULL;
+    return t;
+}
+
+static int oom_select_locked(struct kernel_cgroup *scope,uint64_t limit)
+{
+    struct kernel_task *victim=NULL;
+    int64_t highest=INT64_MIN;
+    for(struct kernel_task *p=scheduler.all_tasks;p;p=p->all_next) {
+        if(p->oom_reaping && kernel_cgroup_memory_contains(scope,p->cgroup))return 1;
+        struct kernel_task *t=oom_member(p,scope);
+        if(!t)continue;
+        int64_t score=(int64_t)kernel_mm_oom_pages(&t->mm)+
+            (int64_t)t->limits->oom_score_adj*(int64_t)(limit/1000);
+        if(score>highest) { highest=score;victim=t; }
+    }
+    kernel_cgroup_memory_event(scope,CG_EVENT_OOM);
+    if(!victim)return 0;
+    struct kernel_cgroup *unit=NULL;
+    for(struct kernel_cgroup *g=victim->cgroup;g;g=g->parent) {
+        if(g->oom_group)unit=g;
+        if(g==scope)break;
+    }
+    if(unit)kernel_cgroup_memory_event(unit,CG_EVENT_GROUP_KILL);
+    for(struct kernel_task *p=scheduler.all_tasks;p;p=p->all_next) {
+        struct kernel_task *t=oom_member(p,scope);
+        if(!t)continue;
+        if(t->mm.record!=victim->mm.record &&
+           (!unit || !kernel_cgroup_memory_contains(unit,t->cgroup)))continue;
+        kernel_cgroup_memory_event(t->cgroup,CG_EVENT_KILL);
+        process_oom_kill_locked(p);
+    }
+    return 1;
+}
+
+static int over_limit(struct kernel_cgroup *g,uint64_t used,uint64_t max,int fault)
+{
+    return g->linked && g->memory_inode && (fault?used>=max:used>max);
+}
+
+/* Re-read the limit after each blocking operation. Another writer may
+ * relax memory.max while the previous writer is waiting for writeback. */
+static int relieve(struct kernel_cgroup *scope,int fault)
+{
+    struct kernel_task *current=kernel_task_current();
+    for(;;) {
+        uint64_t needed;
+        if(current->terminate_requested)return 0;
+        if(!fault && kernel_signal_has_pending(current))return 0;
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            uint64_t used=cgroup_resident_pages(scope),max=scope->memory_limit;
+            if(!over_limit(scope,used,max,fault) ||
+               (fault && !kernel_cgroup_memory_contains(scope,current->cgroup)))return 1;
+            needed=used-max+fault;
+        }
+        if(kernel_page_cache_reclaim_group(scope->heap->page_allocator,scope,needed))continue;
+        KERNEL_IRQ_SCOPE(irq);
+        uint64_t generation,deadline=0;
+        int pending;
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            uint64_t used=cgroup_resident_pages(scope),max=scope->memory_limit;
+            if(!over_limit(scope,used,max,fault) ||
+               (fault && !kernel_cgroup_memory_contains(scope,current->cgroup)))return 1;
+            if(current->terminate_requested)return 0;
+            generation=__atomic_load_n(&oom_generation,__ATOMIC_RELAXED);
+            pending=oom_select_locked(scope,max);
+            if(current->terminate_requested || (!pending && !fault))return 0;
+        }
+        /* A fault in an exempt task cannot be resolved by killing that
+         * task. Back off for a tick while waiting for a limit or usage change. */
+        if(!pending && kernel_time_deadline_from_monotonic(
+               kernel_time_monotonic_ns()+UINT64_C(1000000000)/KERNEL_TICKS_PER_SECOND,&deadline))return 1;
+        enum kernel_wait_wake_reason reason;
+        if(KERNEL_WAIT_RECHECK(&oom_progress,deadline,fault?KERNEL_WAIT_KILLABLE:KERNEL_WAIT_INTERRUPTIBLE,
+                &reason,__atomic_load_n(&oom_generation,__ATOMIC_ACQUIRE)==generation))
+            __builtin_trap();
+        if(reason==KERNEL_WAIT_SIGNALLED)return 0;
+    }
+}
+
+void kernel_cgroup_enforce_max(struct kernel_cgroup *scope)
+{
+    (void)relieve(scope,0);
+}
+
+int kernel_cgroup_fault_pressure(struct kernel_task *task)
+{
+    struct kernel_cgroup *scope;
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        for(scope=memory_group(task);scope && scope->parent;scope=scope->parent) {
+            if(scope->memory_inode && cgroup_resident_pages(scope)>=scope->memory_limit)break;
+        }
+        if(!scope || !scope->parent)return 1;
+        kernel_cgroup_get(scope);
+    }
+    int retry=relieve(scope,1);
+    kernel_cgroup_put(scope);
+    return retry;
+}
+
 #include <string.h>
 int kernel_cgroup_members_snapshot(struct kernel_cgroup *group, int threads,
     struct kernel_heap *heap, char **buffer, size_t *length)
