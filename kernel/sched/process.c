@@ -1803,7 +1803,11 @@ static enum kernel_scheduler_status wait_for_child(struct kernel_task *parent,
         if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
         if (finished != KERNEL_SCHEDULER_STATUS_OK) return finished;
         if (reason == KERNEL_WAIT_SIGNALLED) {
-            *linux_result = -KERNEL_ERESTARTSYS;
+            /* 子进程的退出信号本身就能唤醒父进程。先领取已经可见的
+             * 子进程事件，只有仍需阻塞时才交给信号返回路径决定重启。 */
+            status = select_wait_child(parent, which, target, options, child, event, &matching);
+            if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
+            *linux_result = *child ? 0 : matching ? -KERNEL_ERESTARTSYS : -KERNEL_ECHILD;
             return KERNEL_SCHEDULER_STATUS_OK;
         }
     }
