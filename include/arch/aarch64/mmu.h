@@ -78,6 +78,7 @@ enum { ARCH_MMU_FORK_PRIVATE, ARCH_MMU_FORK_SHARED, ARCH_MMU_FORK_SKIP };
 struct arch_mmu_user_space {
     struct physical_page_allocator *allocator;
     uint64_t root_address;
+    uint32_t table_pages;
     uint32_t leaf_pages;
     uint32_t protected_pages;
     uint32_t peak_resident_pages;

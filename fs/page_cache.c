@@ -9599,7 +9599,9 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
                         addresses[count]=entry->physical_address;
                         candidates[count++]=entry;
                     }
-                    unsigned mask=physical_page_exclusive_mask(cache->allocator,addresses,count);
+                    /* As in DONTNEED, the cache index excludes new borrowers
+                     * until retirement. Sample the owned base pages in one pass. */
+                    unsigned mask=physical_page_owned_exclusive_mask(cache->allocator,addresses,count);
                     for (unsigned i=0;mask;i++,mask>>=1) {
                         if (!(mask&1U)) continue;
                         struct kernel_page_cache_entry *entry=candidates[i];
