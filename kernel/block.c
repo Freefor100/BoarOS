@@ -148,6 +148,7 @@ static void prepare_locked(struct kernel_block_device *device)
     if (!device->io_initialized) {
         kernel_rwlock_init(&device->phase_barrier, 50, (uintptr_t)device);
         kernel_rwlock_init(&device->transfer_lock, 51, (uintptr_t)device);
+        device->drain_done = (struct kernel_wait_queue)KERNEL_WAIT_QUEUE_STATIC_INITIALIZER;
         device->soft_block_size = device->logical_block_size;
         device->io_initialized = 1;
     }
