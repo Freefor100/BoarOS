@@ -129,6 +129,7 @@
 #define PROC_SME_DEFAULT_INODE (PROC_KEY_USERS_INODE + 1U)
 #define PROC_CONFIG_INODE (PROC_SME_DEFAULT_INODE + 1U)
 #define PROC_SWAPS_INODE (PROC_CONFIG_INODE + 1U)
+#define PROC_MIN_FREE_INODE (PROC_SWAPS_INODE + 1U)
 #include <kernel/swap.h>
 
 static int proc_ipv4_tag_value(uint64_t inode)
@@ -794,9 +795,10 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
     if (parent==PROC_VM_INODE) {
         if (length==12U && !memcmp(name,"nr_hugepages",12U)) *inode=PROC_NR_HUGEPAGES_INODE;
         else if (length==11U && !memcmp(name,"drop_caches",11U)) *inode=PROC_DROP_CACHES_INODE;
+        else if (length==15U && !memcmp(name,"min_free_kbytes",15U)) *inode=PROC_MIN_FREE_INODE;
         else if (length==18U && !memcmp(name,"vfs_cache_pressure",18U)) *inode=PROC_CACHE_PRESSURE_INODE;
         else return -KERNEL_ENOENT;
-        *mode=KERNEL_VFS_S_IFREG|(*inode==PROC_DROP_CACHES_INODE ? 0200U : 0644U);
+        *mode=KERNEL_VFS_S_IFREG|(*inode==PROC_DROP_CACHES_INODE ? 0200U : *inode==PROC_MIN_FREE_INODE?0444U:0644U);
         return 0;
     }
     if (parent == PROC_KEYS_INODE) {
@@ -1109,7 +1111,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
          inode != PROC_STAT_INODE && inode != PROC_DISKSTATS_INODE &&
          inode != PROC_VERSION_INODE && inode != PROC_TAINTED_INODE &&
          inode != PROC_KPAGEFLAGS_INODE &&
-         inode != PROC_DROP_CACHES_INODE && inode != PROC_CACHE_PRESSURE_INODE && inode != PROC_FILESYSTEMS_INODE &&
+         inode != PROC_DROP_CACHES_INODE && inode != PROC_CACHE_PRESSURE_INODE && inode != PROC_MIN_FREE_INODE && inode != PROC_FILESYSTEMS_INODE &&
          inode != PROC_UPTIME_INODE && inode != PROC_SELF_INODE && inode != PROC_THREAD_SELF_INODE &&
          inode != PROC_MOUNTS_INODE && inode != PROC_SYS_INODE &&
          inode != PROC_FS_INODE && inode != PROC_AIO_NR_INODE && inode != PROC_AIO_MAX_NR_INODE &&
@@ -1175,7 +1177,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           inode == PROC_STAT_INODE || inode == PROC_DISKSTATS_INODE ||
           inode == PROC_VERSION_INODE || inode == PROC_TAINTED_INODE ||
           inode == PROC_KPAGEFLAGS_INODE || inode == PROC_UPTIME_INODE ||
-          inode == PROC_DROP_CACHES_INODE || inode == PROC_CACHE_PRESSURE_INODE || inode == PROC_FILESYSTEMS_INODE ||
+          inode == PROC_DROP_CACHES_INODE || inode == PROC_CACHE_PRESSURE_INODE || inode == PROC_MIN_FREE_INODE || inode == PROC_FILESYSTEMS_INODE ||
           inode == PROC_AIO_NR_INODE || inode == PROC_AIO_MAX_NR_INODE ||
           inode == PROC_LEASE_BREAK_TIME_INODE || inode == PROC_PIPE_MAX_SIZE_INODE ||
           inode == PROC_PID_MAX_INODE || inode == PROC_NR_HUGEPAGES_INODE || inode == PROC_SYSVIPC_SHM_INODE ||
@@ -1209,7 +1211,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
                               proc_abi_control(inode) ||
                               proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_net_control_value(inode))
         ? KERNEL_VFS_CONTROL_READ | KERNEL_VFS_CONTROL_WRITE : 0;
-    if (inode==PROC_AIO_NR_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ;
+    if (inode==PROC_AIO_NR_INODE || inode==PROC_MIN_FREE_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ;
     if (proc_user_map_kind(proc_inode_kind(inode)))
         node->generated_control=KERNEL_VFS_CONTROL_READ|KERNEL_VFS_CONTROL_WRITE;
     if (inode==PROC_TAINTED_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ|KERNEL_VFS_CONTROL_WRITE;
@@ -1272,7 +1274,7 @@ static int proc_permission(struct kernel_vfs_node *node,const struct kernel_cred
     }
     if (node->inode == PROC_HOSTNAME_INODE || node->inode == PROC_DOMAINNAME_INODE ||
         node->inode == PROC_NR_HUGEPAGES_INODE || node->inode == PROC_AIO_MAX_NR_INODE ||
-        node->inode == PROC_AIO_NR_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
+        node->inode == PROC_AIO_NR_INODE || node->inode==PROC_MIN_FREE_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
         node->inode == PROC_LEASE_BREAK_TIME_INODE || node->inode == PROC_PIPE_MAX_SIZE_INODE ||
         node->inode == PROC_DROP_CACHES_INODE || node->inode == PROC_TAINTED_INODE ||
         proc_abi_control(node->inode) ||
@@ -1286,7 +1288,7 @@ static int proc_permission(struct kernel_vfs_node *node,const struct kernel_cred
             unsigned shift=cred->euid==0 || kernel_credentials_capable(cred,KERNEL_CAP_NET_ADMIN) ? 6U : 0U;
             return mask & ~(node->mode>>shift) & 7U ? -KERNEL_EACCES : 0;
         }
-        unsigned granted = cred->euid == 0 && node->inode != PROC_AIO_NR_INODE ? 6U : 4U;
+        unsigned granted = cred->euid == 0 && node->inode != PROC_AIO_NR_INODE && node->inode!=PROC_MIN_FREE_INODE ? 6U : 4U;
         return mask & ~granted & 7U ? -KERNEL_EACCES : 0;
     }
     if(node->inode>=(UINT64_C(1)<<30U) &&
@@ -1427,9 +1429,9 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
         static const char *const fs[] = {".","..","aio-nr","aio-max-nr","lease-break-time","pipe-max-size"};
         static const uint64_t fs_ids[] = {PROC_FS_INODE,PROC_SYS_INODE,PROC_AIO_NR_INODE,PROC_AIO_MAX_NR_INODE,
             PROC_LEASE_BREAK_TIME_INODE,PROC_PIPE_MAX_SIZE_INODE};
-        static const char *const vm[] = {".","..","nr_hugepages","drop_caches","vfs_cache_pressure"};
+        static const char *const vm[] = {".","..","nr_hugepages","drop_caches","vfs_cache_pressure","min_free_kbytes"};
         static const uint64_t vm_ids[] = {PROC_VM_INODE,PROC_SYS_INODE,PROC_NR_HUGEPAGES_INODE,
-            PROC_DROP_CACHES_INODE,PROC_CACHE_PRESSURE_INODE};
+            PROC_DROP_CACHES_INODE,PROC_CACHE_PRESSURE_INODE,PROC_MIN_FREE_INODE};
         const char *const *entries=directory==PROC_SYS_INODE?sys:directory==PROC_FS_INODE?fs:vm;
         const uint64_t *ids=directory==PROC_SYS_INODE?sys_ids:directory==PROC_FS_INODE?fs_ids:vm_ids;
         const size_t entry_count=directory==PROC_SYS_INODE?sizeof(sys)/sizeof(sys[0]):
@@ -2231,6 +2233,8 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
             value = kernel_vfs_lease_break_time();
         else if (node->inode == PROC_PIPE_MAX_SIZE_INODE)
             value = kernel_pipe_max_size();
+        else if (node->inode == PROC_MIN_FREE_INODE)
+            value = physical_page_min_free(node->instance->heap->page_allocator)*(BOAROS_PAGE_SIZE/1024);
         else if (node->inode == PROC_CACHE_PRESSURE_INODE)
             value = kernel_vfs_cache_pressure();
         else if (proc_is_key_quota(node->inode))
@@ -3573,12 +3577,12 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
         node->inode != PROC_UPTIME_INODE &&
         node->inode != PROC_PID_MAX_INODE) return -KERNEL_EINVAL;
     char *data = 0;
-    enum kernel_heap_status status = kernel_heap_allocate(heap, 1024U,
-                                                           (void **)&data);
+    enum kernel_heap_status status = kernel_heap_allocate(heap,
+        node->inode==PROC_SWAPS_INODE?KERNEL_SWAP_REPORT_BYTES:1024U,(void **)&data);
     if (status != KERNEL_HEAP_STATUS_OK)
         return status == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     size_t used = 0U;
-    if(node->inode==PROC_SWAPS_INODE)used=kernel_swap_report(data,1024);
+    if(node->inode==PROC_SWAPS_INODE)used=kernel_swap_report(data,KERNEL_SWAP_REPORT_BYTES);
     else if (node->inode==PROC_VERSION_INODE) {
         struct kernel_utsname name;
         kernel_uts_snapshot(kernel_uts_initial(),&name);
@@ -3612,10 +3616,10 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
         const char *names[] = {"MemTotal:       ", "MemFree:        ",
             "MemAvailable:   ", "Buffers:        ", "Cached:         ",
             "Shmem:          ", "Dirty:          ", "Writeback:      ",
-            "SReclaimable:   ", "SwapTotal:      ", "SwapFree:       "};
+            "SReclaimable:   ", "SwapTotal:      ", "SwapFree:       ", "SwapCached:     "};
         uint64_t bytes[] = {memory.total, memory.free, memory.available,
             memory.buffers, memory.cached, memory.shared, memory.dirty,
-            memory.writeback, 0, 0, 0};
+            memory.writeback, 0, 0, 0, 0};
         if(kernel_swap_active())kernel_swap_totals(&bytes[9],&bytes[10]);
         for (unsigned i = 0; i < sizeof(bytes) / sizeof(bytes[0]); i++)
             used += append_kib(data + used, names[i], bytes[i]);

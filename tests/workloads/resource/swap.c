@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <sys/syscall.h>
@@ -52,6 +54,44 @@ static void child_ok(pid_t pid)
 {
     int status;CHECK(waitpid(pid,&status,0)==pid);if(status)printf("child status %x\n",status);CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
 }
+static void file_area(void)
+{
+    const char *path="/swap-test";
+    unsigned char *header=calloc(1,page);
+    CHECK(header);
+    *(uint32_t *)(header+1024)=1;
+    *(uint32_t *)(header+1028)=63;
+    memcpy(header+page-10,"SWAPSPACE2",10);
+    int fd=open(path,O_CREAT|O_RDWR|O_EXCL,0600);
+    CHECK(fd>=0 && write(fd,header,page)==(ssize_t)page && !ftruncate(fd,64*page));
+    CHECK(!close(fd));
+    CHECK(syscall(SYS_swapon,path,0)==-1 && errno==EINVAL);
+    fd=open(path,O_RDWR);
+    CHECK(fd>=0 && lseek(fd,page,SEEK_SET)==(off_t)page);
+    for(unsigned i=1;i<64;i++)CHECK(write(fd,header,page)==(ssize_t)page);
+    int block=0;
+    CHECK(!ioctl(fd,FIBMAP,&block) && block>0);
+    block=-1;
+    CHECK(ioctl(fd,FIBMAP,&block)==-1 && errno==EINVAL);
+    CHECK(syscall(SYS_swapon,path,0)==-1 && errno==EBUSY);
+    CHECK(!close(fd) && !link(path,"/swap-link"));
+    CHECK(!syscall(SYS_swapon,path,0x8009));
+    CHECK(syscall(SYS_swapon,"/swap-link",0)==-1 && errno==EBUSY);
+    CHECK(open(path,O_WRONLY)==-1 && errno==ETXTBSY);
+    CHECK(truncate(path,0)==-1);
+    CHECK(unlink(path)==-1 && errno==EPERM);
+    CHECK(rename(path,"/swap-renamed")==-1);
+    unsigned char *p=allocate(80*page);
+    CHECK(!madvise(p,80*page,MADV_PAGEOUT) && used()==80*page);
+    CHECK((entry(p)&31)==1 && (entry(p+63*page)&31)==0);
+    CHECK(!syscall(SYS_swapoff,"/swap-link") && used()==17*page);
+    verify(p,80*page);
+    CHECK(!munmap(p,80*page) && !used());
+    CHECK(!truncate(path,0) && !unlink(path) && !unlink("/swap-link"));
+    free(header);
+    puts("SWAP file pin, holes, aliases, priority and spill passed");
+}
+
 int main(int argc,char **argv)
 {
     if(argc!=2 || strcmp(argv[1],"guest-test"))return 2;
@@ -75,6 +115,7 @@ int main(int argc,char **argv)
     char report[512]={0};int fd=open("/proc/swaps",O_RDONLY);
     CHECK(fd>=0 && read(fd,report,sizeof(report)-1)>0 && strstr(report,dev));close(fd);
     puts("SWAP activated");
+    file_area();
     size_t len=32*page;
     unsigned char *p=allocate(len);
     CHECK(!madvise(p,len,MADV_PAGEOUT));

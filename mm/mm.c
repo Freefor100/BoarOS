@@ -1,9 +1,12 @@
 #include <kernel/memory_cgroup.h>
 #include <kernel/swap.h>
+#include <kernel/bitops.h>
 #include <kernel/block.h>
 #if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
 #pragma weak kernel_block_read_at
 #pragma weak kernel_block_write_at
+#pragma weak kernel_block_write_batch
+#pragma weak kernel_block_read_batch
 #endif
 #include <kernel/aio.h>
 #include <kernel/vdso.h>
@@ -190,7 +193,7 @@ struct kernel_mm_record {
     uint64_t futex_id;
     struct swap_slot *swapped;
     uint32_t swap_count;
-    uint64_t swap_cursor;
+    uint64_t swap_cursor,swap_next;
     uint32_t references;
     uint32_t users;
     uint32_t record_references; /* MM owner and weak pagemap/userfaultfd handles. */
@@ -9336,7 +9339,7 @@ static __attribute__((noinline)) int allocate_anonymous_write_window(
     struct physical_page_allocator *allocator, struct anonymous_fault_window *window,
     uint64_t *replacement)
 {
-    if (physical_page_available(allocator) <= physical_page_total(allocator) / 128 + 64)
+    if (physical_page_available(allocator) <= physical_page_min_free(allocator))
         return 0;
     unsigned count = 0;
     for (unsigned bits = window->mask; bits; bits &= bits-1) ++count;
@@ -10630,7 +10633,7 @@ static enum kernel_mm_status dispatch_fault(struct mm_operation *operation, uint
         struct swap_slot *s=swap_find(operation->record,address);
         if(s) {
             if(operation->shared)return KERNEL_MM_STATUS_CONFLICT;
-            enum kernel_mm_status status=swap_restore(operation->record,s);
+            enum kernel_mm_status status=swap_restore(operation->record,s,1);
             if(status)return status;
             if(!force && !operation->fault_pin)return KERNEL_MM_STATUS_OK;
         }

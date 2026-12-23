@@ -1145,6 +1145,33 @@ static int dir_entry(struct kernel_vfs_file *file, uint64_t pos, uint64_t *next,
         *type = (i->mode & KERNEL_VFS_S_IFMT) >> 12; return 1;
     }
 }
+static int fat_bmap(struct kernel_vfs_node *node,uint32_t index,uint64_t *block)
+{
+    struct fat_mount *m=fm(node->instance);
+    KERNEL_LOCK_SCOPE(g); kernel_mutex_lock(&m->metadata,&g);
+    uint64_t disk;
+    size_t length;
+    int error=chain_fragment(m,fi(node),(uint64_t)index*m->sector_size,m->sector_size,&disk,&length);
+    if(!error)*block=disk/m->sector_size;
+    return error;
+}
+
+static int fat_swap_map(struct kernel_vfs_node *node,uint64_t *offsets,uint32_t pages)
+{
+    struct fat_mount *m=fm(node->instance);
+    for(unsigned i=0;i<pages;) {
+        uint64_t disk;
+        size_t length;
+        KERNEL_LOCK_SCOPE(g); kernel_mutex_lock(&m->metadata,&g);
+        int error=chain_fragment(m,fi(node),(uint64_t)i*BOAROS_PAGE_SIZE,
+            (size_t)(pages-i)*BOAROS_PAGE_SIZE,&disk,&length);
+        if(error)return error;
+        if(length%BOAROS_PAGE_SIZE || !length)return -KERNEL_EINVAL;
+        for(size_t j=0;j<length;j+=BOAROS_PAGE_SIZE)offsets[i++]=disk+j;
+    }
+    return 0;
+}
+
 static size_t direct_alignment(struct kernel_vfs_node *node)
 { return fm(node->instance)->sector_size; }
 static uint64_t direct_write_limit(struct kernel_vfs_node *node)
@@ -1589,6 +1616,7 @@ static const struct kernel_vfs_backend fat_ops = {
     .error = fat_error, .root = root, .lookup = lookup, .entry_name = entry_name, .open = open_inode, .close_node = close_node,
     .create = create, .mkdir = mkdir_inode, .mknod = mknod_inode, .unlink = unlink_file, .rmdir = rmdir_inode,
     .rename = rename_inode, .release_unlinked = release_unlinked, .dir_entry = dir_entry,
+    .bmap=fat_bmap, .swap_map=fat_swap_map,
     .direct_alignment=direct_alignment, .direct_write_limit=direct_write_limit,
     .pread = pread_inode, .reserve_write = reserve_write, .finish_reservation = finish_reservation,
     .writeback = writeback, .truncate = truncate_inode, .block_device = block_device,

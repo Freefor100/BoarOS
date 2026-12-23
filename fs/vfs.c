@@ -16,6 +16,7 @@
 #include <kernel/io_context.h>
 #include <kernel/irq.h>
 #include <kernel/errno.h>
+#include <kernel/swap.h>
 #include <kernel/process_acct.h>
 #include <kernel/namespace.h>
 #include <kernel/procfs.h>
@@ -613,7 +614,7 @@ static int directory_mutation_allowed(struct kernel_vfs_path *parent,struct kern
     if (result || !target) return result;
     const struct kernel_credentials *cred=kernel_credentials_current();
     struct kernel_vfs_node *node=target->file.private_data;
-    if ((kernel_vfs_node_attributes(dir)&KERNEL_VFS_INODE_APPEND) ||
+    if (node->swap_active || (kernel_vfs_node_attributes(dir)&KERNEL_VFS_INODE_APPEND) ||
         (kernel_vfs_node_attributes(node)&KERNEL_VFS_INODE_PROTECTED)) return -KERNEL_EPERM;
     uint32_t parent_mode=dir->mode,parent_uid=dir->uid,target_uid=node->uid;
     struct kernel_vfs_stat stat;
@@ -5974,7 +5975,7 @@ static int file_enroll_writer(struct kernel_vfs_file *file, struct kernel_vfs_no
     if (node->instance != 0 && kernel_vfs_mount_is_readonly(file->mount)) {
         return -KERNEL_EROFS;
     }
-    if (node->exec_users > 0U) {
+    if (node->swap_active || node->exec_users > 0U) {
         return -KERNEL_ETXTBSY;
     }
     if (file->write_lease == 0U) {
@@ -6008,6 +6009,91 @@ int kernel_vfs_file_acquire_write(struct kernel_vfs_file *file)
     KERNEL_LOCK_SCOPE(node_guard);
     kernel_vfs_node_lock(node, &node_guard, 1);
     return file_enroll_writer(file, node);
+}
+
+int kernel_vfs_bmap(struct kernel_vfs_file *file,int32_t *block)
+{
+    struct kernel_vfs_node *node=kernel_vfs_file_node(file);
+    uint32_t index=*block;
+    *block=0;
+    if(!node || !node->instance || !node->instance->ops->bmap)return -KERNEL_EINVAL;
+    uint64_t physical=0;
+    uint64_t offset=(uint64_t)index*node->instance->writeback_block_size;
+    int error=kernel_page_cache_writeback_range(node->instance->page_cache,node,
+        offset,offset+node->instance->writeback_block_size);
+    if(error)return error;
+    KERNEL_LOCK_SCOPE(io);
+    kernel_vfs_node_lock(node,&io,0);
+    if((uint64_t)index*node->instance->writeback_block_size>=node->size)return 0;
+    error=node->instance->ops->bmap(node,index,&physical);
+    if(error)return error;
+    if(physical>INT32_MAX)return -KERNEL_ERANGE;
+    *block=physical;
+    return 0;
+}
+
+void *kernel_vfs_swap_identity(struct kernel_vfs_path *path)
+{return path->file.private_data;}
+
+/* The retained writer pins the mount and prevents a read-only remount.
+ * Reject existing writers before freezing the layout: even an old writable
+ * mapping can otherwise overwrite a slot after the page table is revoked. */
+int kernel_vfs_swap_pin(struct kernel_vfs_path *path,struct kernel_vfs_file *file,
+                        struct kernel_block_device **device,uint64_t **map)
+{
+    struct kernel_vfs_node *node=path->file.private_data;
+    const struct kernel_vfs_backend *ops=node->instance->ops;
+    if(!ops->swap_map || !ops->block_device)return -KERNEL_EINVAL;
+    int error=kernel_vfs_path_permission(path,KERNEL_VFS_MAY_READ|KERNEL_VFS_MAY_WRITE);
+    if(error)return error;
+    error=kernel_vfs_path_open(path,file);
+    if(error)return error;
+    error=kernel_vfs_file_acquire_write(file);
+    if(error==-KERNEL_ETXTBSY)error=-KERNEL_EBUSY;
+    if(!error) {
+        KERNEL_LOCK_SCOPE(operation);
+        kernel_vfs_file_write_lock(file,&operation);
+        KERNEL_LOCK_SCOPE(io);
+        kernel_vfs_node_lock(node,&io,1);
+        if(node->write_openers!=1 || node->unlinked || node->swap_active ||
+           node->shared_write_bytes || kernel_file_mapping_has_mappings(node))error=-KERNEL_EBUSY;
+        else if(node->size<2*BOAROS_PAGE_SIZE || node->size/BOAROS_PAGE_SIZE>UINT32_MAX)
+            error=-KERNEL_EINVAL;
+        else {
+            file->size=node->size;
+            node->swap_active=true;
+        }
+    }
+    if(error) {
+        kernel_vfs_close(file);
+        return error;
+    }
+    uint64_t observed=0;
+    error=kernel_vfs_sync(file,0,&observed);
+    uint32_t pages=file->size/BOAROS_PAGE_SIZE;
+    if(!error && kernel_heap_allocate(node->instance->heap,(size_t)pages*sizeof(**map),(void **)map))
+        error=-KERNEL_ENOMEM;
+    if(!error) {
+        KERNEL_LOCK_SCOPE(io);
+        kernel_vfs_node_lock(node,&io,1);
+        kernel_page_cache_invalidate_range(node->instance->page_cache,node,0,UINT64_MAX);
+        error=ops->swap_map(node,*map,pages);
+        if(error)kernel_heap_release(node->instance->heap,*map);
+        else *device=ops->block_device(node->instance);
+    }
+    if(error)kernel_vfs_swap_unpin(file);
+    return error;
+}
+
+void kernel_vfs_swap_unpin(struct kernel_vfs_file *file)
+{
+    struct kernel_vfs_node *node=file->private_data;
+    {
+        KERNEL_LOCK_SCOPE(io);
+        kernel_vfs_node_lock(node,&io,1);
+        node->swap_active=false;
+    }
+    kernel_vfs_close(file);
 }
 
 /* Kernel-side writes can operate on a borrowed read handle rather than an
@@ -6882,7 +6968,7 @@ static int fallocate_borrowing(struct kernel_vfs_file *file, unsigned mode,
     if ((node->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR) return -KERNEL_EISDIR;
     if ((node->mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG) return -KERNEL_ENODEV;
     if (!node->instance || kernel_vfs_mount_is_readonly(file->mount)) return -KERNEL_EROFS;
-    if (node->exec_users) return -KERNEL_ETXTBSY;
+    if (node->swap_active || node->exec_users) return -KERNEL_ETXTBSY;
     uint32_t denied=(mode & ~KERNEL_VFS_FALLOC_KEEP_SIZE) ? KERNEL_VFS_INODE_PROTECTED : KERNEL_VFS_INODE_IMMUTABLE;
     if (kernel_vfs_node_attributes(node)&denied) return -KERNEL_EPERM;
     if (!node->instance->ops->fallocate || (zero && !node->instance->ops->fallocate_zero_range))
@@ -7001,7 +7087,7 @@ static int ftruncate_borrowing(struct kernel_vfs_file *file,
     if (node->instance->ops->copy_up) {
         if ((file->mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFREG) return -KERNEL_EINVAL;
         if (kernel_vfs_mount_is_readonly(file->mount)) return -KERNEL_EROFS;
-        if (node->exec_users) return -KERNEL_ETXTBSY;
+        if (node->swap_active || node->exec_users) return -KERNEL_ETXTBSY;
         if (kernel_vfs_node_attributes(node)&KERNEL_VFS_INODE_PROTECTED) return -KERNEL_EPERM;
         result=node->instance->ops->copy_up(file);
         if (result) return result;
@@ -7019,7 +7105,7 @@ static int ftruncate_borrowing(struct kernel_vfs_file *file,
     if (node->instance == 0 || kernel_vfs_mount_is_readonly(file->mount)) {
         return -KERNEL_EROFS;
     }
-    if (node->exec_users > 0U) {
+    if (node->swap_active || node->exec_users > 0U) {
         return -KERNEL_ETXTBSY;
     }
 

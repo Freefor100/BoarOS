@@ -238,9 +238,9 @@ while [ ! -s "$1" ]; do sleep 0.01; done
             'fallocate06': 'scratch-device-busy-after-timeout',
             'fanotify05': 'evaluation-time-budget-low-score',
             'mcast-pktfld02.sh': 'evaluation-time-budget-low-score',
-            'swapon01': 'kernel-no-swapfile',
-            'swapon02': 'kernel-no-swapfile',
-            'swapon03': 'kernel-no-swapfile',
+            'swapon01': 'evaluation-swap-cleanup',
+            'swapon02': 'evaluation-swap-cleanup',
+            'swapon03': 'evaluation-swap-cleanup',
         }
         for libc in ('glibc', 'musl'):
             for name, reason in cases.items():

@@ -536,17 +536,20 @@ static __attribute__((noinline)) int swap_control(struct kernel_mm *mm,
     if(!error) {
         KERNEL_FS_PATHS(paths,fs);
         error=kernel_vfs_path_resolve(paths.cwd,paths.root,name,1,&path);
+        if(!error && enable)error=kernel_vfs_path_string(path,paths.root,name,KERNEL_FS_PATH_MAX);
     }
     struct kernel_vfs_stat stat;
     if(!error)error=kernel_vfs_path_stat(path,&stat);
-    if(!error && (stat.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFBLK)
-        error=enable && (stat.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG?-KERNEL_EOPNOTSUPP:-KERNEL_EINVAL;
-    if(!error && path->file.mount->nodev)error=-KERNEL_EACCES;
-    if(!error) {
+    if(!error && (stat.mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG) {
+        if(enable && stat.size<2*BOAROS_PAGE_SIZE)error=-KERNEL_EINVAL;
+        else error=kernel_swap_control(fs->heap,NULL,path,name,flags,enable);
+    } else if(!error && (stat.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFBLK)error=-KERNEL_EINVAL;
+    else if(!error && path->file.mount->nodev)error=-KERNEL_EACCES;
+    else if(!error) {
         struct kernel_block_device *device=kernel_block_get(stat.rdev);
         if(!device)error=-KERNEL_ENODEV;
         else {
-            error=kernel_swap_control(fs->heap,device,name,flags,enable);
+            error=kernel_swap_control(fs->heap,device,NULL,name,flags,enable);
             kernel_block_put(device);
         }
     }

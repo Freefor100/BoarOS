@@ -190,7 +190,7 @@ static enum kernel_syscall_status syscall_handle_sysinfo(struct kernel_task *cal
     info.freeram = memory.free;
     info.sharedram = memory.shared;
     info.bufferram = memory.buffers;
-    kernel_swap_totals(&info.totalswap,&info.freeswap);
+    if(kernel_swap_active())kernel_swap_totals(&info.totalswap,&info.freeswap);
     info.mem_unit = 1;
     size_t copied;
     enum kernel_uaccess_status access = kernel_copy_to_user(mm, address, &info, sizeof(info), &copied);

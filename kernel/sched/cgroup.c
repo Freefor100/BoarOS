@@ -394,16 +394,20 @@ static struct kernel_task *representative(struct kernel_task *task, int threads)
     return 0;
 }
 
-int kernel_cgroup_swap_reserve(struct kernel_cgroup *owner)
+unsigned kernel_cgroup_swap_reserve(struct kernel_cgroup *owner,unsigned count)
 {
     KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent) {
+        if(!g->memory_inode)continue;
+        uint64_t used=__atomic_load_n(&g->swap_pages,__ATOMIC_RELAXED);
+        if(used>=g->swap_limit)return 0;
+        if(count>g->swap_limit-used)count=g->swap_limit-used;
+    }
     for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
-        if(g->memory_inode && __atomic_load_n(&g->swap_pages,__ATOMIC_RELAXED)>=g->swap_limit)
-            return -KERNEL_ENOSPC;
-    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
-        __atomic_fetch_add(&g->swap_pages,1,__ATOMIC_RELAXED);
-    kernel_cgroup_get(owner);
-    return 0;
+        __atomic_fetch_add(&g->swap_pages,count,__ATOMIC_RELAXED);
+    if(owner->parent && __atomic_fetch_add(&owner->refs,count,__ATOMIC_RELAXED)>UINT32_MAX-count)
+        __builtin_trap();
+    return count;
 }
 
 void kernel_cgroup_swap_release(struct kernel_cgroup *owner)
@@ -413,7 +417,7 @@ void kernel_cgroup_swap_release(struct kernel_cgroup *owner)
     kernel_cgroup_memory_release(owner,0,CG_MEM_ANON);
 }
 
-int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_allocator *a,uint64_t page)
+int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_allocator *a,uint64_t page,unsigned window)
 {
     /* An ordinary fault retries after dropping the MM writer. Only the
      * outer pressure path may reclaim or block on another address space. */
@@ -423,11 +427,12 @@ int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_
         if(!owner->parent)return 0;
         struct kernel_cgroup *limit=reserve_memory_locked(owner,1,1,CG_MEM_ANON);
         if(limit) {
+            if(!window)return -KERNEL_ENOMEM;
             struct kernel_task *current=kernel_task_current();
             kernel_cgroup_memory_event(limit,CG_EVENT_MAX);
             if(!current->arch.user_mode || !kernel_cgroup_memory_contains(limit,current->cgroup))
                 return -KERNEL_EBUSY;
-            current->oom_denied=1;
+            current->oom_denied=window;
             return -KERNEL_ENOMEM;
         }
     }
@@ -574,7 +579,12 @@ static int relieve(struct kernel_cgroup *scope,int fault)
             needed=used-max+fault;
         }
         if(kernel_page_cache_reclaim_group(scope->heap->page_allocator,scope,needed))continue;
-        if(kernel_swap_active() && kernel_swap_reclaim(scope,needed))continue;
+        if(kernel_swap_active()) {
+            /* Only a sequential swap fault requests headroom for the next
+             * cluster. One successful page still suffices for retry. */
+            if(fault && current->oom_denied>needed)needed=current->oom_denied;
+            if(kernel_swap_reclaim(scope,needed))continue;
+        }
         KERNEL_IRQ_SCOPE(irq);
         uint64_t generation,deadline=0;
         int pending;
