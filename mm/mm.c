@@ -7856,7 +7856,7 @@ enum kernel_mm_status kernel_mm_vma_lookup(const struct kernel_mm *mm,
 static enum kernel_mm_status charge_and_map_private_page(struct physical_page_allocator *allocator,
     uint64_t *address, void **pointer)
 {
-    if (kernel_memory_charge_pages(allocator,address,1,0)) {
+    if (kernel_memory_charge_pages(allocator,address,1,0,CG_MEM_ANON)) {
         physical_page_release(allocator,*address);
         *address=KERNEL_MM_NO_PAGE;
         return KERNEL_MM_STATUS_NO_MEMORY;
@@ -9307,7 +9307,7 @@ static __attribute__((noinline)) int allocate_anonymous_write_window(
     unsigned count = 0;
     for (unsigned bits = window->mask; bits; bits &= bits-1) ++count;
     unsigned prepared = physical_page_allocate_batch(allocator, window->pages, count);
-    if (prepared != count || kernel_memory_charge_pages(allocator,window->pages,prepared,0)) {
+    if (prepared != count || kernel_memory_charge_pages(allocator,window->pages,prepared,0,CG_MEM_ANON)) {
         physical_page_release_batch(allocator, window->pages, prepared);
         return 0;
     }
@@ -10435,7 +10435,7 @@ static int allocate_thp_candidate(struct kernel_mm_record *record,unsigned missi
 {
     struct physical_page_allocator *allocator=record->space.allocator;
     if (physical_page_allocate_order_nosleep(allocator,ARCH_MMU_HUGE_ORDER,physical)) return 0;
-    if(kernel_memory_charge_pages(allocator,physical,1,ARCH_MMU_HUGE_ORDER)) {
+    if(kernel_memory_charge_pages(allocator,physical,1,ARCH_MMU_HUGE_ORDER,CG_MEM_ANON)) {
         physical_page_release_order(allocator,*physical,ARCH_MMU_HUGE_ORDER);
         return 0;
     }

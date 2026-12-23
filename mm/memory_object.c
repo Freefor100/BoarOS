@@ -265,7 +265,7 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
                    ? KERNEL_MEMORY_OBJECT_NO_MEMORY
                    : KERNEL_MEMORY_OBJECT_STATE;
     }
-    if (kernel_memory_charge_pages(object->allocator,&page->physical_address,1,0)) {
+    if (kernel_memory_charge_pages(object->allocator,&page->physical_address,1,0,CG_MEM_SHMEM)) {
         if (pin) physical_page_release(object->allocator,page->physical_address);
         physical_page_release(object->allocator,page->physical_address);
         release_page_record(object,page);

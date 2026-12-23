@@ -767,6 +767,8 @@ static void mark_head(struct physical_page_allocator *a, uint32_t page, unsigned
 }
 
 #define PAGE_STATE_CGROUP (1U<<14)
+#define PAGE_CHARGE_MASK 3U
+_Static_assert(CG_MEM_SHMEM<=PAGE_CHARGE_MASK,"charge class bits");
 
 static struct kernel_cgroup *page_cgroup_owner(const struct physical_page_metadata *m)
 {
@@ -782,7 +784,7 @@ static void set_cgroup_owner(struct physical_page_metadata *m,struct kernel_cgro
 }
 
 void physical_page_set_cgroup_owner(struct physical_page_allocator *allocator,
-    uint64_t address,struct kernel_cgroup *owner)
+    uint64_t address,struct kernel_cgroup *owner,enum kernel_memory_class type)
 {
     PAGE_METADATA_SCOPE(work,allocator);
     uint32_t index;
@@ -791,6 +793,7 @@ void physical_page_set_cgroup_owner(struct physical_page_allocator *allocator,
     if(m->state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || !m->reference_count ||
        (m->cache_state&PAGE_STATE_CGROUP))__builtin_trap();
     set_cgroup_owner(m,owner);
+    m->cache_state|=type;
 }
 
 /* The two link fields can hold a memory-cgroup owner on allocated heads. */
@@ -905,13 +908,21 @@ void physical_page_publish_cache_state(struct physical_page_allocator *allocator
     struct physical_page_metadata *page=&allocator->metadata[index];
     if (page->state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || page->order) __builtin_trap();
     uint16_t flags = (dirty ? PAGE_FLAG_DIRTY : 0) | (writeback ? PAGE_FLAG_WRITEBACK : 0);
+    uint16_t old=__atomic_load_n(&page->cache_state,__ATOMIC_RELAXED);
+    if (old & PAGE_STATE_CGROUP) {
+        struct kernel_cgroup *g=page_cgroup_owner(page);
+        if ((old^flags)&PAGE_FLAG_DIRTY)
+            kernel_cgroup_memory_adjust(g,CG_MEM_DIRTY,dirty?1:-1);
+        if ((old^flags)&PAGE_FLAG_WRITEBACK)
+            kernel_cgroup_memory_adjust(g,CG_MEM_WRITEBACK,writeback?1:-1);
+    }
 #if defined(BOAROS_ARCH_AARCH64)
     if (aarch64_mte_storage_active()) {
         replace_page_state_bits(page, PAGE_FLAG_DIRTY | PAGE_FLAG_WRITEBACK, flags);
         return;
     }
 #endif
-    __atomic_store_n(&page->cache_state, flags | (page->cache_state & PAGE_STATE_CGROUP), __ATOMIC_RELAXED);
+    __atomic_store_n(&page->cache_state, flags | (old & (PAGE_STATE_CGROUP | PAGE_CHARGE_MASK)), __ATOMIC_RELAXED);
 }
 
 unsigned physical_page_flags_snapshot(struct physical_page_allocator *allocator,
@@ -939,7 +950,7 @@ unsigned physical_page_flags_snapshot(struct physical_page_allocator *allocator,
         if (!owner_walk(allocator,root,index,&owner,NULL)) __builtin_trap();
         if (owner.state==BUDDY_ALLOCATED) {
             uint16_t flags = __atomic_load_n(&allocator->metadata[owner.first].cache_state, __ATOMIC_RELAXED) &
-                ~(PAGE_STATE_CGROUP | PAGE_STATE_MTE_MASK);
+                ~(PAGE_STATE_CGROUP | PAGE_CHARGE_MASK | PAGE_STATE_MTE_MASK);
             if (!owner.order && owner.first==index) output[i]=flags;
             else if (flags&PAGE_STATE_THP) output[i]=PAGE_FLAG_THP |
                 (owner.first==index ? PAGE_FLAG_COMPOUND_HEAD : PAGE_FLAG_COMPOUND_TAIL);
@@ -1540,9 +1551,11 @@ void physical_page_mark_thp(struct physical_page_allocator *a,uint64_t address)
     uint32_t index;
     if (!page_lookup_work(a,address,0,&index,&work) || !a->metadata[index].order ||
         a->metadata[index].state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD ||
-        (a->metadata[index].cache_state & ~(PAGE_STATE_CGROUP | PAGE_STATE_MTE_MASK)))
+        (a->metadata[index].cache_state & ~(PAGE_STATE_CGROUP | PAGE_CHARGE_MASK | PAGE_STATE_MTE_MASK)))
         __builtin_trap();
     a->metadata[index].cache_state|=PAGE_STATE_THP;
+    struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[index]);
+    if(charge)kernel_cgroup_memory_adjust(charge,CG_MEM_ANON_THP,order_page_count(a->metadata[index].order));
     __atomic_fetch_add(&a->transparent_huge_pages,order_page_count(a->metadata[index].order),__ATOMIC_RELAXED);
 }
 
@@ -1571,7 +1584,8 @@ void physical_page_split_thp(struct physical_page_allocator *a,uint64_t address,
             __builtin_trap();
         if (!offset) __atomic_fetch_sub(&a->transparent_huge_pages,pages,__ATOMIC_RELAXED);
         struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[index]);
-        uint16_t tag_state = a->metadata[index].cache_state & PAGE_STATE_MTE_MASK;
+        if(!offset && charge)kernel_cgroup_memory_adjust(charge,CG_MEM_ANON_THP,-(int64_t)pages);
+        uint16_t tag_state = a->metadata[index].cache_state & (PAGE_STATE_MTE_MASK | PAGE_CHARGE_MASK);
 #if defined(BOAROS_ARCH_AARCH64)
         if (tag_state & PAGE_STATE_MTE_PREPARING) __builtin_trap();
 #endif
@@ -1598,7 +1612,7 @@ void physical_page_split_thp(struct physical_page_allocator *a,uint64_t address,
             owner.order=next_order;
         }
         split_allocated_pages(a,owner.root,owner.node,index,owner.order,&work,charge,tag_state);
-        if(charge)kernel_cgroup_memory_release(charge,0);
+        if(charge)kernel_cgroup_memory_release(charge,0,CG_MEM_ANON);
     }
 }
 
@@ -1923,7 +1937,13 @@ static void physical_page_free_owner(struct physical_page_allocator *a,uint64_t 
         pages > a->total_pages - a->available_pages)
         physical_page_release_fatal(a, address, order, "available-count", address);
     struct kernel_cgroup *charge=page_cgroup_owner(&a->metadata[owner.first]);
-    if(charge)kernel_cgroup_memory_release(charge,pages);
+    if(charge) {
+        uint16_t state=a->metadata[owner.first].cache_state;
+        if(state&PAGE_STATE_THP)kernel_cgroup_memory_adjust(charge,CG_MEM_ANON_THP,-(int64_t)pages);
+        if(state&PAGE_FLAG_DIRTY)kernel_cgroup_memory_adjust(charge,CG_MEM_DIRTY,-1);
+        if(state&PAGE_FLAG_WRITEBACK)kernel_cgroup_memory_adjust(charge,CG_MEM_WRITEBACK,-1);
+        kernel_cgroup_memory_release(charge,pages,state&PAGE_CHARGE_MASK);
+    }
     /* A parent that merges again never becomes a free-list head. Clear
      * children on the way up and publish the final free node once. */
     uint32_t original=owner.first;
