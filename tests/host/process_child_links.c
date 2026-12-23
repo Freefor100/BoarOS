@@ -102,6 +102,7 @@ static void orphan_classification(void)
 
 static struct kernel_task parent, children[65], adoptive;
 static struct kernel_task *stop_on_prepare;
+static struct kernel_task *exit_on_park;
 static unsigned wait_prepares, wait_parks, wait_finishes;
 
 enum kernel_scheduler_status validate_current(void)
@@ -121,6 +122,7 @@ enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *to
 {
     assert(token->task == &parent && token->generation == wait_prepares);
     wait_parks++;
+    if (exit_on_park) exit_on_park->state = KERNEL_THREAD_STATE_ZOMBIE;
     *reason = KERNEL_WAIT_SIGNALLED;
     return KERNEL_SCHEDULER_STATUS_OK;
 }
@@ -203,7 +205,8 @@ static void blocking_child_selection(void)
         &selected, &event, &result));
     assert(!selected && !event && result == -KERNEL_ERESTARTSYS);
     assert(wait_prepares == 1 && wait_parks == 1 && wait_finishes == 1);
-    assert(child_domain_acquires == 5);
+    /* The signal wake requires a second scan before reporting interruption. */
+    assert(child_domain_acquires == 10);
 
     stop_on_prepare = last;
     child_domain_acquires = 0;
@@ -220,7 +223,28 @@ static void blocking_child_selection(void)
         &selected, &event, &result));
     assert(!selected && !event && !result);
     assert(wait_prepares == 2 && wait_parks == 1 && wait_finishes == 2);
-    puts("PASS blocking wide waits scan once after registration and observe a concurrent stop");
+    puts("PASS blocking wide waits distinguish an unrelated signal from a concurrent stop");
+}
+
+static void child_exit_signal_wait(void)
+{
+    setup_wait_children();
+    struct kernel_task *last = &children[64], *selected;
+    struct kernel_pid id = {.registry=&scheduler.identities, .references=1};
+    int64_t result;
+    uint32_t event;
+    kernel_pid_attach(&last->identities[KERNEL_PID_TID], &id, KERNEL_PID_TID, last);
+    last->exit_signal = SIGUSR2;
+    exit_on_park = last;
+    assert(!wait_for_child(&parent, LINUX_P_PID, &id, LINUX_WEXITED | LINUX___WALL,
+        &selected, &event, &result));
+    assert(!result && selected == last && event == 1 && last->reaping);
+    assert(last->storage_borrows == 1 && wait_prepares == wait_finishes);
+    last->reaping = 0;
+    scheduler_task_put(last);
+    exit_on_park = NULL;
+    kernel_pid_detach(&last->identities[KERNEL_PID_TID]);
+    puts("PASS wait claims a child that became a zombie during signal wakeup");
 }
 
 static void broken_edit(unsigned which)
@@ -379,6 +403,7 @@ int main(void)
     wait_view_selection();
     exact_child_selection();
     blocking_child_selection();
+    child_exit_signal_wait();
     setup();
     child_remove_locked(&parent, &children[32]);
     assert(children[31].next_sibling == &children[33] && children[33].previous_sibling == &children[31]);
