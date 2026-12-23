@@ -53,6 +53,19 @@ static void pids(struct kernel_vfs_mount *m,uint64_t root,uint64_t dir,struct ke
     open_id(m,child_id,&child_dir);
     struct kernel_cgroup *child=((struct kernel_vfs_node *)child_dir.private_data)->backend_data;
     {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);kernel_cgroup_task_add_locked(child);}
+    assert(!write_file(&root_control,"+memory"));
+    text(m,dir,"memory.min","0\n");
+    text(m,dir,"memory.low","0\n");
+    text(m,dir,"memory.swap.max","max\n");
+    open_id(m,find(m,dir,"memory.low",NULL),&limit);
+    assert(!write_file(&limit,"8M"));
+    assert(write_file(&limit,"-1")==-KERNEL_EINVAL);
+    text(m,dir,"memory.low","8388608\n");
+    assert(!write_file(&limit,"max"));
+    text(m,dir,"memory.low","max\n");
+    close_file(&limit);
+    assert(!write_file(&root_control,"-memory"));
+    absent(m,dir,"memory.min");
     assert(!write_file(&root_control,"+pids"));
     text(m,dir,"pids.current","1\n");text(m,dir,"pids.peak","1\n");text(m,dir,"pids.max","max\n");
     assert(!write_file(&control,"+pids"));

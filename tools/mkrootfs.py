@@ -12,9 +12,9 @@ import tempfile
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 PACKAGES = {
-    "riscv64": "busybox-static-1.37.0-r30.apk",
-    "loongarch64": "busybox-static-1.37.0-r30.apk",
-    "aarch64": "busybox-static-1.37.0-r31.apk",
+    "riscv64": "busybox-static-1.37.0-r34.apk",
+    "loongarch64": "busybox-static-1.37.0-r34.apk",
+    "aarch64": "busybox-static-1.37.0-r34.apk",
 }
 
 
@@ -40,7 +40,7 @@ def build_image(arch, output, dynamic_musl_loader=None):
             raise ValueError(f"package checksum mismatch: {url}")
 
         root = work / "root"
-        for directory in ("bin", "dev", "etc", "proc"):
+        for directory in ("bin", "dev", "etc", "proc", "sys"):
             (root / directory).mkdir(parents=True)
         init = root / "init"
         # APK v2 concatenates tar streams for the signature, metadata and files.
@@ -57,9 +57,11 @@ def build_image(arch, output, dynamic_musl_loader=None):
             loader.chmod(0o755)
             (lib / "libc.musl-aarch64.so.1").symlink_to(loader.name)
         (root / "bin/busybox").symlink_to("../init")
-        for applet in ("sh", "cat", "ls", "uname", "mount", "umount", "ps", "poweroff"):
+        for applet in ("sh", "cat", "ls", "uname", "mount", "umount", "ps", "zcat", "poweroff"):
             (root / "bin" / applet).symlink_to("busybox")
         (root / "etc/inittab").write_text(
+            "::sysinit:/bin/mount -t devtmpfs devtmpfs /dev\n"
+            "::sysinit:/bin/mount -t sysfs sysfs /sys\n"
             "::sysinit:/bin/mount -t proc proc /proc\n"
             "ttyS0::askfirst:-/bin/sh\n"
         )
@@ -70,10 +72,6 @@ def build_image(arch, output, dynamic_musl_loader=None):
         subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096",
                         "-O", "^metadata_csum,^64bit,^orphan_file",
                         "-d", root, image], check=True)
-        subprocess.run(["debugfs", "-w", "-f", "-", image], check=True, text=True,
-                       input="cd /dev\nmknod console c 5 1\nmknod null c 1 3\n"
-                             "mknod tty c 5 0\nmknod ttyS0 c 4 64\n",
-                       stdout=subprocess.DEVNULL)
 
         # Publish a complete disk without replacing one created concurrently.
         try:

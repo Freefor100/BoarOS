@@ -11,7 +11,7 @@ struct kernel_credentials;
 struct kernel_open_file_description;
 struct kernel_namespace;
 struct cgroup_node;
-#define KERNEL_CGROUP_FILES 17U
+#define KERNEL_CGROUP_FILES 21U
 enum { CGROUP_PIDS=1U, CGROUP_CPU=2U, CGROUP_MEMORY=4U };
 /* Topology, attributes, node aliases and membership are synchronized with
  * kernel_wait_domain; get is
@@ -32,7 +32,10 @@ struct kernel_cgroup {
     uint64_t cpu_vruntime[BOAROS_MAX_CPUS],cpu_child_clock[BOAROS_MAX_CPUS];
     uint32_t cpu_weight;
     uint64_t memory_pages[CG_MEM_COUNT],memory_limit;
-    struct kernel_cgroup *retired_next;
+    uint64_t memory_min,memory_low,swap_limit;
+    uint64_t memory_events[CG_EVENT_COUNT];
+    uint64_t protection_epoch,effective_min,effective_low,low_scan,low_floor;
+    struct kernel_cgroup *retired_next,*scan_child;
     struct kernel_vfs_stat stat[KERNEL_CGROUP_FILES];
     char name[256];
 };
@@ -71,6 +74,7 @@ int kernel_cgroup_file(const struct kernel_vfs_file *);
 int kernel_cgroup_shutdown(struct kernel_heap *);
 int kernel_cgroup_mount(struct kernel_heap *,uint64_t,struct kernel_vfs_mount **);
 extern unsigned kernel_cgroup_active_mask;
+extern uint64_t kernel_memory_revision;
 void kernel_cgroup_cpu_changed_locked(void);
 bool kernel_cgroup_memory_pending(void);
 void kernel_cgroup_memory_drain(void);

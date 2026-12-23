@@ -3251,6 +3251,16 @@ static __attribute__((noreturn)) void finish_user_exit(
         kernel_cpu_current()->current->arch.user_mode != 1U) {
         switch_to_fatal_idle(KERNEL_SCHEDULER_STATUS_INVALID_STATE);
     }
+    if (reason == KERNEL_THREAD_EXIT_RESOURCE && status == KERNEL_THREAD_RESOURCE_NO_MEMORY) {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        struct kernel_cgroup *owner=kernel_cpu_current()->current->cgroup;
+        kernel_cgroup_memory_event(owner,CG_EVENT_KILL);
+        for(struct kernel_cgroup *g=owner;g && g->parent;g=g->parent)
+            if(g->memory_inode && cgroup_resident_pages(g)>=g->memory_limit) {
+                kernel_cgroup_memory_event(g,CG_EVENT_OOM);
+                break;
+            }
+    }
     if (reason == KERNEL_THREAD_EXIT_SIGNAL && detail) {
         detail = process_core_dump(kernel_cpu_current()->current, (unsigned)status);
         completion.detail = detail;

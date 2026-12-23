@@ -285,6 +285,9 @@ struct kernel_page_cache_record {
 #endif
     struct kernel_page_cache_entry *reclaim_cursor;
     uint64_t reclaim_generation;
+    struct kernel_memory_sweep protection;
+    bool sweep_dirty;
+    bool reclaim_writeback; /* Selected under group->walk. */
     struct cache_shadow_table *shadows;
     uint32_t mounts;
 #if BOAROS_PAGE_CACHE_DIRTY_AGE
@@ -1745,6 +1748,8 @@ static void group_snapshot(void *context, struct kernel_memory_statistics *out)
 
 
 
+static uint64_t reclaim_clean_pages(struct kernel_page_cache *,uint64_t,int,struct kernel_cgroup *,int);
+
 static uint64_t group_reclaim(void *context, uint64_t target)
 {
     struct page_cache_group *g=context;
@@ -1764,6 +1769,14 @@ static uint64_t group_reclaim(void *context, uint64_t target)
         released+=kernel_page_cache_reclaim(r->owner,target-released);
         r=r->next?r->next:g->head;
     } while (released<target && r!=first);
+    /* Global pressure must exhaust unprotected pages across mounts before
+     * taking a protected page from the first mount. */
+    if (released<target && kernel_memory_control_active()) {
+        do {
+            released+=reclaim_clean_pages(r->owner,target-released,1,NULL,1);
+            r=r->next?r->next:g->head;
+        } while (released<target && r!=first);
+    }
     g->cursor=r;
     return released;
 }
@@ -9523,9 +9536,11 @@ void kernel_page_cache_dontneed(struct kernel_page_cache *cache,struct kernel_vf
 }
 
 static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t target_pages,
-    int second_chance)
+    int second_chance,struct kernel_cgroup *scope,int fallback)
 {
     struct kernel_page_cache_record *r=cache->record;
+    struct kernel_memory_scan scan={.root=scope,.target=target_pages,.fallback=fallback};
+    int controlled=scope || (second_chance && kernel_memory_control_active());
     uint64_t released=0,scanned=0,limit;
 #if BOAROS_MAX_CPUS > 1
     const unsigned window_limit = 32;
@@ -9551,8 +9566,17 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
         unsigned selected=0;
         {
             CACHE_READ_SCOPE(guard, cache, true);
-            if (!r->reclaim_cursor) r->reclaim_cursor=r->lru_tail;
+            if (!r->reclaim_cursor) {
+                /* Dirty pages join the clean LRU only after writeback.
+                 * Include them in the same protection snapshot. */
+                if (!r->sweep_dirty) r->protection.id=0;
+                r->sweep_dirty=false;
+                r->reclaim_cursor=r->lru_tail;
+            }
+            if (controlled && r->dirty_pages) r->sweep_dirty=true;
             unsigned window=0;
+            struct kernel_cgroup *last=NULL;
+            uint64_t allowance=0;
             while (r->reclaim_cursor && released+selected<target_pages && scanned<limit &&
                    window<window_limit && selected<PHYSICAL_PAGE_REFERENCE_BATCH_MAX) {
                 struct kernel_vfs_node *node=r->reclaim_cursor->node;
@@ -9585,6 +9609,19 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
                             continue;
                         }
 #endif
+                        if (controlled) {
+                            struct kernel_cgroup *owner=physical_page_charge_owner(cache->allocator,entry->physical_address);
+                            if (!owner && scope) continue;
+                            if (owner && last!=owner) {
+                                last=owner;
+                                allowance=kernel_cgroup_reclaim_budget(owner,&r->protection,&scan);
+                                allowance=allowance>selected?allowance-selected:0;
+                            }
+                            if (owner) {
+                                if (!allowance) continue;
+                                --allowance;
+                            }
+                        }
                         retire_index_entry(entry);
                         retired[selected++]=entry;
                     }
@@ -9616,6 +9653,80 @@ static uint64_t reclaim_clean_pages(struct kernel_page_cache *cache,uint64_t tar
     return released;
 }
 
+static void wait_pressure_round(struct page_cache_group *,uint64_t,uint64_t,int);
+
+/* Ask the owning workers to launder dirty cache pages before falling back
+ * to memory.low. Never sleep behind a filesystem lock needed by a worker. */
+static void reclaim_writeback(struct page_cache_group *g,struct kernel_cgroup *scope)
+{
+    struct kernel_io_context *io=kernel_io_context_current();
+    if(io->background_reclaim || io->backend_depth || io->cache_writes ||
+       io->user_pins || !kernel_scheduler_can_sleep())return;
+    for(struct kernel_lock_guard *held=io->locks;held;held=held->previous)
+        if(held->lock->rank>=40)return;
+    uint64_t round;
+    {
+        KERNEL_LOCK_SCOPE(walk);
+        kernel_mutex_lock(&g->walk,&walk);
+        for(struct kernel_page_cache_record *r=g->head;r;r=r->next) {
+            CACHE_SCOPE(cache_guard,r->owner);
+            r->reclaim_writeback=false;
+            for(struct kernel_page_cache_dirty *d=r->dirty_head;d;d=d->queue_next) {
+                flush_staged_dirty(d);
+                struct kernel_page_cache_entry *e;
+                RB_FOREACH(e,kernel_page_cache_dirty_tree,&d->tree) {
+                    struct kernel_cgroup *owner=physical_page_charge_owner(g->allocator,e->physical_address);
+                    if(kernel_cgroup_memory_contains(scope,owner)) {
+                        r->reclaim_writeback=true;
+                        break;
+                    }
+                }
+                if(r->reclaim_writeback)break;
+            }
+        }
+        KERNEL_RAW_SCOPE(guard,&g->metadata);
+        if(!g->pending && !++g->round)__builtin_trap();
+        round=g->round;
+        for(struct kernel_page_cache_record *r=g->head;r;r=r->next) {
+            if(!r->reclaim_writeback || !r->started || r->stopping)continue;
+            if(!r->wait_round) {r->wait_round=round;g->pending++;}
+            __atomic_store_n(&r->force_writeback,1,__ATOMIC_RELEASE);
+            r->requested=1;cache_wake(&r->work);
+        }
+    }
+    wait_pressure_round(g,round,0,1);
+}
+
+uint64_t kernel_page_cache_reclaim_group(struct physical_page_allocator *allocator,
+    struct kernel_cgroup *scope,uint64_t target)
+{
+    struct kernel_io_context *io=kernel_io_context_current();
+    if (kernel_cpu_current()->raw_locks || kernel_cpu_current()->preempt_depth ||
+        io->reclaim_depth || (io->locks && io->locks->lock->rank>=41))return 0;
+    struct page_cache_group *group;
+    {
+        KERNEL_RAW_SCOPE(binding,&allocator->lock);
+        if (allocator->reclaim_hooks.reclaim!=group_reclaim)return 0;
+        group=allocator->reclaim_hooks.context;
+        group_retain(group);
+    }
+    uint64_t freed=0;
+    io->reclaim_depth++;
+    for(int pass=0;pass<3 && !freed;pass++) {
+        if(pass==1) {
+            if(!kernel_cgroup_has_dirty(scope))continue;
+            reclaim_writeback(group,scope);
+        }
+        KERNEL_LOCK_SCOPE(walk);
+        kernel_mutex_lock(&group->walk,&walk);
+        for(struct kernel_page_cache_record *r=group->head;r && freed<target;r=r->next)
+            freed+=reclaim_clean_pages(r->owner,target-freed,1,scope,pass==2);
+    }
+    io->reclaim_depth--;
+    group_put(group);
+    return freed;
+}
+
 uint64_t kernel_page_cache_reclaim(struct kernel_page_cache *cache,uint64_t target_pages)
 {
     if (!cache_live(cache) || !target_pages) return 0;
@@ -9623,7 +9734,7 @@ uint64_t kernel_page_cache_reclaim(struct kernel_page_cache *cache,uint64_t targ
     if (released>=target_pages) return released;
     struct kernel_lock_guard *held=kernel_io_context_current()->locks;
     if (held && held->lock->rank>=cache->record->metadata.lock.rank) return released;
-    released+=reclaim_clean_pages(cache,target_pages-released,1);
+    released+=reclaim_clean_pages(cache,target_pages-released,1,NULL,0);
     if (released<target_pages)
         released+=kernel_vfs_reclaim_clean(cache->allocator,target_pages-released);
     return released;
@@ -9631,7 +9742,7 @@ uint64_t kernel_page_cache_reclaim(struct kernel_page_cache *cache,uint64_t targ
 
 void kernel_page_cache_drop_clean(struct kernel_page_cache *cache)
 {
-    if (cache_live(cache)) (void)reclaim_clean_pages(cache,UINT64_MAX,0);
+    if (cache_live(cache)) (void)reclaim_clean_pages(cache,UINT64_MAX,0,NULL,0);
 }
 
 static uint64_t cache_low_watermark(const struct physical_page_allocator *allocator)
@@ -9751,11 +9862,16 @@ static void pressure_wait(void *context)
         }
         round=g->round;
     }
+    wait_pressure_round(g,round,progressed,0);
+}
+
+static void wait_pressure_round(struct page_cache_group *g,uint64_t round,uint64_t progressed,int all)
+{
     for (;;) {
         struct kernel_wait_token token={0};
         {
             KERNEL_RAW_SCOPE(guard,&g->metadata);
-            if (!g->pending || round!=g->round || progressed!=g->progressed) break;
+            if (!g->pending || round!=g->round || (!all && progressed!=g->progressed)) break;
             if (kernel_wait_prepare(&g->progress,0,0,&token)) __builtin_trap();
         }
         enum kernel_wait_wake_reason reason;
