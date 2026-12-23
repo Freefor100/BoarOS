@@ -11,7 +11,7 @@ enum kernel_memory_class {
 };
 struct kernel_cgroup;
 struct physical_page_allocator;
-enum kernel_memory_event { CG_EVENT_LOW, CG_EVENT_MAX, CG_EVENT_OOM, CG_EVENT_KILL, CG_EVENT_COUNT };
+enum kernel_memory_event { CG_EVENT_LOW, CG_EVENT_MAX, CG_EVENT_OOM, CG_EVENT_KILL, CG_EVENT_GROUP_KILL, CG_EVENT_COUNT };
 struct kernel_cgroup *physical_page_charge_owner(struct physical_page_allocator *,uint64_t);
 uint64_t kernel_page_cache_reclaim_group(struct physical_page_allocator *,struct kernel_cgroup *,uint64_t);
 int kernel_cgroup_memory_contains(struct kernel_cgroup *,struct kernel_cgroup *);

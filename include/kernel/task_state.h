@@ -242,6 +242,7 @@ struct kernel_task {
     uint32_t fork_no_exec;
     uint32_t session_leader;
     uint32_t group_stopped;
+    uint8_t oom_reaping,oom_denied;
     struct kernel_resource_limits *limits;
     uint64_t rttime_ticks, rttime_stamp;
     struct kernel_wait_queue group_wait_queue;

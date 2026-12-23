@@ -1713,8 +1713,10 @@ int kernel_open_file_control(const struct kernel_open_file_description *file, in
     uint64_t *offset, char *buffer, size_t size, size_t *count)
 {
     struct kernel_userns_file user_map = {file->proc_user_map,file->credentials};
+    struct kernel_cgroup_control cg={file->cgroup_namespace,
+        __atomic_load_n(&file->open_flags,__ATOMIC_RELAXED)};
     void *context=file->proc_user_map?(void *)&user_map:file->proc_shm_limits?
-        (void *)file->proc_shm_limits:(void *)file->cgroup_namespace;
+        (void *)file->proc_shm_limits:kernel_vfs_file_control_open_credentials(&file->file)?&cg:NULL;
     return kernel_vfs_file_control(&file->file, context, write, offset, buffer, size, count);
 }
 

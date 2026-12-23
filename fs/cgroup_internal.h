@@ -6,13 +6,18 @@
 #include <kernel/cpu.h>
 #include <kernel/cpu_config.h>
 #include <stdint.h>
+struct kernel_task;
 struct kernel_heap;
 struct kernel_credentials;
 struct kernel_open_file_description;
 struct kernel_namespace;
 struct cgroup_node;
-#define KERNEL_CGROUP_FILES 21U
+#define KERNEL_CGROUP_FILES 22U
 enum { CGROUP_PIDS=1U, CGROUP_CPU=2U, CGROUP_MEMORY=4U };
+struct kernel_cgroup_control {
+    const struct kernel_namespace *ns;
+    uint64_t flags;
+};
 /* Topology, attributes, node aliases and membership are synchronized with
  * kernel_wait_domain; get is
  * safe under that lock, final put must run outside it. NULL task membership
@@ -34,6 +39,7 @@ struct kernel_cgroup {
     uint64_t memory_pages[CG_MEM_COUNT],memory_limit;
     uint64_t memory_min,memory_low,swap_limit;
     uint64_t memory_events[CG_EVENT_COUNT];
+    bool oom_group;
     uint64_t protection_epoch,effective_min,effective_low,low_scan,low_floor;
     struct kernel_cgroup *retired_next,*scan_child;
     struct kernel_vfs_stat stat[KERNEL_CGROUP_FILES];
@@ -75,17 +81,20 @@ int kernel_cgroup_shutdown(struct kernel_heap *);
 int kernel_cgroup_mount(struct kernel_heap *,uint64_t,struct kernel_vfs_mount **);
 extern unsigned kernel_cgroup_active_mask;
 extern uint64_t kernel_memory_revision;
+void kernel_cgroup_enforce_max(struct kernel_cgroup *);
+int kernel_cgroup_fault_pressure(struct kernel_task *);
+void kernel_cgroup_oom_done(struct kernel_task *);
 void kernel_cgroup_cpu_changed_locked(void);
 bool kernel_cgroup_memory_pending(void);
 void kernel_cgroup_memory_drain(void);
 struct kernel_cpu;
-struct kernel_task;
 void kernel_cgroup_cpu_charge(struct kernel_task *,uint64_t);
 uint64_t kernel_cgroup_cpu_throttled(const struct kernel_task *,uint64_t);
 uint64_t kernel_cgroup_cpu_delay(const struct kernel_task *,uint64_t);
 int kernel_cgroup_cpu_compare(const struct kernel_task *,const struct kernel_task *,unsigned);
 void kernel_cgroup_cpu_pick(const struct kernel_task *,unsigned);
 #if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+#pragma weak kernel_cgroup_enforce_max
 #pragma weak kernel_cgroup_active_mask
 #pragma weak kernel_cgroup_cpu_changed_locked
 #endif

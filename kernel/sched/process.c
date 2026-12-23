@@ -367,6 +367,36 @@ static void terminate_group_members(struct kernel_task *leader, struct kernel_ta
     scheduler_group_cursor_end(&cursor);
 }
 
+static void begin_group_exit_locked(struct kernel_task *leader,
+    enum kernel_thread_exit_reason reason,uint64_t status,uint64_t detail)
+{
+    if (!leader->group_exiting) {
+        leader->group_exiting = 1;
+        process_pid_reaper_disable_locked(leader);
+        /* Exec may have adopted another TID since task construction.
+         * Commit the current group identity with its final exit result. */
+        leader->completion.tid = leader->tid;
+        leader->completion.tgid = leader->tid;
+        leader->completion.reason = reason;
+        leader->completion.status = status;
+        leader->completion.detail = detail;
+    }
+}
+
+/* Selection, group identity and the exit decision share wait_domain. */
+void process_oom_kill_locked(struct kernel_task *leader)
+{
+    begin_group_exit_locked(leader,KERNEL_THREAD_EXIT_SIGNAL,9,0);
+    struct kernel_task *member=leader;
+    do {
+        if(!member->proc_exiting && member->mm.state==KERNEL_MM_LIVE) {
+            member->oom_reaping=1;
+            request_thread_termination_locked(member);
+        }
+        member=member->group_next;
+    } while(member!=leader);
+}
+
 void process_group_request_exit(struct kernel_task *task,
     enum kernel_thread_exit_reason reason, uint64_t status, uint64_t detail)
 {
@@ -377,17 +407,7 @@ void process_group_request_exit(struct kernel_task *task,
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         leader = task->group_leader;
         if (!leader) __builtin_trap();
-        if (!leader->group_exiting) {
-            leader->group_exiting = 1;
-            process_pid_reaper_disable_locked(leader);
-            /* Exec may have adopted another TID since task construction.
-             * Commit the current group identity with its final exit result. */
-            leader->completion.tid = leader->tid;
-            leader->completion.tgid = leader->tid;
-            leader->completion.reason = reason;
-            leader->completion.status = status;
-            leader->completion.detail = detail;
-        }
+        begin_group_exit_locked(leader,reason,status,detail);
         single = leader->group_members == 1;
         if (single) {
             if (leader != task || leader->group_next != leader || leader->group_previous != leader) __builtin_trap();
@@ -457,7 +477,13 @@ enum kernel_mm_status kernel_scheduler_resolve_current_user_fault(
         cpu->active_mm_record != current->mm.record) {
         return KERNEL_MM_STATUS_STATE;
     }
-    return kernel_mm_resolve_owned_user_fault(&current->mm,current,virtual_address,access);
+    current->oom_denied=0;
+    enum kernel_mm_status result=kernel_mm_resolve_owned_user_fault(&current->mm,current,virtual_address,access);
+    /* Retry the faulting instruction after another group member has freed
+     * pages. No address-space gate or page borrow survives to this point. */
+    if (result==KERNEL_MM_STATUS_NO_MEMORY && current->oom_denied &&
+        kernel_cgroup_fault_pressure(current))return KERNEL_MM_STATUS_OK;
+    return result;
 }
 
 static enum kernel_scheduler_status validate_child_endpoints(
@@ -2410,6 +2436,7 @@ static enum kernel_scheduler_status cleanup_user_mm(struct kernel_task *thread)
     if (aarch64_gcs_release(thread)) return KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP;
 #endif
     mm_status = kernel_mm_release_for_task(&thread->mm,thread);
+    if (thread->oom_reaping && mm_status==KERNEL_MM_STATUS_OK)kernel_cgroup_oom_done(thread);
     if (mm_status == KERNEL_MM_STATUS_OK) return KERNEL_SCHEDULER_STATUS_OK;
     if (mm_status == KERNEL_MM_STATUS_PAGE_ACCESS) return KERNEL_SCHEDULER_STATUS_PAGE_ACCESS;
     if (mm_status == KERNEL_MM_STATUS_CLEANUP_REQUIRED) return KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP;
@@ -3251,15 +3278,10 @@ static __attribute__((noreturn)) void finish_user_exit(
         kernel_cpu_current()->current->arch.user_mode != 1U) {
         switch_to_fatal_idle(KERNEL_SCHEDULER_STATUS_INVALID_STATE);
     }
-    if (reason == KERNEL_THREAD_EXIT_RESOURCE && status == KERNEL_THREAD_RESOURCE_NO_MEMORY) {
+    if (reason==KERNEL_THREAD_EXIT_RESOURCE && status==KERNEL_THREAD_RESOURCE_NO_MEMORY &&
+        !kernel_cpu_current()->current->oom_reaping) {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-        struct kernel_cgroup *owner=kernel_cpu_current()->current->cgroup;
-        kernel_cgroup_memory_event(owner,CG_EVENT_KILL);
-        for(struct kernel_cgroup *g=owner;g && g->parent;g=g->parent)
-            if(g->memory_inode && cgroup_resident_pages(g)>=g->memory_limit) {
-                kernel_cgroup_memory_event(g,CG_EVENT_OOM);
-                break;
-            }
+        kernel_cgroup_memory_event(kernel_cpu_current()->current->cgroup,CG_EVENT_KILL);
     }
     if (reason == KERNEL_THREAD_EXIT_SIGNAL && detail) {
         detail = process_core_dump(kernel_cpu_current()->current, (unsigned)status);

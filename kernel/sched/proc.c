@@ -162,6 +162,31 @@ int kernel_proc_timerslack(kernel_pid_t pid, uint64_t identity,
     return 0;
 }
 
+int kernel_proc_oom_adjust(kernel_pid_t pid,uint64_t identity,int thread,int *value,int writing)
+{
+    int privileged=writing && kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_RESOURCE);
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    enum kernel_pid_role role=thread?KERNEL_PID_TID:KERNEL_PID_TGID;
+    struct kernel_task *t=process_find_identity(pid,role);
+    struct kernel_pid *id=t?process_identity(t,role):NULL;
+    if(!id || id->generation!=identity || !t->accounted || t->retirement || !t->limits)
+        return -KERNEL_ESRCH;
+    if(!writing) { *value=t->limits->oom_score_adj;return 0; }
+    if(!privileged && *value<t->limits->oom_score_adj_min)return -KERNEL_EACCES;
+    t->limits->oom_score_adj=*value;
+    if(privileged)t->limits->oom_score_adj_min=*value;
+    /* CLONE_VM also permits distinct thread groups to share the same MM.
+     * A vfork child only borrows that MM until exec or exit. */
+    if(!t->vfork_child && !t->proc_exiting && t->mm.state==KERNEL_MM_LIVE)
+        for(struct kernel_task *p=scheduler.all_tasks;p;p=p->all_next) {
+            if(!p->limits || p->limits==t->limits || p->vfork_child || p->proc_exiting ||
+               p->mm.state!=KERNEL_MM_LIVE || p->mm.record!=t->mm.record)continue;
+            p->limits->oom_score_adj=*value;
+            if(privileged)p->limits->oom_score_adj_min=*value;
+        }
+    return 0;
+}
+
 /* Identity and MM publication/release share wait_domain. The mask accessors
  * are nonblocking atomics; no task or MM pointer survives this scope. */
 int kernel_proc_coredump_filter(kernel_pid_t pid, uint64_t identity, int thread,

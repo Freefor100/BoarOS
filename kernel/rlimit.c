@@ -17,6 +17,8 @@ struct kernel_resource_limits *kernel_resource_limits_create(struct kernel_heap 
     if(source){
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         memcpy(limits->values,source->values,sizeof(limits->values));
+        limits->oom_score_adj=source->oom_score_adj;
+        limits->oom_score_adj_min=source->oom_score_adj_min;
     }else{
         for(unsigned i=0;i<KERNEL_RLIMIT_COUNT;i++)
             limits->values[i]=(struct kernel_rlimit64){KERNEL_RLIM_INFINITY,KERNEL_RLIM_INFINITY};

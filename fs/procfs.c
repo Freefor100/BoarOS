@@ -292,6 +292,8 @@ static const struct proc_root_entry {
 #define PROC_PID_GID_MAP_KIND 34U
 #define PROC_PID_SETGROUPS_KIND 35U
 #define PROC_PID_CGROUP_NS_KIND 36U
+#define PROC_PID_OOM_ADJ_KIND 37U
+#define PROC_OOM_ADJ_BITS 0x318U
 #define PROC_CGROUP_NS_BITS 0x20eU
 #define PROC_USER_NS_BITS 0x20cU
 #define PROC_UID_MAP_BITS 0x312U
@@ -450,6 +452,8 @@ static uint64_t proc_pid_inode(kernel_pid_t pid, uint64_t identity,
         return proc_pid_inode_fd(pid, identity, PROC_PID_MOUNTS_KIND, PROC_PAGEMAP_BITS);
     if (kind == PROC_PID_TIMERSLACK_KIND)
         return proc_pid_inode_fd(pid, identity, PROC_PID_MOUNTS_KIND, PROC_TIMERSLACK_BITS);
+    if (kind == PROC_PID_OOM_ADJ_KIND)
+        return proc_pid_inode_fd(pid,identity,PROC_PID_MOUNTS_KIND,PROC_OOM_ADJ_BITS);
     if (kind == PROC_PID_FILTER_KIND)
         return proc_pid_inode_fd(pid, identity, PROC_PID_MOUNTS_KIND,
             PROC_FILTER_BITS);
@@ -479,7 +483,7 @@ static uint64_t proc_thread_resource_inode(kernel_pid_t pid, uint64_t identity,
                                             uint8_t kind, uint16_t fd)
 {
     if (kind == PROC_PID_NS_DIR_KIND || proc_namespace_type(kind) || proc_user_map_kind(kind) ||
-        kind == PROC_PID_MOUNTINFO_KIND || kind == PROC_PID_IO_KIND || kind == PROC_PID_PAGEMAP_KIND)
+        kind == PROC_PID_OOM_ADJ_KIND || kind == PROC_PID_MOUNTINFO_KIND || kind == PROC_PID_IO_KIND || kind == PROC_PID_PAGEMAP_KIND)
         return proc_pid_inode(pid,identity,kind)|(UINT64_C(1)<<16U);
     if (kind == PROC_PID_FD_LINK_KIND || kind == PROC_PID_FDINFO_KIND)
         return proc_pid_inode_fd(pid, identity,
@@ -518,6 +522,7 @@ static uint8_t proc_inode_kind(uint64_t inode)
         if(encoded==PROC_SETGROUPS_BITS)return PROC_PID_SETGROUPS_KIND;
         if(encoded==PROC_MOUNTINFO_BITS)return PROC_PID_MOUNTINFO_KIND;
         if(encoded==PROC_TIMERSLACK_BITS)return PROC_PID_TIMERSLACK_KIND;
+        if(encoded==PROC_OOM_ADJ_BITS)return PROC_PID_OOM_ADJ_KIND;
         if(encoded==PROC_FILTER_BITS)return PROC_PID_FILTER_KIND;
         if(encoded==PROC_IO_BITS)return PROC_PID_IO_KIND;
         if(encoded==PROC_PAGEMAP_BITS)return PROC_PID_PAGEMAP_KIND;
@@ -547,7 +552,7 @@ static uint32_t proc_kind_mode(uint8_t kind)
     if (kind == PROC_PID_IO_KIND || kind == PROC_PID_PAGEMAP_KIND)
         return KERNEL_VFS_S_IFREG | 0400U;
     if (kind == PROC_PID_TIMERSLACK_KIND) return KERNEL_VFS_S_IFREG | 0666U;
-    return KERNEL_VFS_S_IFREG | ((kind == PROC_PID_COMM_KIND || kind == PROC_TID_COMM_KIND || kind == PROC_PID_FILTER_KIND || proc_user_map_kind(kind)) ? 0644U : 0444U);
+    return KERNEL_VFS_S_IFREG | ((kind == PROC_PID_COMM_KIND || kind == PROC_TID_COMM_KIND || kind == PROC_PID_FILTER_KIND || kind == PROC_PID_OOM_ADJ_KIND || proc_user_map_kind(kind)) ? 0644U : 0444U);
 }
 
 static int proc_inode_is_thread(uint64_t inode)
@@ -894,7 +899,8 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
                 ? PROC_TID_COMM_KIND : length == 6U && !memcmp(name,"cgroup",length)
                 ? PROC_TID_CGROUP_KIND : length == 2U && !memcmp(name,"io",length)
                 ? PROC_PID_IO_KIND : length == 7U && !memcmp(name,"pagemap",length)
-                ? PROC_PID_PAGEMAP_KIND : proc_user_map_lookup(name,length);
+                ? PROC_PID_PAGEMAP_KIND : length==13U && !memcmp(name,"oom_score_adj",length)
+                ? PROC_PID_OOM_ADJ_KIND : proc_user_map_lookup(name,length);
             if (!kind) return -KERNEL_ENOENT;
             if (kind != PROC_TID_STAT_KIND && kind != PROC_TID_STATUS_KIND && kind != PROC_TID_COMM_KIND && kind != PROC_TID_CGROUP_KIND &&
                 kernel_proc_thread_resources_live(pid, identity))
@@ -938,6 +944,8 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
             kind = PROC_PID_PAGEMAP_KIND;
         else if (length == 13U && !memcmp(name, "timerslack_ns", length))
             kind = PROC_PID_TIMERSLACK_KIND;
+        else if (length == 13U && !memcmp(name,"oom_score_adj",length))
+            kind = PROC_PID_OOM_ADJ_KIND;
         else if (length == 15U && !memcmp(name, "coredump_filter", length))
             kind = PROC_PID_FILTER_KIND;
         else if (length == 6U && !memcmp(name, "cgroup", length))
@@ -1130,6 +1138,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           proc_inode_kind(inode) != PROC_TID_STAT_KIND &&
           proc_inode_kind(inode) != PROC_TID_STATUS_KIND &&
           proc_inode_kind(inode) != PROC_PID_TIMERSLACK_KIND &&
+          proc_inode_kind(inode) != PROC_PID_OOM_ADJ_KIND &&
           proc_inode_kind(inode) != PROC_PID_FILTER_KIND &&
           proc_inode_kind(inode) != PROC_PID_CGROUP_KIND &&
           proc_inode_kind(inode) != PROC_TID_CGROUP_KIND &&
@@ -1204,7 +1213,8 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
         node->generated_control = KERNEL_VFS_CONTROL_READ | KERNEL_VFS_CONTROL_WRITE;
         node->control_write_prefix = PROC_TIMERSLACK_WRITE_MAX | KERNEL_VFS_CONTROL_PREFIX_POSITIONED;
     }
-    if (proc_inode_kind(inode) == PROC_PID_FILTER_KIND) {
+    if (proc_inode_kind(inode) == PROC_PID_FILTER_KIND ||
+        proc_inode_kind(inode) == PROC_PID_OOM_ADJ_KIND) {
         node->generated_control = KERNEL_VFS_CONTROL_READ | KERNEL_VFS_CONTROL_WRITE;
         node->control_write_prefix = 34 | KERNEL_VFS_CONTROL_PREFIX_POSITIONED;
     }
@@ -1504,12 +1514,12 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
                 *type = 4U;
                 return 1;
             }
-            if (position > 16U) return 0;
+            if (position > 17U) return 0;
             const char *entry = position == 0 ? "." : position == 1 ? ".." :
                 position == 2 ? "stat" : position == 3 ? "status" :
                 position == 4 ? "exe" : position == 5 ? "cwd" :
                 position == 6 ? "root" : position == 7 ? "maps" :
-                position == 8 ? "fd" : position==9?"fdinfo":position==10?"ns":position==11?"mounts":position==12?"mountinfo":position==13?"comm":position==14?"cgroup":position==15?"io":"pagemap";
+                position == 8 ? "fd" : position==9?"fdinfo":position==10?"ns":position==11?"mounts":position==12?"mountinfo":position==13?"comm":position==14?"cgroup":position==15?"io":position==16?"pagemap":"oom_score_adj";
             if (name_size <= strlen(entry)) return -KERNEL_ERANGE;
             strcpy(name, entry);
             *next_position = position + 1;
@@ -1532,7 +1542,7 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
                 position == 6 ? PROC_PID_ROOT_KIND : position == 7 ? PROC_PID_MAPS_KIND :
                 position == 8 ? PROC_PID_FD_DIR_KIND : position==9?PROC_PID_FDINFO_DIR_KIND:
                 position==10?PROC_PID_NS_DIR_KIND:position==11?PROC_PID_MOUNTS_KIND:
-                position==12?PROC_PID_MOUNTINFO_KIND:position==15?PROC_PID_IO_KIND:PROC_PID_PAGEMAP_KIND, 0);
+                position==12?PROC_PID_MOUNTINFO_KIND:position==15?PROC_PID_IO_KIND:position==16?PROC_PID_PAGEMAP_KIND:PROC_PID_OOM_ADJ_KIND, 0);
             return 1;
         }
         if (proc_inode_kind(directory) == PROC_PID_FD_DIR_KIND ||
@@ -1564,7 +1574,7 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
             *type = 4U;
             return 1;
         }
-        if (position > 22U) return 0;
+        if (position > 23U) return 0;
         const char *entry = position == 0U ? "." :
                             position == 1U ? ".." :
                             position == 2U ? "exe" :
@@ -1573,7 +1583,7 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
                             position == 5U ? "mounts" :
                             position == 6U ? "stat" :
                             position == 7U ? "status" : position == 8U ? "fd" :
-                            position == 9U ? "task" : position==10U?"maps":position==11U?"fdinfo":position==12U?"ns":position==13U?"mountinfo":position==14U?"comm":position==15U?"cgroup":position==16U?"coredump_filter":position==17U?"io":position==18U?"pagemap":position==19U?"timerslack_ns":position==20U?"uid_map":position==21U?"gid_map":"setgroups";
+                            position == 9U ? "task" : position==10U?"maps":position==11U?"fdinfo":position==12U?"ns":position==13U?"mountinfo":position==14U?"comm":position==15U?"cgroup":position==16U?"coredump_filter":position==17U?"io":position==18U?"pagemap":position==19U?"timerslack_ns":position==20U?"uid_map":position==21U?"gid_map":position==22U?"setgroups":"oom_score_adj";
         if (name_size < strlen(entry) + 1U) return -KERNEL_ERANGE;
         strcpy(name, entry);
         *next_position = position + 1U;
@@ -1590,7 +1600,7 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
                      position == 9U ? PROC_TASK_DIR_KIND : position==10U?PROC_PID_MAPS_KIND:
                      position==11U?PROC_PID_FDINFO_DIR_KIND:position==12U?PROC_PID_NS_DIR_KIND:position==13U?PROC_PID_MOUNTINFO_KIND:position==14U?PROC_PID_COMM_KIND:position==15U?PROC_PID_CGROUP_KIND:position==16U?PROC_PID_FILTER_KIND:position==17U?PROC_PID_IO_KIND:
                      position==18U?PROC_PID_PAGEMAP_KIND:position==19U?PROC_PID_TIMERSLACK_KIND:
-                     position==20U?PROC_PID_UID_MAP_KIND:position==21U?PROC_PID_GID_MAP_KIND:PROC_PID_SETGROUPS_KIND);
+                     position==20U?PROC_PID_UID_MAP_KIND:position==21U?PROC_PID_GID_MAP_KIND:position==22U?PROC_PID_SETGROUPS_KIND:PROC_PID_OOM_ADJ_KIND);
         *type = position < 2U || position == 8U || position == 9U || position==11U || position==12U ? 4U :
                 position >= 5U ? 8U : 10U;
         return 1;
@@ -1995,6 +2005,35 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         memcpy(buffer, text + *offset, length);
         *offset += length;
         *count = length;
+        return 0;
+    }
+    if (proc_inode_kind(node->inode) == PROC_PID_OOM_ADJ_KIND) {
+        int value=0;
+        *count=0;
+        if(write) {
+            size_t start=0,end=size;
+            while(start<end && proc_space(buffer[start]))start++;
+            while(end>start && proc_space(buffer[end-1]))end--;
+            int negative=start<end && buffer[start]=='-';
+            if(negative)start++;
+            uint64_t magnitude;
+            if(start==end || (negative && buffer[start]=='+') ||
+               proc_parse_unsigned(buffer+start,end-start,0,&magnitude) || magnitude>1000)
+                return -KERNEL_EINVAL;
+            value=negative?-(int)magnitude:(int)magnitude;
+        }
+        int error=kernel_proc_oom_adjust(proc_inode_pid(node->inode),proc_inode_identity(node->inode),
+            proc_inode_is_thread(node->inode),&value,write);
+        if(error)return error;
+        if(write) { *count=size;return 0; }
+        char text[24];size_t len=0;
+        if(value<0) { text[len++]='-';value=-value; }
+        len+=decimal(text+len,(unsigned)value);
+        text[len++]='\n';
+        if(*offset>=len)return 0;
+        *count=len-*offset<size?len-*offset:size;
+        memcpy(buffer,text+*offset,*count);
+        *offset+=*count;
         return 0;
     }
     if (proc_inode_kind(node->inode) == PROC_PID_FILTER_KIND) {
