@@ -125,7 +125,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 
 每台客机依次运行 11 组测试，每组先运行 glibc 目录，再运行 musl 目录。Linux 测试项目（Linux Test Project，LTP）排在最后。每张盘的 `/glibc/ltp/testcases/bin/` 有 2,840 个候选文件，`/musl/ltp/testcases/bin/` 有 2,820 个。按当前跳过表与盘内文件名核对，两架构的 glibc 组各有 **2,660** 个文件可交给监督器运行，musl 组在 RISC-V 上有 **2,637** 个，在 LoongArch 上有 **2,641** 个，其中也有辅助程序。实际完成数取决于整机预算，得分取决于各程序输出的通过断言数。
 
-- [评测环境与启动流程](docs/modules/oscomp-compat.md)介绍两块盘的分工、辅助工具、LoongArch 的调度函数与脚本适配，以及按客机时钟计算的 300 秒单项期限和 2 秒退出宽限期。
+- [评测环境与启动流程](docs/modules/oscomp-compat.md)介绍两块盘的分工、辅助工具、LoongArch 的调度函数与脚本适配，以及按客机时钟计算的默认 180 秒单项期限和 2 秒退出宽限期。
 - [测例分析与改进建议](docs/learning/oscomp-test-issues.md)介绍初赛 11 组测例各自考察的能力、判分器采用的指标，以及怎样区分环境缺失、接口差异和判分问题。
 
 本地可以按需选择以下命令。

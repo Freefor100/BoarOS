@@ -234,9 +234,8 @@ while [ ! -s "$1" ]; do sleep 0.01; done
             'fork14': 'evaluation-time-budget-low-score',
             'mallocstress': 'evaluation-time-budget-low-score',
             'mmapstress01': 'evaluation-time-budget-low-score',
-            'fallocate05': 'evaluation-time-budget-low-score',
+            'shmat1': 'evaluation-no-score-without-summary',
             'fallocate06': 'scratch-device-busy-after-timeout',
-            'fanotify05': 'evaluation-time-budget-low-score',
             'mcast-pktfld02.sh': 'evaluation-time-budget-low-score',
             'swapon01': 'evaluation-swap-cleanup',
             'swapon03': 'evaluation-swap-cleanup',
@@ -264,7 +263,7 @@ while [ ! -s "$1" ]; do sleep 0.01; done
         allow.write_text('')
         for arch in ('riscv', 'loongarch'):
             for libc in ('glibc', 'musl'):
-                for name in ('if-route-addlarge.sh', 'if-updown.sh',
+                for name in ('if-route-addlarge.sh', 'if-updown.sh', 'if-mtu-change.sh',
                              'route-redirect.sh', 'mcast-group-multiple-socket.sh',
                              'fs_bind_rbind07-2.sh', 'mcast-queryfld06.sh', 'unshare01.sh',
                              'other.sh', 'fs_bind25.sh', 'fs_bind01.sh.extra'):
@@ -283,9 +282,15 @@ while [ ! -s "$1" ]; do sleep 0.01; done
                             expected.insert(0, '-r')
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(result.stdout.splitlines(), expected)
+                        default = subprocess.run(['sh', str(HERE / 'ltp-case.sh'), str(runner),
+                            str(allow), '180', shell, script],
+                            env=dict(os.environ, BOAROS_EVAL_ARCH=arch),
+                            capture_output=True, text=True, timeout=5, check=True)
+                        expected[expected.index('90')] = '2700' if name == 'if-mtu-change.sh' else '180'
+                        self.assertEqual(default.stdout.splitlines(), expected)
 
     def test_unlisted_case_keeps_native_exit_and_output(self):
-        for name in ('ordinary-test', 'getegid01_16', 'getegid02_16', 'setgid02',
+        for name in ('ordinary-test', 'fallocate05', 'fanotify05', 'getegid01_16', 'getegid02_16', 'setgid02',
                      'swapoff01', 'swapoff02', 'execveat03', 'mmap20'):
             with self.subTest(name=name):
                 program = Path(self.temp.name) / name

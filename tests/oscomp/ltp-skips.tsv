@@ -70,6 +70,7 @@ diotest3	testcases/kernel/io/direct_io/diotest3.c	evaluation-no-score-without-su
 diotest5	testcases/kernel/io/direct_io/diotest5.c	evaluation-no-score-without-summary
 mc_member.sh	testcases/network/multicast/mc_member/mc_member.sh	evaluation-no-score-without-summary
 mmap2	testcases/kernel/mem/mtest06/mmap2.c	evaluation-no-score-without-summary
+shmat1	testcases/kernel/mem/mtest06/shmat1.c	evaluation-no-score-without-summary
 mmstress	testcases/kernel/mem/mtest05/mmstress.c	evaluation-no-score-without-summary
 ebizzy	utils/benchmark/ebizzy-0.3/ebizzy.c	evaluation-benchmark-without-score
 epoll-ltp	testcases/kernel/syscalls/epoll/epoll-ltp.c	evaluation-no-score-without-summary
@@ -105,8 +106,6 @@ mmapstress01	testcases/kernel/mem/mmapstress/mmapstress01.c	evaluation-time-budg
 fallocate06	testcases/kernel/syscalls/fallocate/fallocate06.c	scratch-device-busy-after-timeout
 
 # Long-running workloads with low raw scores on the platform.
-fallocate05	testcases/kernel/syscalls/fallocate/fallocate05.c	evaluation-time-budget-low-score
-fanotify05	testcases/kernel/syscalls/fanotify/fanotify05.c	evaluation-time-budget-low-score
 mcast-pktfld02.sh	testcases/network/stress/multicast/packet-flood/mcast-pktfld02.sh	evaluation-time-budget-low-score
 
 # An interrupted swap test can retain a live file on the shared test partition.
@@ -204,9 +203,6 @@ memcg_test_4.sh	testcases/kernel/controllers/memcg/regression/memcg_test_4.sh	ev
 # musl 封装重试空信号集等待的 EINTR，触发测例自身的 30 秒超时。
 sigwaitinfo01	testcases/kernel/syscalls/sigwaitinfo/sigwaitinfo01.c	published-musl-sigwait-retries-eintr	musl
 sigtimedwait01	testcases/kernel/syscalls/sigtimedwait/sigtimedwait01.c	published-musl-sigwait-retries-eintr	musl
-
-# 接口反复切换、修改最大传输单元后验证大批回显报文。
-if-mtu-change.sh	testcases/network/stress/interface/if-mtu-change.sh	evaluation-time-budget-low-score
 
 # RISC-V musl 的组播查询可在加入组后停止推进。
 mcast-queryfld01.sh	testcases/network/stress/multicast/query-flood/mcast-queryfld01.sh	multicast-query-stall	musl	riscv

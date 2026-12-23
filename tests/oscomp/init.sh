@@ -28,7 +28,7 @@ export HOME=/ TERM=vt100
 # BOAROS_LOCAL_DISKS
 # BOAROS_CASE_PAYLOAD
 groups=${BOAROS_EVAL_GROUPS:-'basic busybox cyclictest iozone iperf libcbench libctest lmbench lua netperf ltp'}
-export BOAROS_LTP_CASE_TIMEOUT=${BOAROS_LTP_CASE_TIMEOUT:-300}
+export BOAROS_LTP_CASE_TIMEOUT=${BOAROS_LTP_CASE_TIMEOUT:-180}
 case " $groups " in
     *' ltp '*)
         $BB ln -sf /boaros-tools/ltp-net-tools.sh /bin/ip

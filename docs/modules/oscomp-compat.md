@@ -85,7 +85,7 @@ IOzone 和 lmbench 调整了调度或采样参数，复核性能时要保留这�
 | :--- | :--- | :--- |
 | **e2fsprogs 1.47.2** | `mke2fs`、`mkfs.ext2/3/4`、`mke2fs.conf`、`debugfs` | 弥补测试盘缺格式化与调试工具的缺口（`mkfs01`、`fanotify22` 等，移植补丁处理版本探测与设备名后置 `-R` 选项） |
 | **GNU Coreutils 9.5** | `stat`、`df`、`date` | 弥补精简版 BusyBox 缺失 `--printf`、`-T/-x/-P` 与相对日期解析的缺口（`df01.sh`、`ar01.sh`） |
-| **Dash 0.5.12** | `/boaros-tools/dash` | LoongArch 为 183 个脚本名称配置 Dash，让 LTP 计时函数读到正确的超时参数。跳过规则仍优先执行 |
+| **Dash 0.5.12** | `/boaros-tools/dash` | LoongArch 为 184 个脚本名称配置 Dash，让 LTP 计时函数读到正确的超时参数。跳过规则仍优先执行 |
 | **Binutils 2.43.1、GNU Awk 5.3.1、file 5.45** | `ar`、`nm`、`readelf`、`gawk`、`file` 与魔数库 | `ar01.sh`、`nm01.sh`、`file01.sh` 的归档、符号与格式识别验证 |
 | **Shadow 4.16.0** | `useradd`、`userdel`、`groupdel` | `add_key05` 临时账户创建、密钥环配额验证与清理 |
 | **iproute2 6.1.0** | `ss` | `sendfile01.sh` 经 `NETLINK_SOCK_DIAG` 核对监听套接字与 `/proc/<pid>/fd` |
@@ -100,10 +100,10 @@ IOzone 和 lmbench 调整了调度或采样参数，复核性能时要保留这�
 
 每个测例的子进程通过 `syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, NULL, NULL, 0, NULL)` 启动。`CLONE_NEWNS` 让它继承一份独立的挂载树，`SIGCHLD` 让父进程在它退出时收到通知。格式化测试共用辅助盘上的 `/dev/vdb3`。如果一个程序在卸载前被终止，最后一个持有该挂载命名空间的进程退出后，内核可以回收这份挂载树。下一个程序从监督器原有的挂载树开始。分区上的数据仍由测例自行格式化和写入。
 
-初赛脚本进入 LTP 组后设置 `LTP_TIMEOUT_MUL=3`。采用 LTP 公共测试框架的 C 程序会把默认的 30 秒超时余量放宽到 90 秒，再加上测例声明的运行时长。采用 `tst_test.sh` 的脚本也会读取这个变量，默认的 300 秒内部期限会变为 900 秒。两类程序都受外层监督器的 300 秒总期限约束。例如，脚本持续运行到第 300 秒时，外层监督器会先发出终止信号。两个期限都按客机时钟计算。
+初赛脚本进入 LTP 组后设置 `LTP_TIMEOUT_MUL=3`。采用 LTP 公共测试框架的 C 程序会把默认的 30 秒超时余量放宽到 90 秒，再加上测例声明的运行时长。采用 `tst_test.sh` 的脚本也会读取这个变量，默认的 300 秒内部期限会变为 900 秒。监督器按客机单调时钟限制整个测例的运行时间。默认上限为 180 秒，只有需要完成 100 轮接口切换和回显检查的 [`if-mtu-change.sh`](../learning/oscomp-test-issues.md#6-ltp-跳过表与分类统计) 使用 2700 秒。将 `OSCOMP_CASE_TIMEOUT` 设为其他值时，所有测例统一使用指定值。
 
 1. **进程组隔离与孤儿接管。** 监督器为被测子进程创建独立进程组，待自己退回原组后经管道放行子进程，使其可自由调用 `setsid()`；针对组播与路由重定向脚本，监督器另负责接管并清理脱离进程组的孤儿进程，避免残余后台流量干扰后续测试。
-2. **等待退出。** 默认单项期限为 **300 秒客机单调时钟时间**。这段时间包括建立挂载命名空间、执行测例和等待子进程退出。监督器通过 `pidfd_open(child, 0)` 取得进程描述符，调用 `syscall(SYS_ppoll, &exit_poll, 1, &timeout, NULL, 0)` 等待退出通知或期限到达。`timeout` 是剩余等待时间。子进程退出后，监督器就可以调用 `wait4()` 回收它。若无法打开进程描述符，或等待接口发生无法重试的错误，才改为每隔 20 毫秒检查一次。
+2. **等待退出。** 默认单项期限为 **180 秒客机单调时钟时间**。这段时间包括建立挂载命名空间、执行测例和等待子进程退出。监督器通过 `pidfd_open(child, 0)` 取得进程描述符，调用 `syscall(SYS_ppoll, &exit_poll, 1, &timeout, NULL, 0)` 等待退出通知或期限到达。`timeout` 是剩余等待时间。子进程退出后，监督器就可以调用 `wait4()` 回收它。若无法打开进程描述符，或等待接口发生无法重试的错误，才改为每隔 20 毫秒检查一次。
 3. **超时处理。** 到期后先发送 `SIGTERM`，给测例最多 **2 秒**清理并打印摘要。仍未退出时再发送 `SIGKILL`。监督器对超时返回 124，对准备或计时失败返回 125。`BOAROS-CASE START` 中的 `monotonic_ms` 是启动时刻，`BOAROS-CASE END` 中的 `elapsed_ms` 包括准备、执行、等待和清理。[部分摘要怎样计分](../learning/oscomp-test-issues.md#怎样读-ltp-日志)
 
 ---

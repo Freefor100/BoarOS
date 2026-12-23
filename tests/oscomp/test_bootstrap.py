@@ -82,8 +82,8 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(rv.read_bytes(), before)
         self.assertIn('BOAROS_EVAL_GROUPS=basic', json.loads(before)['envp'])
         self.assertIn('BOAROS_EVAL_GROUPS=busybox', json.loads(la.read_text())['envp'])
-        self.assertIn('BOAROS_LTP_CASE_TIMEOUT=300', json.loads(before)['envp'])
-        self.assertIn('BOAROS_LTP_CASE_TIMEOUT=300', json.loads(la.read_text())['envp'])
+        self.assertIn('BOAROS_LTP_CASE_TIMEOUT=180', json.loads(before)['envp'])
+        self.assertIn('BOAROS_LTP_CASE_TIMEOUT=180', json.loads(la.read_text())['envp'])
         script = json.loads(before)['argv'][3]
         self.assertIn('/lib/ld-linux-riscv64-lp64d.so.1', script)
         self.assertIn('ln -s /boaros-tools/ld-musl-riscv64.so.1 /lib/ld-musl-riscv64.so.1', script)
@@ -104,7 +104,7 @@ class BootstrapTests(unittest.TestCase):
             end = script.index('sh /tmp/boaros-ltp-hook.sh', start)
             self.assertIn('export LTP_TIMEOUT_MUL=3\n', script[start:end])
             self.assertNotIn('LTP_TIMEOUT_MUL=3', config['envp'])
-            self.assertIn('BOAROS_LTP_CASE_TIMEOUT=300', config['envp'])
+            self.assertIn('BOAROS_LTP_CASE_TIMEOUT=180', config['envp'])
 
     def test_wrong_architecture_helper_is_rejected_before_output(self):
         result, target = self.generate('loongarch', 243)

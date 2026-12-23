@@ -28,6 +28,10 @@ boaros_ltp_run()
     if [ "$shell" = /glibc/busybox ]; then
         case_library="${LD_LIBRARY_PATH:-/glibc/lib}:/boaros-tools"
     fi
+    # 100 轮接口切换，每轮四组回显请求，每组持续约 5 秒。
+    case "$name:$limit" in
+        if-mtu-change.sh:180) limit=2700 ;;
+    esac
     set -- "$limit" "$shell" "$file"
     case "$name" in
         ar01.sh|nm01.sh) case_path=/boaros-tools/archive-support:/boaros-tools:$case_path ;;
@@ -45,7 +49,7 @@ boaros_ltp_run()
             fs_bind_cloneNS0[1-7].sh|fs_bind_move0[1-9].sh|fs_bind_move1[0-9].sh|\
             fs_bind_move2[0-2].sh|fs_bind_rbind07-2.sh|fs_bind_rbind0[1-9].sh|\
             fs_bind_rbind[1-3][0-9].sh|fs_bind_regression.sh|gre0[12].sh|icmp-uni-basic.sh|\
-            icmp-uni-vti.sh|if-addr-adddel.sh|if-addr-addlarge.sh|if-route-adddel.sh|\
+            icmp-uni-vti.sh|if-addr-adddel.sh|if-addr-addlarge.sh|if-mtu-change.sh|if-route-adddel.sh|\
             if-route-addlarge.sh|if-updown.sh|if4-addr-change.sh|ima_keys.sh|\
             ima_measurements.sh|ima_policy.sh|ima_selinux.sh|ima_tpm.sh|ima_violations.sh|\
             iptables01.sh|ipvlan01.sh|lsmod01.sh|macvlan01.sh|macvtap01.sh|\
