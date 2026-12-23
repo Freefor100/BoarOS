@@ -210,7 +210,7 @@ def judge(log, config):
     return results
 
 
-PRE_CLOCK = ['-icount', 'shift=3,align=off,sleep=off', '-rtc', 'base=utc,clock=vm']
+PRE_CLOCK = ['-icount', 'shift=1,align=off,sleep=off', '-rtc', 'base=utc,clock=vm']
 
 
 def boot_command(arch, qemu, kernel, disk, scratch, config):

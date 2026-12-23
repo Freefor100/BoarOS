@@ -71,7 +71,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(command[command.index('-m') + 1], '1G')
             self.assertEqual(command[command.index('-smp') + 1], '1')
             self.assertIn('user,id=net0', command)
-            self.assertEqual(command[command.index('-icount') + 1], 'shift=3,align=off,sleep=off')
+            self.assertEqual(command[command.index('-icount') + 1], 'shift=1,align=off,sleep=off')
             self.assertEqual(command[command.index('-rtc') + 1], 'base=utc,clock=vm')
             self.assertNotIn('-object', command)
             self.assertFalse(any('rng=' in value for value in command))
