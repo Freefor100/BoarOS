@@ -385,6 +385,73 @@ static void run_memory_groups(int parent,int leaf)
     CHECK(!close(control[1]) && !close(progress[0]));
 }
 
+static void pressure_child(int group,int expect_kill)
+{
+    pid_t pid=fork();
+    CHECK(pid>=0);
+    if(!pid) {
+        put_at(group,"cgroup.procs","0");
+        size_t size=6U<<20;
+        volatile char *area=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        CHECK(area!=MAP_FAILED && !madvise((void *)area,size,MADV_NOHUGEPAGE));
+        for(size_t i=0;i<size;i+=(size_t)sysconf(_SC_PAGESIZE))area[i]=1;
+        _exit(0);
+    }
+    if(!expect_kill)wait_ok(pid);
+    else {
+        int status;
+        CHECK(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+    }
+}
+
+/* Sibling pressure must preserve the hard floor. Switching only the floor
+ * to best-effort permits reclaim, without losing the contents of the file. */
+static void run_memory_protection(int parent,int leaf)
+{
+    int syncfd[2],done[2];
+    CHECK(!pipe(syncfd) && !pipe(done));
+    CHECK(!mkdirat(parent,"writer",0755));
+    int writer=openat(parent,"writer",O_RDONLY|O_DIRECTORY);
+    CHECK(writer>=0);
+    expect_at(leaf,"memory.min","0\n");
+    expect_at(leaf,"memory.low","0\n");
+    put_at(parent,"memory.swap.max","0");
+    expect_at(parent,"memory.swap.max","0\n");
+    put_at(leaf,"memory.min","4M");
+    int fd=open("/cg-protection-data",O_CREAT|O_EXCL|O_RDWR,0600);
+    CHECK(fd>=0 && !unlink("/cg-protection-data"));
+    static unsigned char buf[16384];
+    memset(buf,0x5a,sizeof(buf));
+    pid_t pid=fork();CHECK(pid>=0);
+    if(!pid) {
+        CHECK(!close(syncfd[0]) && !close(done[1]));
+        put_at(leaf,"cgroup.procs","0");
+        for(unsigned i=0;i<256;i++)CHECK(write(fd,buf,sizeof(buf))==sizeof(buf));
+        CHECK(!fsync(fd) && write(syncfd[1],"a",1)==1);
+        char byte;CHECK(read(done[0],&byte,1)==1);
+        _exit(0);
+    }
+    char byte;
+    CHECK(!close(syncfd[1]) && !close(done[0]) && read(syncfd[0],&byte,1)==1);
+    pressure_child(writer,1);
+    CHECK(limit_value(leaf,"memory.current")>=(4U<<20));
+    put_at(leaf,"memory.low","4M");
+    put_at(leaf,"memory.min","0");
+    pressure_child(writer,0);
+    CHECK(limit_value(leaf,"memory.current")<(3U<<20));
+    char events[512];contents_at(leaf,"memory.events",events,sizeof(events));
+    char *low=strstr(events,"low ");
+    CHECK(low && strtoull(low+4,NULL,10)>0);
+    CHECK(write(done[1],"a",1)==1);wait_ok(pid);
+    CHECK(!close(syncfd[0]) && !close(done[1]));
+    for(unsigned i=0;i<256;i++) {
+        memset(buf,0,sizeof(buf));
+        CHECK(pread(fd,buf,sizeof(buf),(off_t)i*sizeof(buf))==sizeof(buf));
+        for(size_t j=0;j<sizeof(buf);j++)CHECK(buf[j]==0x5a);
+    }
+    CHECK(!close(fd) && !close(writer) && !unlinkat(parent,"writer",AT_REMOVEDIR));
+}
+
 static int cgroup_resource_case(void)
 {
     cpu_set_t available;CHECK(!sched_getaffinity(0,sizeof(available),&available));
@@ -414,6 +481,8 @@ static int cgroup_resource_case(void)
     CHECK(!strcmp(limit,"20000 100000\n"));
     run_cpu_groups(groups[0],groups[1],leaf,&available);
     run_memory_groups(groups[2],leaf);
+    put_at(groups[2],"cpu.max","max");
+    run_memory_protection(groups[2],leaf);
     CHECK(!close(leaf) && !unlinkat(groups[2],"leaf",AT_REMOVEDIR));
     for(unsigned i=0;i<3;i++)CHECK(!close(groups[i]) && !unlinkat(top,names[i],AT_REMOVEDIR));
     put_at(top,"cgroup.subtree_control","-memory -cpu");

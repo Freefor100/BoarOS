@@ -31,16 +31,156 @@ static struct kernel_cgroup *memory_group(const struct kernel_task *task)
     return owner && owner->parent?owner:NULL;
 }
 
-static int reserve_memory_locked(struct kernel_cgroup *owner,uint64_t pages,unsigned references,enum kernel_memory_class type)
+int kernel_cgroup_memory_contains(struct kernel_cgroup *root,struct kernel_cgroup *g)
+{
+    for(;g;g=g->parent)if(g==root)return 1;
+    return 0;
+}
+
+int kernel_cgroup_has_dirty(struct kernel_cgroup *g)
+{
+    return __atomic_load_n(&g->memory_pages[CG_MEM_DIRTY],__ATOMIC_RELAXED) ||
+           __atomic_load_n(&g->memory_pages[CG_MEM_WRITEBACK],__ATOMIC_RELAXED);
+}
+
+void kernel_cgroup_memory_event(struct kernel_cgroup *g,enum kernel_memory_event event)
+{
+    for(;g && g->parent;g=g->parent)
+        __atomic_fetch_add(&g->memory_events[event],1,__ATOMIC_RELAXED);
+}
+
+static uint64_t demand(const struct kernel_cgroup *g,uint64_t usage,int low)
+{
+    if(!g->linked || !g->memory_inode)return 0;
+    uint64_t setting=low?g->memory_low:g->memory_min;
+    return usage<setting?usage:setting;
+}
+
+/* Use the same sibling demands throughout a sweep of the cache. Recomputing
+ * after each eviction would shrink the first sibling's share merely because
+ * its pages precede the others in the LRU. */
+static void divide_protection(struct kernel_cgroup *parent,uint64_t hard,
+    uint64_t soft,uint64_t epoch)
+{
+    uint64_t mins=0,lows=0;
+    for(struct kernel_cgroup *c=parent->children;c;c=c->next) {
+        uint64_t used=cgroup_resident_pages(c);
+        c->effective_min=demand(c,used,0);
+        c->effective_low=demand(c,used,1);
+        mins+=c->effective_min;
+        lows+=c->effective_low;
+        c->protection_epoch=epoch;
+    }
+    /* The physical allocator indexes at most UINT32_MAX pages. */
+    if(mins>hard || lows>soft)
+        for(struct kernel_cgroup *c=parent->children;c;c=c->next) {
+            if(mins>hard)c->effective_min=c->effective_min*hard/mins;
+            if(lows>soft)c->effective_low=c->effective_low*soft/lows;
+        }
+}
+
+static uint64_t reclaim_sequence;
+uint64_t kernel_cgroup_reclaim_budget(struct kernel_cgroup *owner,
+    struct kernel_memory_sweep *sweep,struct kernel_memory_scan *scan)
+{
+    struct kernel_cgroup *root=scan->root?:kernel_cgroup_root();
+    if(!kernel_cgroup_memory_contains(root,owner))return 0;
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    struct kernel_cgroup *g=owner;
+    if(!scan->id)scan->id=++reclaim_sequence;
+    if(!sweep->id || sweep->root!=root->id || sweep->revision!=kernel_memory_revision) {
+        sweep->id=++reclaim_sequence;
+        sweep->root=root->id;
+        sweep->revision=kernel_memory_revision;
+    }
+    struct kernel_cgroup *path=NULL;
+    for(g=owner;g!=root;g=g->parent) {
+        g->scan_child=path;
+        path=g;
+    }
+    uint64_t hard=UINT64_MAX,soft=UINT64_MAX,left=UINT64_MAX;
+    struct kernel_cgroup *below_low=NULL;
+    while(path) {
+        g=path;
+        path=g->scan_child;
+        g->scan_child=NULL;
+        if(!g->linked || !g->memory_inode)continue;
+        if(g->protection_epoch!=sweep->id)
+            divide_protection(g->parent,hard,soft,sweep->id);
+        hard=g->effective_min;
+        soft=g->effective_low;
+        uint64_t usage=cgroup_resident_pages(g);
+        uint64_t floor=(!scan->fallback && soft>hard)?soft:hard;
+        if(usage<=soft && soft)below_low=g;
+        uint64_t extra=usage>floor?usage-floor:0;
+        if(left>extra)left=extra;
+    }
+    if(left && scan->fallback && below_low) {
+        /* Share the fallback batch across owners, even if a single inode
+         * contains long adjacent runs belonging to different groups. */
+        uint64_t used=__atomic_load_n(&owner->memory_pages[CG_MEM_CACHE],__ATOMIC_RELAXED);
+        if(owner->low_scan!=scan->id) {
+            uint64_t total=__atomic_load_n(&root->memory_pages[CG_MEM_CACHE],__ATOMIC_RELAXED);
+            uint64_t share=used;
+            if(total && scan->target<total)share=(used*scan->target+total-1)/total;
+            owner->low_floor=used-share;
+            owner->low_scan=scan->id;
+            kernel_cgroup_memory_event(below_low,CG_EVENT_LOW);
+        }
+        uint64_t extra=used>owner->low_floor?used-owner->low_floor:0;
+        if(left>extra)left=extra;
+    }
+    return left;
+}
+
+static struct kernel_cgroup *reserve_memory_locked(struct kernel_cgroup *owner,
+    uint64_t pages,unsigned references,enum kernel_memory_class type)
 {
     for(struct kernel_cgroup *g=owner;g->parent;g=g->parent) {
         uint64_t used=cgroup_resident_pages(g);
         uint64_t limit=__atomic_load_n(&g->memory_limit,__ATOMIC_RELAXED);
-        if(used>=limit || pages>limit-used)return -KERNEL_ENOMEM;
+        if(used>=limit || pages>limit-used)return g;
     }
     kernel_cgroup_memory_adjust(owner,type,pages);
     if(__atomic_fetch_add(&owner->refs,references,__ATOMIC_RELAXED)>UINT32_MAX-references)
         __builtin_trap();
+    return NULL;
+}
+
+static int charge_pages(struct physical_page_allocator *allocator,const uint64_t *addresses,
+    unsigned count,unsigned order,enum kernel_memory_class type,struct kernel_cgroup *explicit_owner,
+    int contiguous)
+{
+    if(!count)return 0;
+    struct kernel_cgroup *owner;
+    uint64_t pages=(uint64_t)count<<order;
+    int stalled=0;
+    for(;;) {
+        struct kernel_cgroup *limit;
+        {
+            struct kernel_raw_guard guard __attribute__((cleanup(kernel_raw_scope_release)))={0};
+            if(!kernel_raw_lock_owned(&kernel_wait_domain))kernel_raw_lock_acquire(&kernel_wait_domain,&guard);
+            owner=explicit_owner?explicit_owner:memory_group(kernel_task_current());
+            while(owner && owner->parent && (!owner->linked || !owner->memory_inode))owner=owner->parent;
+            if(!owner || !owner->parent)return 0;
+            limit=reserve_memory_locked(owner,pages,count,type);
+            if(!limit)break;
+            if(stalled)return -KERNEL_ENOMEM;
+            kernel_cgroup_memory_event(limit,CG_EVENT_MAX);
+            if(pages>limit->memory_limit)return -KERNEL_ENOMEM;
+            kernel_cgroup_get(limit);
+        }
+        /* Reclaim can sleep. A concurrent migration or limit update requires
+         * a fresh admission check, including when another task freed pages. */
+        uint64_t batch=(1024U*1024U)/BOAROS_PAGE_SIZE;
+        if(batch<pages)batch=pages;
+        stalled=!kernel_page_cache_reclaim_group(allocator,limit,batch);
+        kernel_cgroup_memory_release(limit,0,type);
+    }
+    for(unsigned i=0;i<count;i++) {
+        uint64_t physical=contiguous?*addresses+((uint64_t)i<<BOAROS_PAGE_SHIFT):addresses[i];
+        physical_page_set_cgroup_owner(allocator,physical,owner,type);
+    }
     return 0;
 }
 
@@ -54,36 +194,13 @@ struct kernel_cgroup *kernel_cgroup_memory_owner(void)
 int kernel_cgroup_memory_charge_owner(struct physical_page_allocator *allocator,const uint64_t *addresses,
     unsigned count,struct kernel_cgroup *owner,int contiguous)
 {
-    if(!owner || !count)return 0;
-    {
-        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-        while(owner->parent && (!owner->linked || !owner->memory_inode))owner=owner->parent;
-        if(!owner->parent)return 0;
-        int result=reserve_memory_locked(owner,count,count,CG_MEM_CACHE);
-        if(result)return result;
-    }
-    for(unsigned i=0;i<count;i++) {
-        uint64_t physical=contiguous?*addresses+((uint64_t)i<<BOAROS_PAGE_SHIFT):addresses[i];
-        physical_page_set_cgroup_owner(allocator,physical,owner,CG_MEM_CACHE);
-    }
-    return 0;
+    return owner?charge_pages(allocator,addresses,count,0,CG_MEM_CACHE,owner,contiguous):0;
 }
 
 int kernel_cgroup_memory_charge(struct physical_page_allocator *allocator,const uint64_t *addresses,
     unsigned count,unsigned order,enum kernel_memory_class type)
 {
-    if(!count)return 0;
-    struct kernel_cgroup *owner;
-    {
-        struct kernel_raw_guard guard __attribute__((cleanup(kernel_raw_scope_release)))={0};
-        if(!kernel_raw_lock_owned(&kernel_wait_domain))kernel_raw_lock_acquire(&kernel_wait_domain,&guard);
-        owner=memory_group(kernel_task_current());
-        if(!owner)return 0;
-        int result=reserve_memory_locked(owner,(uint64_t)count<<order,count,type);
-        if(result)return result;
-    }
-    for(unsigned i=0;i<count;i++)physical_page_set_cgroup_owner(allocator,addresses[i],owner,type);
-    return 0;
+    return charge_pages(allocator,addresses,count,order,type,NULL,0);
 }
 
 static bool fair_group_task(const struct kernel_task *task)

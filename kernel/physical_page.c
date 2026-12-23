@@ -796,6 +796,14 @@ void physical_page_set_cgroup_owner(struct physical_page_allocator *allocator,
     m->cache_state|=type;
 }
 
+/* The caller holds a live cache entry, so final release cannot race the lookup. */
+struct kernel_cgroup *physical_page_charge_owner(struct physical_page_allocator *a,uint64_t address)
+{
+    uint32_t index;
+    if (!page_lookup(a,address,NULL,&index)) __builtin_trap();
+    return page_cgroup_owner(&a->metadata[index]);
+}
+
 /* The two link fields can hold a memory-cgroup owner on allocated heads. */
 static inline int head_links_valid(const struct physical_page_metadata *m)
 {
