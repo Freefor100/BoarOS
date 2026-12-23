@@ -115,6 +115,9 @@ struct kernel_block_device {
 
     struct kernel_block_device *registry_next;
     const void *claim_owner;
+    /* A final filesystem teardown can outlive the last mount view. */
+    uint32_t final_drains;
+    struct kernel_wait_queue drain_done;
     uint64_t device_number;
     uint32_t registered, registering;
     uint64_t devtmpfs_inode; /* Owned by the device-node publisher. */

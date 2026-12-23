@@ -1,6 +1,7 @@
 #ifndef BOAROS_FS_CGROUP_INTERNAL_H
 #define BOAROS_FS_CGROUP_INTERNAL_H
 #include <kernel/vfs.h>
+#include <kernel/memory_cgroup.h>
 #include <kernel/raw_lock.h>
 #include <kernel/cpu.h>
 #include <kernel/cpu_config.h>
@@ -10,7 +11,7 @@ struct kernel_credentials;
 struct kernel_open_file_description;
 struct kernel_namespace;
 struct cgroup_node;
-#define KERNEL_CGROUP_FILES 16
+#define KERNEL_CGROUP_FILES 17U
 enum { CGROUP_PIDS=1U, CGROUP_CPU=2U, CGROUP_MEMORY=4U };
 /* Topology, attributes, node aliases and membership are synchronized with
  * kernel_wait_domain; get is
@@ -30,11 +31,17 @@ struct kernel_cgroup {
     uint64_t cpu_quota,cpu_period,cpu_start,cpu_used;
     uint64_t cpu_vruntime[BOAROS_MAX_CPUS],cpu_child_clock[BOAROS_MAX_CPUS];
     uint32_t cpu_weight;
-    uint64_t memory_pages,memory_limit;
+    uint64_t memory_pages[CG_MEM_COUNT],memory_limit;
     struct kernel_cgroup *retired_next;
     struct kernel_vfs_stat stat[KERNEL_CGROUP_FILES];
     char name[256];
 };
+static inline uint64_t cgroup_resident_pages(const struct kernel_cgroup *g)
+{
+    return __atomic_load_n(&g->memory_pages[CG_MEM_ANON],__ATOMIC_RELAXED) +
+           __atomic_load_n(&g->memory_pages[CG_MEM_CACHE],__ATOMIC_RELAXED) +
+           __atomic_load_n(&g->memory_pages[CG_MEM_SHMEM],__ATOMIC_RELAXED);
+}
 struct kernel_cgroup *kernel_cgroup_root(void);
 struct kernel_cgroup *kernel_cgroup_get(struct kernel_cgroup *);
 void kernel_cgroup_put(struct kernel_cgroup *);
@@ -65,8 +72,6 @@ int kernel_cgroup_shutdown(struct kernel_heap *);
 int kernel_cgroup_mount(struct kernel_heap *,uint64_t,struct kernel_vfs_mount **);
 extern unsigned kernel_cgroup_active_mask;
 void kernel_cgroup_cpu_changed_locked(void);
-void kernel_cgroup_memory_release(struct kernel_cgroup *,uint64_t);
-int kernel_cgroup_memory_charge(struct physical_page_allocator *,const uint64_t *,unsigned,unsigned);
 bool kernel_cgroup_memory_pending(void);
 void kernel_cgroup_memory_drain(void);
 struct kernel_cpu;

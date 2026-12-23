@@ -3027,7 +3027,7 @@ static enum kernel_page_cache_status allocate_entry(struct kernel_page_cache *ca
         return abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_NO_MEMORY);
     entry->page_references_owned=1;
     if (memory_owner?kernel_cgroup_memory_charge_owner(cache->allocator,&entry->physical_address,1,memory_owner,0):
-        kernel_memory_charge_pages(cache->allocator,&entry->physical_address,1,0))
+        kernel_memory_charge_pages(cache->allocator,&entry->physical_address,1,0,CG_MEM_CACHE))
         return abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_NO_MEMORY);
     if (physical_page_map_owned(cache->allocator,entry->physical_address,(void **)&entry->data))
         return abandon_entry(cache,entry,KERNEL_PAGE_CACHE_STATUS_STATE);
@@ -3710,7 +3710,7 @@ static unsigned prepare_readahead_pages(struct kernel_page_cache *cache,
     if (!owned) return 0;
     int error=plan->memory_owner ?
         kernel_cgroup_memory_charge_owner(cache->allocator,pages,owned,plan->memory_owner,0) :
-        kernel_memory_charge_pages(cache->allocator,pages,owned,0);
+        kernel_memory_charge_pages(cache->allocator,pages,owned,0,CG_MEM_CACHE);
     void *headers[READ_INDEX_BATCH];
     unsigned prepared=error ? 0 : allocate_entry_headers(cache,plan->node,owned,headers);
     for (unsigned i=0;i<prepared;i++) {
@@ -4576,7 +4576,7 @@ Prepare:
             next=0;
             /* Retry charging individual pages under a tight cgroup limit
              * so the demand page and any usable prefix can still finish. */
-            batch_charged=owned>1 && !kernel_memory_charge_pages(cache->allocator,allocated,owned,0);
+            batch_charged=owned>1 && !kernel_memory_charge_pages(cache->allocator,allocated,owned,0,CG_MEM_CACHE);
         }
         if (!status) {
             bool charged=false;
@@ -4588,7 +4588,7 @@ Prepare:
                 status=KERNEL_PAGE_CACHE_STATUS_NO_MEMORY;
             if (!status) {
                 entry->page_references_owned=1;
-                if (!charged && kernel_memory_charge_pages(cache->allocator,&entry->physical_address,1,0))
+                if (!charged && kernel_memory_charge_pages(cache->allocator,&entry->physical_address,1,0,CG_MEM_CACHE))
                     status=KERNEL_PAGE_CACHE_STATUS_NO_MEMORY;
                 else if (physical_page_map_owned(cache->allocator,entry->physical_address,(void **)&entry->data))
                     status=KERNEL_PAGE_CACHE_STATUS_STATE;
@@ -5954,7 +5954,7 @@ static __attribute__((noinline)) size_t copy_uncached_write_batch(
     uint64_t pages[KERNEL_MM_USER_READ_BATCH];
     uint64_t first = offset >> BOAROS_PAGE_SHIFT;
     unsigned owned = physical_page_allocate_batch(cache->allocator, pages, count);
-    if (owned && kernel_memory_charge_pages(cache->allocator,pages,owned,0)) {
+    if (owned && kernel_memory_charge_pages(cache->allocator,pages,owned,0,CG_MEM_CACHE)) {
         physical_page_release_batch(cache->allocator,pages,owned);
         owned=0;
     }

@@ -369,6 +369,12 @@ static void run_memory_groups(int parent,int leaf)
     printf("CGROUP MEMORY resident ancestor %llu leaf %llu\n",
         (unsigned long long)outside,(unsigned long long)inside);
     CHECK(outside>=inside && inside>=bytes+(256U<<10) && outside<=8U<<20);
+    char stats[4096];
+    contents_at(leaf,"memory.stat",stats,sizeof(stats));
+    char *anon_row=strstr(stats,"anon "),*file_row=strstr(stats,"\nfile ");
+    CHECK(anon_row && file_row);
+    uint64_t anon=strtoull(anon_row+5,NULL,10),file=strtoull(file_row+6,NULL,10);
+    CHECK(anon>=bytes && file>=(256U<<10) && anon+file<=inside);
     CHECK(write(control[1],"a",1)==1);
     int status;CHECK(waitpid(child,&status,0)==child);
     CHECK((WIFEXITED(status) && WEXITSTATUS(status)==0) ||

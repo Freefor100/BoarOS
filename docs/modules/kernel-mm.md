@@ -95,7 +95,11 @@ LoongArch 的地址转换后备缓冲器（Translation Lookaside Buffer，TLB）
 
 ### 控制组的驻留内存
 
-父组向 `cgroup.subtree_control` 写入 `+memory` 后，子组获得 `memory.current` 和 `memory.max`。当前计费覆盖匿名数据页、共享内存后备页及文件页缓存。申请新页时，内核检查分配者所在组与所有祖先的剩余额度，任何一级容量不足都会拒绝本次计费。读 `memory.current` 得到本组及后代已计费的驻留字节数。向 `memory.max` 写入十进制字节数设置上限，写入 `max` 恢复本组的无限额度。
+父组向 `cgroup.subtree_control` 写入 `+memory` 后，子组获得 `memory.current`、`memory.stat` 和 `memory.max`。当前计费覆盖匿名数据页、共享内存后备页及文件页缓存。申请新页时，内核检查分配者所在组与所有祖先的剩余额度，任何一级容量不足都会拒绝本次计费。读 `memory.current` 得到本组及后代已计费的驻留字节数。向 `memory.max` 写入十进制字节数设置上限，写入 `max` 恢复本组的无限额度。
+
+`memory.stat` 按字节列出本组和后代的内存用量。`anon` 统计私有匿名页，`file` 包括普通文件缓存和共享内存，其中 `shmem` 单列共享内存与 tmpfs 文件的后备页。例如，向 tmpfs 写入一页新数据时，`file` 和 `shmem` 同时增加一页，`memory.current` 只增加一页。内核检查上限时也只计算一次。
+
+`file_dirty` 和 `file_writeback` 分别记录已标脏和正在写回的缓存页。一页在写回期间再次被修改时，可以同时计入两项。`anon_thp` 记录匿名透明大页占用的字节数。拆分大页后，原有数据仍计入 `anon`，只有 `anon_thp` 减少。
 
 页面保存分配时的控制组。映射、进程复制及跨组迁移可以改变页面的使用者，最后一个引用归还时才从原组和祖先扣减用量。写时复制产生的新页由写入者所在组计费。后台文件预读保留发起组，避免改用后台线程的归属。
 

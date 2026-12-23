@@ -2337,7 +2337,22 @@ static int ext4_backend_unmount(struct kernel_vfs_mount *mount)
         return -KERNEL_EINVAL;
     }
 
-    return cleanup_mount(mount);
+    struct lwext4_mount_adapter *adapter = mount->private_data;
+    if (!adapter->block_claimed || adapter->instance.mount_views)
+        return cleanup_mount(mount);
+
+    /* The last view is gone. Keep the device and wait queue alive across
+     * release_mount_storage(), which drops the claim and frees adapter. */
+    struct kernel_block_device *device = adapter->block;
+    kernel_block_get_device(device);
+    __atomic_fetch_add(&device->final_drains, 1, __ATOMIC_ACQ_REL);
+    int result = cleanup_mount(mount);
+    if (__atomic_fetch_sub(&device->final_drains, 1, __ATOMIC_ACQ_REL) == 1) {
+        KERNEL_IRQ_SCOPE(irq);
+        if (kernel_wait_queue_wake_all(&device->drain_done)) __builtin_trap();
+    }
+    kernel_block_put(device);
+    return result;
 }
 
 static int ext4_backend_statfs(struct kernel_vfs_mount *mount,

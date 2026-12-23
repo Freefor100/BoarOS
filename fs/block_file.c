@@ -1,3 +1,4 @@
+#include <kernel/irq.h>
 #include <kernel/credentials.h>
 #include "block_file_internal.h"
 #include "open_file_internal.h"
@@ -11,6 +12,7 @@
 #include <kernel/uaccess.h>
 
 #define BLOCK_OPEN_EXCLUSIVE 0200U
+#define BLOCK_OPEN_NONBLOCK 04000U
 
 static int block_error(enum kernel_block_status status)
 {
@@ -63,7 +65,19 @@ int kernel_block_file_open(struct kernel_open_file_description *file, uint64_t n
     if (initialized) return initialized;
     struct kernel_block_device *device = kernel_block_get(number);
     if (!device) return -KERNEL_ENXIO;
-    int error = kernel_block_open(device, file, flags);
+    int error = 0;
+    if ((flags & (BLOCK_OPEN_EXCLUSIVE | BLOCK_OPEN_NONBLOCK)) == BLOCK_OPEN_EXCLUSIVE) {
+        KERNEL_IRQ_SCOPE(irq);
+        while (__atomic_load_n(&device->final_drains, __ATOMIC_ACQUIRE)) {
+            enum kernel_wait_wake_reason reason;
+            if (KERNEL_WAIT_RECHECK(&device->drain_done, 0, KERNEL_WAIT_INTERRUPTIBLE, &reason,
+                    __atomic_load_n(&device->final_drains, __ATOMIC_ACQUIRE))) __builtin_trap();
+            if (reason == KERNEL_WAIT_SIGNALLED) { error = -KERNEL_EINTR; break; }
+        }
+    }
+    /* Recheck the actual claim even after a drain: it can fail or another
+     * opener may have acquired the device before we resumed. */
+    if (!error) error = kernel_block_open(device, file, flags);
     if (!error) { file->block = device; file->kind = KERNEL_OPEN_FILE_KIND_BLOCK; }
     kernel_block_put(device);
     return error;

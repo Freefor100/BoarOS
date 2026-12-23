@@ -31,15 +31,14 @@ static struct kernel_cgroup *memory_group(const struct kernel_task *task)
     return owner && owner->parent?owner:NULL;
 }
 
-static int reserve_memory_locked(struct kernel_cgroup *owner,uint64_t pages,unsigned references)
+static int reserve_memory_locked(struct kernel_cgroup *owner,uint64_t pages,unsigned references,enum kernel_memory_class type)
 {
     for(struct kernel_cgroup *g=owner;g->parent;g=g->parent) {
-        uint64_t used=__atomic_load_n(&g->memory_pages,__ATOMIC_RELAXED);
+        uint64_t used=cgroup_resident_pages(g);
         uint64_t limit=__atomic_load_n(&g->memory_limit,__ATOMIC_RELAXED);
         if(used>=limit || pages>limit-used)return -KERNEL_ENOMEM;
     }
-    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
-        __atomic_fetch_add(&g->memory_pages,pages,__ATOMIC_RELAXED);
+    kernel_cgroup_memory_adjust(owner,type,pages);
     if(__atomic_fetch_add(&owner->refs,references,__ATOMIC_RELAXED)>UINT32_MAX-references)
         __builtin_trap();
     return 0;
@@ -60,18 +59,18 @@ int kernel_cgroup_memory_charge_owner(struct physical_page_allocator *allocator,
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
         while(owner->parent && (!owner->linked || !owner->memory_inode))owner=owner->parent;
         if(!owner->parent)return 0;
-        int result=reserve_memory_locked(owner,count,count);
+        int result=reserve_memory_locked(owner,count,count,CG_MEM_CACHE);
         if(result)return result;
     }
     for(unsigned i=0;i<count;i++) {
         uint64_t physical=contiguous?*addresses+((uint64_t)i<<BOAROS_PAGE_SHIFT):addresses[i];
-        physical_page_set_cgroup_owner(allocator,physical,owner);
+        physical_page_set_cgroup_owner(allocator,physical,owner,CG_MEM_CACHE);
     }
     return 0;
 }
 
 int kernel_cgroup_memory_charge(struct physical_page_allocator *allocator,const uint64_t *addresses,
-    unsigned count,unsigned order)
+    unsigned count,unsigned order,enum kernel_memory_class type)
 {
     if(!count)return 0;
     struct kernel_cgroup *owner;
@@ -80,10 +79,10 @@ int kernel_cgroup_memory_charge(struct physical_page_allocator *allocator,const 
         if(!kernel_raw_lock_owned(&kernel_wait_domain))kernel_raw_lock_acquire(&kernel_wait_domain,&guard);
         owner=memory_group(kernel_task_current());
         if(!owner)return 0;
-        int result=reserve_memory_locked(owner,(uint64_t)count<<order,count);
+        int result=reserve_memory_locked(owner,(uint64_t)count<<order,count,type);
         if(result)return result;
     }
-    for(unsigned i=0;i<count;i++)physical_page_set_cgroup_owner(allocator,addresses[i],owner);
+    for(unsigned i=0;i<count;i++)physical_page_set_cgroup_owner(allocator,addresses[i],owner,type);
     return 0;
 }
 

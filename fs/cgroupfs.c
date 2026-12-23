@@ -12,16 +12,16 @@
 enum {
     CG_DIR, CG_PROCS, CG_THREADS, CG_CONTROLLERS, CG_SUBTREE, CG_TYPE, CG_EVENTS,
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_EVENTS_LOCAL,
-    CG_CPU_MAX, CG_CPU_WEIGHT, CG_MEMORY_CURRENT, CG_MEMORY_MAX,
+    CG_CPU_MAX, CG_CPU_WEIGHT, CG_MEMORY_CURRENT, CG_MEMORY_MAX, CG_MEMORY_STAT,
 };
 #define CGROUP_CONTROLLERS (CGROUP_PIDS|CGROUP_CPU|CGROUP_MEMORY)
 #define CG_PIDS_UNLIMITED UINT64_C(4194305)
 static const char *names[KERNEL_CGROUP_FILES]={"", "cgroup.procs", "cgroup.threads",
     "cgroup.controllers", "cgroup.subtree_control", "cgroup.type", "cgroup.events",
     "pids.max", "pids.current", "pids.peak", "pids.events", "pids.events.local",
-    "cpu.max", "cpu.weight", "memory.current", "memory.max"};
+    "cpu.max", "cpu.weight", "memory.current", "memory.max", "memory.stat"};
 static const uint32_t modes[KERNEL_CGROUP_FILES]={0755,0644,0644,0444,0644,0644,0444,
-    0644,0444,0444,0444,0444,0644,0644,0444,0644};
+    0644,0444,0444,0444,0444,0644,0644,0444,0644,0444};
 static struct kernel_cgroup root_group={.refs=1,.id=1,.linked=1};
 struct cgroup_namespace {
     struct kernel_namespace base;
@@ -114,7 +114,7 @@ struct kernel_cgroup *kernel_cgroup_get(struct kernel_cgroup *g)
 }
 static struct kernel_cgroup *free_group(struct kernel_cgroup *g)
 {
-    if(g->linked || g->members || g->dying_members || g->children || g->nodes || g->memory_pages)
+    if(g->linked || g->members || g->dying_members || g->children || g->nodes || cgroup_resident_pages(g))
         __builtin_trap();
     struct kernel_cgroup *p=g->parent;
     if(g->registered) {
@@ -134,10 +134,15 @@ void kernel_cgroup_put(struct kernel_cgroup *g)
 }
 
 extern uint32_t kernel_vfs_reap_pending;
-void kernel_cgroup_memory_release(struct kernel_cgroup *g,uint64_t pages)
+void kernel_cgroup_memory_adjust(struct kernel_cgroup *g,enum kernel_memory_class type,int64_t delta)
 {
-    if(pages)for(struct kernel_cgroup *p=g;p->parent;p=p->parent)
-        __atomic_fetch_sub(&p->memory_pages,pages,__ATOMIC_RELAXED);
+    for(struct kernel_cgroup *p=g;p->parent;p=p->parent)
+        __atomic_fetch_add(&p->memory_pages[type],delta,__ATOMIC_RELAXED);
+}
+
+void kernel_cgroup_memory_release(struct kernel_cgroup *g,uint64_t pages,enum kernel_memory_class type)
+{
+    if(pages)kernel_cgroup_memory_adjust(g,type,-(int64_t)pages);
     if(__atomic_fetch_sub(&g->refs,1,__ATOMIC_ACQ_REL)!=1)return;
     struct kernel_cgroup *first=__atomic_load_n(&retired_memory_groups,__ATOMIC_RELAXED);
     do g->retired_next=first;
@@ -160,7 +165,10 @@ void kernel_cgroup_memory_drain(void)
 }
 static struct kernel_vfs_timespec now(void)
 {uint64_t t=kernel_time_realtime_ns();return (struct kernel_vfs_timespec){t/1000000000,t%1000000000};}
-static unsigned kind(uint64_t id){return id&15;}
+#define CG_INODE_SHIFT 5U
+#define CG_INODE_STRIDE (1U<<CG_INODE_SHIFT)
+_Static_assert(KERNEL_CGROUP_FILES<=CG_INODE_STRIDE,"cgroup inode kind overflow");
+static unsigned kind(uint64_t id){return id&(CG_INODE_STRIDE-1);}
 static unsigned controller(unsigned k)
 {return k<CG_PIDS_MAX?0:k<CG_CPU_MAX?CGROUP_PIDS:k<CG_MEMORY_CURRENT?CGROUP_CPU:CGROUP_MEMORY;}
 static uint64_t *controller_inode(struct kernel_cgroup *g,unsigned bit)
@@ -168,7 +176,7 @@ static uint64_t *controller_inode(struct kernel_cgroup *g,unsigned bit)
 static unsigned controllers(const struct kernel_cgroup *g)
 {return (g->pids_inode?CGROUP_PIDS:0)|(g->cpu_inode?CGROUP_CPU:0)|(g->memory_inode?CGROUP_MEMORY:0);}
 static uint64_t ino(const struct kernel_cgroup *g,unsigned k)
-{return ((k<CG_PIDS_MAX?g->id:k<CG_CPU_MAX?g->pids_inode:k<CG_MEMORY_CURRENT?g->cpu_inode:g->memory_inode)<<4)|k;}
+{return ((k<CG_PIDS_MAX?g->id:k<CG_CPU_MAX?g->pids_inode:k<CG_MEMORY_CURRENT?g->cpu_inode:g->memory_inode)<<CG_INODE_SHIFT)|k;}
 /* Callers hold wait_domain: no object allocation, disposal or uaccess here. */
 static struct kernel_cgroup *find(uint64_t id)
 {for(struct kernel_cgroup *g=groups;g;g=g->all_next)if(g->id==id)return g;return NULL;}
@@ -344,7 +352,7 @@ static int root(struct kernel_vfs_instance *i,uint64_t *id,uint32_t *mode)
 static int lookup(struct kernel_vfs_instance *i,uint64_t parent,const char *name,size_t n,uint64_t *id,uint32_t *mode)
 {
     (void)i;if(kind(parent))return -KERNEL_ENOTDIR;
-    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *p=find(parent>>4);
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *p=find(parent>>CG_INODE_SHIFT);
     if(!p || !p->linked)return -KERNEL_ENOENT;
     for(unsigned k=1;k<KERNEL_CGROUP_FILES;k++)if(available(p,k)&&strlen(names[k])==n&&!memcmp(name,names[k],n)){
         *id=ino(p,k);*mode=p->stat[k].mode;return 0;}
@@ -358,7 +366,7 @@ static int open_inode(struct kernel_vfs_mount *m,const char *path,uint64_t id,ui
     struct kernel_vfs_node *n=&cn->node;int r=0;
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);unsigned k=kind(id);
-        struct kernel_cgroup *g=k>=CG_PIDS_MAX?find_control(id>>4,controller(k)):find(id>>4);
+        struct kernel_cgroup *g=k>=CG_PIDS_MAX?find_control(id>>CG_INODE_SHIFT,controller(k)):find(id>>CG_INODE_SHIFT);
         if(!g || !g->linked || !available(g,k))r=-KERNEL_ENOENT;
         else {
             n->inode=id;n->backend_data=kernel_cgroup_get(g);n->mode=g->stat[k].mode;n->uid=g->stat[k].uid;n->gid=g->stat[k].gid;
@@ -391,10 +399,10 @@ static int mkdir_inode(struct kernel_vfs_mount *m,uint64_t parent,const char *na
     kernel_raw_lock_init(&g->cpu_bandwidth,KERNEL_RAW_RANK_RUNQUEUE+1);
     struct kernel_vfs_timespec time=now();const struct kernel_credentials *c=kernel_credentials_current();int r=0;
     {
-        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *p=find(parent>>4);
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *p=find(parent>>CG_INODE_SHIFT);
         if(!p || !p->linked)r=-KERNEL_ENOENT;
         else if(child(p,name,length))r=-KERNEL_EEXIST;
-        else if(next_id+3>=UINT64_MAX/16)r=-KERNEL_ENOSPC;
+        else if(next_id+3>=UINT64_MAX/CG_INODE_STRIDE)r=-KERNEL_ENOSPC;
         else {
             for(unsigned k=1;k<KERNEL_CGROUP_FILES;k++)
                 if(available(p,k) && !strcmp(names[k],name)){r=-KERNEL_EEXIST;break;}
@@ -414,7 +422,7 @@ static int rmdir_inode(struct kernel_vfs_mount *m,uint64_t parent,const char *na
 {
     (void)m;struct kernel_cgroup *g;struct kernel_vfs_timespec time=now();
     {
-        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *p=find(parent>>4);
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);struct kernel_cgroup *p=find(parent>>CG_INODE_SHIFT);
         if(!p || kind(parent))return -KERNEL_ENOENT;
         g=child(p,name,strlen(name));if(!g)return -KERNEL_ENOENT;
         if(g->children || g->members)return -KERNEL_EBUSY;
@@ -472,10 +480,10 @@ static int dir_entry(struct kernel_vfs_file *f,uint64_t position,uint64_t *next,
     else {
         for(unsigned k=1;k<KERNEL_CGROUP_FILES;k++)if(position<=k+1 && available(g,k)){
             s=names[k];*id=ino(g,k);*next=k+2;*type=8;break;}
-        if(!s){struct kernel_cgroup *best=NULL;uint64_t after=position>16?position-16:0;
+        if(!s){struct kernel_cgroup *best=NULL;uint64_t after=position>KERNEL_CGROUP_FILES?position-KERNEL_CGROUP_FILES:0;
             for(struct kernel_cgroup *p=g->children;p;p=p->next)if(p->id>=after && (!best || p->id<best->id))best=p;
             if(!best)return 0;
-            s=best->name;*id=ino(best,0);*next=best->id+17;*type=4;}
+            s=best->name;*id=ino(best,0);*next=best->id+KERNEL_CGROUP_FILES+1;*type=4;}
     }
     size_t len=strlen(s);if(size<=len)return -KERNEL_ERANGE;memcpy(name,s,len+1);return 1;
 }
@@ -557,7 +565,7 @@ static int set_subtree_locked(struct kernel_cgroup *g,unsigned enable,unsigned d
             for(unsigned k=CG_PIDS_MAX;k<KERNEL_CGROUP_FILES;k++)
                 if((enable&controller(k)) && !strcmp(d->name,names[k]))return -KERNEL_EEXIST;
     }
-    if(needed>=UINT64_MAX/16-next_id)return -KERNEL_ENOSPC;
+    if(needed>=UINT64_MAX/CG_INODE_STRIDE-next_id)return -KERNEL_ENOSPC;
     if(!g->parent && (enable&CGROUP_PIDS))recount_pids();
     for(struct kernel_cgroup *c=g->children;c;c=c->next)
         for(unsigned bit=CGROUP_PIDS;bit<=CGROUP_MEMORY;bit<<=1) {
@@ -688,7 +696,7 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
     }
     if(k==CG_PROCS || k==CG_THREADS)return -KERNEL_EINVAL;
     const char *text="";
-    uint64_t value=0,period=0;
+    uint64_t value=0,period=0,stats[CG_MEM_COUNT];
     char list[24];
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
@@ -710,7 +718,11 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
             break;
         }
         case CG_CPU_WEIGHT:value=__atomic_load_n(&g->cpu_weight,__ATOMIC_RELAXED);break;
-        case CG_MEMORY_CURRENT:value=__atomic_load_n(&g->memory_pages,__ATOMIC_RELAXED)<<BOAROS_PAGE_SHIFT;break;
+        case CG_MEMORY_CURRENT:value=cgroup_resident_pages(g)<<BOAROS_PAGE_SHIFT;break;
+        case CG_MEMORY_STAT:
+            for(unsigned i=0;i<CG_MEM_COUNT;i++)
+                stats[i]=__atomic_load_n(&g->memory_pages[i],__ATOMIC_RELAXED);
+            break;
         case CG_MEMORY_MAX:
             value=__atomic_load_n(&g->memory_limit,__ATOMIC_RELAXED);
             if(value!=UINT64_MAX)value<<=BOAROS_PAGE_SHIFT;
@@ -718,6 +730,25 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
         }
     }
     char number[32],limits[48];
+    if(k==CG_MEMORY_STAT) {
+        static const char *const keys[CG_MEM_COUNT]={
+            [CG_MEM_ANON]="anon ", [CG_MEM_CACHE]="file ", [CG_MEM_SHMEM]="shmem ",
+            [CG_MEM_DIRTY]="file_dirty ", [CG_MEM_WRITEBACK]="file_writeback ",
+            [CG_MEM_ANON_THP]="anon_thp ",
+        };
+        stats[CG_MEM_CACHE]+=stats[CG_MEM_SHMEM];
+        size_t at=0;
+        for(unsigned i=0;i<CG_MEM_COUNT && *count<size;i++) {
+            size_t keylen=strlen(keys[i]);
+            copy_part(*offset,at,keys[i],keylen,bytes,size,count);
+            at+=keylen;
+            text=decimal(stats[i]<<BOAROS_PAGE_SHIFT,"",number);
+            size_t len=strlen(text);
+            copy_part(*offset,at,text,len,bytes,size,count);
+            at+=len;
+        }
+        *offset+=*count;return 0;
+    }
     if(k==CG_EVENTS)text=kernel_cgroup_populated(g)?"populated 1\nfrozen 0\n":"populated 0\nfrozen 0\n";
     else if(k==CG_CPU_MAX) {
         char quota[32];

@@ -27,8 +27,15 @@ struct kernel_cgroup *kernel_cgroup_get(struct kernel_cgroup *group)
     return NULL;
 }
 
-void kernel_cgroup_memory_release(struct kernel_cgroup *group, uint64_t pages)
+void kernel_cgroup_memory_adjust(struct kernel_cgroup *group, enum kernel_memory_class type, int64_t pages)
 {
+    (void)type;(void)pages;
+    if (group) __builtin_trap();
+}
+
+void kernel_cgroup_memory_release(struct kernel_cgroup *group, uint64_t pages, enum kernel_memory_class type)
+{
+    (void)type;
     (void)pages;
     if (group) __builtin_trap();
 }
