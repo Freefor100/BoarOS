@@ -139,6 +139,20 @@ make AARCH64_CPUS=4 shell-aarch64
 > - 构建系统默认从仓库附带的源码离线编译 `pahole`，把工具缓存到 `build/tools/pahole/`。它从内核调试信息生成类型信息。若宿主机已安装该工具，可直接运行 `make shell-riscv PAHOLE=pahole`。
 > - 启动提示 `Please press Enter to activate this console.` 后按回车进入 `/ #`，可执行 `uname -a`、`cat /proc/cpuinfo`、`zcat /proc/config.gz`、`ps` 等命令；输入 `poweroff -f` 安全卸载磁盘并关机。
 
+#### 进入命令行后，怎样查看设备和进程？
+
+内核先识别根盘并挂载 ext4，再运行盘上的 `/init`。BusyBox 读取 `/etc/inittab`，在启动串口命令行前依次挂载以下三个文件系统。
+
+| 挂载点 | 内容来源 | 在客机中查看 |
+| --- | --- | --- |
+| `/dev`（devtmpfs） | 内核已登记的设备节点。默认根盘对应 `/dev/vda`，串口对应 `/dev/ttyS0`。 | `ls -l /dev` |
+| `/sys`（sysfs） | 内核维护的设备属性。例如，根盘的逻辑块大小以字节为单位。 | `cat /sys/block/vda/queue/logical_block_size` |
+| `/proc`（procfs） | 进程与系统的运行状态。例如，当前进程能看到哪些挂载。 | `cat /proc/self/mountinfo` |
+
+制盘时这三个目录都是空的。启动时，内核根据登记的设备生成节点，因此单独添加一块受支持的磁盘，无须重新制盘。通过 `/` 可以访问根盘上的文件，`/dev/vda` 则是整块磁盘的设备文件。
+
+已有根盘会沿用盘内的启动配置。要保留旧盘并试用新版环境，可指定一个新目录，例如 `make shell-riscv ROOTFS_DIR=build/rootfs-new`。后续使用同一目录即可继续使用这块盘。
+
 ### 方式二：在 Docker 容器中构建与启动
 
 仓库根目录的 [Dockerfile](Dockerfile) 预装了 **RISC-V 64 与 LoongArch 64** 交叉工具链、QEMU 与 `pahole`（AArch64 环境配置见[工具链指南](docs/toolchain.md#四aarch64-开发环境配置)）：

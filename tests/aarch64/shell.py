@@ -183,13 +183,16 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
                 send(b"cat /proc/1/comm")
                 expect(rb"\ninit\r+\n")
                 expect(rb"/ # ")
+                send(b"test -b /dev/vda && test -c /dev/ttyS0 && "
+                     b"cat /sys/block/vda/queue/logical_block_size")
+                expect(rb"\n512\r+\n")
+                expect(rb"/ # ")
                 send(b"echo '" + PROOF + b"' >/aarch64-proof; cat /aarch64-proof")
                 expect(rb"\n" + re.escape(PROOF) + rb"\r+\n")
                 expect(rb"/ # ")
                 if pci_network:
                     btf = hashlib.sha256((kernel.parent / "btf/vmlinux.btf").read_bytes()).hexdigest()
-                    send(b"busybox mkdir -p /sys && busybox mount -t sysfs sysfs /sys && "
-                         b"busybox sha256sum /sys/kernel/btf/vmlinux && busybox umount /sys")
+                    send(b"busybox sha256sum /sys/kernel/btf/vmlinux")
                     expect(rb"\n" + btf.encode() + rb"  /sys/kernel/btf/vmlinux\r+\n")
                     expect(rb"/ # ")
                 if rng_probe:
@@ -294,7 +297,7 @@ def verify(qemu, kernel, disk, memory, entry_level, directory, rng_probe, cpus, 
         log.with_suffix(".fsck.log").write_bytes(fsck.stdout)
         raise SystemExit(f"AArch64 {label}: ext4 check failed. See {log.with_suffix('.fsck.log')}")
     image.unlink()
-    checks = "BusyBox, procfs, root persistence and poweroff"
+    checks = "BusyBox, devtmpfs, sysfs, procfs, root persistence and poweroff"
     if rng_probe:
         checks += ", network and RNG" if pci_network else ", VirtIO net and RNG"
     if smp_check:
