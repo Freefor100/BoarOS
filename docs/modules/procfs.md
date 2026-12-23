@@ -14,7 +14,8 @@
 | `/proc/config.gz` | 只读文件（`0444`） | 以 gzip 格式公开当前内核的构建配置。`zcat /proc/config.gz` 可查看构建目标、处理器容量、页大小和编入的功能。 |
 | `/proc/stat` | 只读快照（`0444`） | 汇总及逐核处理器时间、中断总数、上下文切换、启动时间、累计创建任务数，以及当前可运行和等待块设备输入输出的任务数。 |
 | `/proc/diskstats` | 只读快照（`0444`） | 按块设备列出已完成的读、写和缓存刷新请求，包含传输扇区数、累计耗时和在途请求数。字段顺序与 `/sys/block/*/stat` 一致。 |
-| `/proc/meminfo`、`/proc/uptime` | 只读快照（`0444`） | 物理内存快照（KiB：`MemTotal/Free/Available/Buffers/Cached/Shmem/Dirty/Writeback` 等）与系统运行/空闲时长 |
+| `/proc/swaps` | 只读快照（`0444`） | 交换设备路径、类型、容量、已用量和优先级。容量和已用量以 1024 字节为单位。 |
+| `/proc/meminfo`、`/proc/uptime` | 只读快照（`0444`） | 物理内存快照（KiB：`MemTotal/Free/Available/Buffers/Cached/Shmem/Dirty/Writeback/SwapTotal/SwapFree` 等）与系统运行/空闲时长 |
 | `/proc/filesystems`、`/proc/mounts` | 只读快照 / 符号链接 | 已注册文件系统类型表（非块设备带 `nodev`）；`/proc/mounts` 指向 `self/mounts` |
 | `/proc/self`、`/proc/thread-self` | 动态符号链接 | 每次解析动态返回调用者的 `<TGID>` 或 `<TGID>/task/<TID>`（在当前挂载的 PID 命名空间不可见时返回 `-ENOENT`） |
 | `/proc/kpageflags` | 二进制只读（属主可读） | 按物理页帧号（PFN × 8）查询 `KPF_DIRTY`、`KPF_WRITEBACK`、`KPF_BUDDY` 三项真实标志 |
@@ -110,7 +111,7 @@ flowchart LR
 ### 4.2 逐页内存观测（`pagemap` 与 `kpageflags`）
 
 为了支持调试器、性能分析工具和内存管理测试观察虚拟页与物理页帧的真实映射状态，BoarOS 实现了两个 8 字节对齐的二进制逐页查询接口：
-- **`/proc/<pid>/pagemap`**（及线程 `task/<tid>/pagemap`）：字节偏移为 `虚拟页号 × 8`，分批检查页表项而不触发缺页，正确反映 `PROT_NONE` 已驻留页、大页内各基页真实偏移、文件/共享页标志（私有文件页经写时复制后清除文件页标志）。打开时校验跨进程观察权限并获取目标 MM 弱引用，只有打开者具备 `CAP_SYS_ADMIN` 时才暴露物理页帧号（PFN）；目标地址空间释放后读取返回 EOF，不会随 `exec` 或 PID 复用切换目标。
+- **`/proc/<pid>/pagemap`**（及线程 `task/<tid>/pagemap`）：字节偏移为 `虚拟页号 × 8`，分批检查页表项而不触发缺页，正确反映 `PROT_NONE` 已驻留页、大页内各基页真实偏移、文件/共享页标志（私有文件页经写时复制后清除文件页标志）。打开时校验跨进程观察权限并获取目标 MM 弱引用，换出页的第 62 位置一，第 63 位清零。只有打开者具备 `CAP_SYS_ADMIN` 时才显示物理页帧号或交换槽编号（从第 5 位开始，低 5 位为交换区编号 0）；目标地址空间释放后读取返回 EOF，不会随 `exec` 或 PID 复用切换目标。
 - **`/proc/kpageflags`**：字节偏移为 `PFN × 8`，输出物理页的 `KPF_DIRTY`（页缓存存在未写回修改）、`KPF_WRITEBACK`（正在写回）与 `KPF_BUDDY`（伙伴分配器空闲块首），物理空洞返回 0，越过最高受管页帧返回 EOF。
 
 ---

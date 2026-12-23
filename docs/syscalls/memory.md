@@ -174,13 +174,23 @@
   ```
 - **支持范围与限制**：`addr` 须页对齐，检测硬件 PTE、大页、内存对象及文件页缓存驻留状态并按页写入 `vec`（`1` 常驻 / `0` 未驻留，不触发缺页）；存在未映射空洞返 `-ENOMEM`。
 
+## `swapon`
+
+三架构编号均为 224。调用 `int swapon(const char *path, int flags)` 时，内核要求调用者具备系统管理能力 `CAP_SYS_ADMIN`，再按调用者的挂载视图查找设备。例如，若 `/dev/vdb` 是已经用 `mkswap` 初始化的专用交换盘，`swapon("/dev/vdb", 0)` 会独占设备并读取第一页。内核检查第 1 版格式的 `SWAPSPACE2` 标记、末页编号与坏页表。制盘页大小须与内核基页大小一致。页头与坏页均从容量中扣除。
+
+成功返回 0。调用者可用 `SWAP_FLAG_PREFER | 7` 指定优先级 7，在 `/proc/swaps` 中读取。当前同时支持一个块设备或分区。重复启用同一设备时返回 `EBUSY`，再启用另一设备时返回 `ENOSPC`。格式错误返回 `EINVAL`。普通交换文件和要求设备丢弃旧数据的标志返回 `EOPNOTSUPP`。
+
+## `swapoff`
+
+三架构编号均为 225。`int swapoff(const char *path)` 同样要求 `CAP_SYS_ADMIN`。例如，`swapoff("/dev/vdb")` 先停止向该设备分配新槽，再将仍有效的页面读回各自的地址空间。所有槽归还后，内核解除设备独占并返回 0。设备仍在换出时可返回 `EBUSY`。若内存不足或设备读取失败，内核恢复交换区的使用，已经读回的页留在内存中，未读回的页仍由原交换槽保存。
+
 ## `madvise`
 
 - **编号与原型**：RV64 / LA64 / AArch64 `233`（[kernel/syscall/memory.c](../../kernel/syscall/memory.c)与 [mm/mm.c](../../mm/mm.c)）
   ```c
   int madvise(void *addr, size_t length, int advice);
   ```
-- **支持与不支持**：支持 `NORMAL(0)`、`RANDOM(1)`、`SEQUENTIAL(2)`、`WILLNEED(3，限文件映射)`、`DONTNEED(4)`、`FREE(8)`、`REMOVE(9)`、`DONTFORK(10)`、`DOFORK(11)`、`HUGEPAGE(14)`、`NOHUGEPAGE(15)`、`DONTDUMP(16)`、`DODUMP(17)`、`WIPEONFORK(18)`、`KEEPONFORK(19)`、`POPULATE_READ(22)`、`POPULATE_WRITE(23)` 与 `COLLAPSE(25)`；**`MERGEABLE(12)`、`UNMERGEABLE(13)`、`COLD(20)`、`PAGEOUT(21)`、`DONTNEED_LOCKED(24)`、`HWPOISON(100)` 与 `SOFT_OFFLINE(101)` 返 `-EINVAL`**。含空洞返 `-ENOMEM`。
+- **支持与不支持**：支持 `NORMAL(0)`、`RANDOM(1)`、`SEQUENTIAL(2)`、`WILLNEED(3，文件预读或匿名页换入)`、`DONTNEED(4)`、`FREE(8)`、`REMOVE(9)`、`DONTFORK(10)`、`DOFORK(11)`、`HUGEPAGE(14)`、`NOHUGEPAGE(15)`、`DONTDUMP(16)`、`DODUMP(17)`、`WIPEONFORK(18)`、`KEEPONFORK(19)`、`PAGEOUT(21，独占的私有匿名基页)`、`POPULATE_READ(22)`、`POPULATE_WRITE(23)` 与 `COLLAPSE(25)`；**`MERGEABLE(12)`、`UNMERGEABLE(13)`、`COLD(20)`、`DONTNEED_LOCKED(24)`、`HWPOISON(100)` 与 `SOFT_OFFLINE(101)` 返 `-EINVAL`**。含空洞返 `-ENOMEM`。
 
 ## `riscv_hwprobe`
 

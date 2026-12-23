@@ -12,7 +12,7 @@ struct kernel_credentials;
 struct kernel_open_file_description;
 struct kernel_namespace;
 struct cgroup_node;
-#define KERNEL_CGROUP_FILES 22U
+#define KERNEL_CGROUP_FILES 23U
 enum { CGROUP_PIDS=1U, CGROUP_CPU=2U, CGROUP_MEMORY=4U };
 struct kernel_cgroup_control {
     const struct kernel_namespace *ns;
@@ -37,7 +37,7 @@ struct kernel_cgroup {
     uint64_t cpu_vruntime[BOAROS_MAX_CPUS],cpu_child_clock[BOAROS_MAX_CPUS];
     uint32_t cpu_weight;
     uint64_t memory_pages[CG_MEM_COUNT],memory_limit;
-    uint64_t memory_min,memory_low,swap_limit;
+    uint64_t memory_min,memory_low,swap_limit,swap_pages;
     uint64_t memory_events[CG_EVENT_COUNT];
     bool oom_group;
     uint64_t protection_epoch,effective_min,effective_low,low_scan,low_floor;

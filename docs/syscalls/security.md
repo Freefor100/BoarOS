@@ -191,7 +191,7 @@
   ```c
   int sysinfo(struct sysinfo *info);
   ```
-- **支持范围与限制**：写入 `112` 字节 `struct sysinfo`（`mem_unit = 1`），输出 `uptime`、`loads[3]`、`totalram`、`freeram`、`sharedram`、`bufferram` 与 `procs`（因无交换区与高位区，`totalswap`/`freeswap`/`totalhigh`/`freehigh` 恒为 `0`）。
+- **支持范围与限制**：写入 `112` 字节 `struct sysinfo`（`mem_unit = 1`），输出 `uptime`、`loads[3]`、`totalram`、`freeram`、`sharedram`、`bufferram` 与 `procs`。`totalswap` 和 `freeswap` 分别报告交换区的可用总容量和剩余容量，单位为字节。高位内存字段 `totalhigh` 和 `freehigh` 为 `0`。
 
 ## `add_key`
 

@@ -128,6 +128,8 @@
 #define PROC_KEY_USERS_INODE (PROC_IPV4_TAG_DEFAULT_INODE + 1U)
 #define PROC_SME_DEFAULT_INODE (PROC_KEY_USERS_INODE + 1U)
 #define PROC_CONFIG_INODE (PROC_SME_DEFAULT_INODE + 1U)
+#define PROC_SWAPS_INODE (PROC_CONFIG_INODE + 1U)
+#include <kernel/swap.h>
 
 static int proc_ipv4_tag_value(uint64_t inode)
 {
@@ -234,6 +236,7 @@ static const struct proc_root_entry {
     uint8_t type;
 } proc_root_entries[] = {
     {".", PROC_ROOT_INODE, 4}, {"..", PROC_ROOT_INODE, 4},
+    {"swaps", PROC_SWAPS_INODE, 8},
     {"meminfo", PROC_MEMINFO_INODE, 8}, {"uptime", PROC_UPTIME_INODE, 8},
     {"self", PROC_SELF_INODE, 10}, {"mounts", PROC_MOUNTS_INODE, 10},
     {"sys", PROC_SYS_INODE, 4}, {"thread-self", PROC_THREAD_SELF_INODE, 10},
@@ -1008,6 +1011,11 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         return 0;
     }
 #endif
+    if (length==5 && !memcmp(name,"swaps",5)) {
+        *inode=PROC_SWAPS_INODE;
+        *mode=KERNEL_VFS_S_IFREG|0444U;
+        return 0;
+    }
     if (length == 7U && !memcmp(name, "meminfo", length)) {
         *inode = PROC_MEMINFO_INODE;
         *mode = KERNEL_VFS_S_IFREG | 0444U;
@@ -1093,7 +1101,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
     struct kernel_vfs_instance *instance = mount->private_data;
     struct kernel_vfs_node *node = 0;
     (void)path;
-    if ((inode != PROC_ROOT_INODE && inode != PROC_MEMINFO_INODE && inode != PROC_CPUINFO_INODE &&
+    if ((inode != PROC_ROOT_INODE && inode != PROC_SWAPS_INODE && inode != PROC_MEMINFO_INODE && inode != PROC_CPUINFO_INODE &&
 #ifdef BOAROS_PROC_CONFIG
          inode != PROC_CONFIG_INODE &&
 #endif
@@ -1159,7 +1167,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
         (inode >= (UINT64_C(1) << 30U) &&
          (mode & KERNEL_VFS_S_IFMT) !=
             (proc_kind_mode(proc_inode_kind(inode)) & KERNEL_VFS_S_IFMT)) ||
-        ((inode == PROC_MEMINFO_INODE || inode == PROC_CPUINFO_INODE ||
+        ((inode == PROC_MEMINFO_INODE || inode==PROC_SWAPS_INODE || inode == PROC_CPUINFO_INODE ||
 #ifdef BOAROS_PROC_CONFIG
           inode == PROC_CONFIG_INODE ||
 #endif
@@ -3560,7 +3568,7 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
             identity != proc_inode_identity(node->inode)) return -KERNEL_ENOENT;
         return proc_mounts_snapshot(node, heap, buffer, length);
     }
-    if (node->inode != PROC_MEMINFO_INODE && node->inode != PROC_FILESYSTEMS_INODE &&
+    if (node->inode != PROC_MEMINFO_INODE && node->inode!=PROC_SWAPS_INODE && node->inode != PROC_FILESYSTEMS_INODE &&
         node->inode != PROC_VERSION_INODE &&
         node->inode != PROC_UPTIME_INODE &&
         node->inode != PROC_PID_MAX_INODE) return -KERNEL_EINVAL;
@@ -3570,7 +3578,8 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
     if (status != KERNEL_HEAP_STATUS_OK)
         return status == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     size_t used = 0U;
-    if (node->inode==PROC_VERSION_INODE) {
+    if(node->inode==PROC_SWAPS_INODE)used=kernel_swap_report(data,1024);
+    else if (node->inode==PROC_VERSION_INODE) {
         struct kernel_utsname name;
         kernel_uts_snapshot(kernel_uts_initial(),&name);
         const char *fields[]={name.sysname," version ",name.release," ",name.version,"\n"};
@@ -3607,6 +3616,7 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
         uint64_t bytes[] = {memory.total, memory.free, memory.available,
             memory.buffers, memory.cached, memory.shared, memory.dirty,
             memory.writeback, 0, 0, 0};
+        if(kernel_swap_active())kernel_swap_totals(&bytes[9],&bytes[10]);
         for (unsigned i = 0; i < sizeof(bytes) / sizeof(bytes[0]); i++)
             used += append_kib(data + used, names[i], bytes[i]);
         used+=append_kib(data+used,"AnonHugePages:  ",

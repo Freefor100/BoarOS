@@ -1,0 +1,133 @@
+/* Run only in a disposable guest with an unused mkswap-formatted second disk. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/mount.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define CHECK(c) do { if(!(c)){dprintf(2,"SWAP FAIL %d %s errno=%d\n",__LINE__,#c,errno);exit(1);} }while(0)
+static size_t page;
+static int map;
+static uint64_t entry(void *p)
+{
+    uint64_t value;
+    CHECK(pread(map,&value,8,(uintptr_t)p/page*8)==8);
+    return value;
+}
+static void put(const char *path,const char *value)
+{
+    int fd=open(path,O_WRONLY);CHECK(fd>=0);
+    CHECK(write(fd,value,strlen(value))==(ssize_t)strlen(value));CHECK(!close(fd));
+}
+static uint64_t get(const char *path)
+{
+    char b[64]={0};int fd=open(path,O_RDONLY);CHECK(fd>=0);
+    CHECK(read(fd,b,sizeof(b)-1)>0);close(fd);return strtoull(b,NULL,10);
+}
+static unsigned long used(void)
+{
+    struct sysinfo info;CHECK(!sysinfo(&info));
+    return (info.totalswap-info.freeswap)*info.mem_unit;
+}
+static unsigned char *allocate(size_t len)
+{
+    unsigned char *p=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+    CHECK(p!=MAP_FAILED && !madvise(p,len,MADV_NOHUGEPAGE));
+    for(size_t i=0;i<len;i++)p[i]=(unsigned char)(i*13+i/page+1);
+    return p;
+}
+static void verify(const unsigned char *p,size_t len)
+{
+    for(size_t i=0;i<len;i++)CHECK(p[i]==(unsigned char)(i*13+i/page+1));
+}
+static void child_ok(pid_t pid)
+{
+    int status;CHECK(waitpid(pid,&status,0)==pid);if(status)printf("child status %x\n",status);CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
+}
+int main(int argc,char **argv)
+{
+    if(argc!=2 || strcmp(argv[1],"guest-test"))return 2;
+    setbuf(stdout,NULL);
+    page=sysconf(_SC_PAGESIZE);
+    map=open("/proc/self/pagemap",O_RDONLY);CHECK(map>=0);
+    const char *dev="/dev/vdb";
+    CHECK(syscall(SYS_swapon,dev,0x80000000U)==-1 && errno==EINVAL);
+    CHECK(syscall(SYS_swapoff,dev)==-1 && errno==EINVAL);
+    pid_t child=fork();CHECK(child>=0);
+    if(!child) {
+        CHECK(!setuid(1000));
+        CHECK(syscall(SYS_swapon,dev,0)==-1 && errno==EPERM);
+        _exit(0);
+    }
+    child_ok(child);
+    CHECK(!syscall(SYS_swapon,dev,0x8007));
+    CHECK(syscall(SYS_swapon,dev,0)==-1 && errno==EBUSY);
+    CHECK(open(dev,O_RDWR|O_EXCL)==-1 && errno==EBUSY);
+    struct sysinfo info;CHECK(!sysinfo(&info) && info.totalswap>0 && used()==0);
+    char report[512]={0};int fd=open("/proc/swaps",O_RDONLY);
+    CHECK(fd>=0 && read(fd,report,sizeof(report)-1)>0 && strstr(report,dev));close(fd);
+    puts("SWAP activated");
+    size_t len=32*page;
+    unsigned char *p=allocate(len);
+    CHECK(!madvise(p,len,MADV_PAGEOUT));
+    printf("SWAP pageout used=%lu entry=%llx\n",used(),(unsigned long long)entry(p));
+    CHECK(used()==len && entry(p)>>62==1);
+    CHECK(!madvise(p,page,MADV_WILLNEED) && used()==len-page);
+    verify(p,len);
+    CHECK(!used() && entry(p)>>63);
+    CHECK(!mlock(p,page));
+    CHECK(madvise(p,page,MADV_PAGEOUT)==-1 && errno==EINVAL);
+    CHECK(!munlock(p,page));
+    CHECK(!madvise(p,len,MADV_PAGEOUT));
+    CHECK(!madvise(p,page,MADV_DONTNEED) && !entry(p) && !*p);
+    for(size_t i=0;i<page;i++)p[i]=(unsigned char)(i*13+1);
+    child=fork();CHECK(child>=0);
+    if(!child) {verify(p,len);p[0]=33;_exit(0);}
+    child_ok(child);verify(p,len);
+    CHECK(!munmap(p,len));p=allocate(len);
+    CHECK(!madvise(p,len,MADV_PAGEOUT) && used());
+    CHECK(!munmap(p,len) && !used());
+    puts("SWAP data and fork passed");
+    CHECK(!mkdir("/cg",0755) && !mount("none","/cg","cgroup2",0,NULL));
+    put("/cg/cgroup.subtree_control","+memory");
+    CHECK(!mkdir("/cg/a",0755));
+    child=fork();CHECK(child>=0);
+    if(!child) {
+        put("/cg/a/cgroup.procs","0");
+        put("/cg/a/memory.swap.max","0");
+        unsigned char *b=allocate(4U<<20);
+        CHECK(!madvise(b,page,MADV_PAGEOUT) && !used());
+        put("/cg/a/memory.swap.max","8M");
+        put("/cg/a/memory.max","3M");
+        printf("SWAP pressure resident=%llu swap=%llu\n",(unsigned long long)get("/cg/a/memory.current"),
+            (unsigned long long)get("/cg/a/memory.swap.current"));
+        CHECK(get("/cg/a/memory.current")<=(3U<<20) && get("/cg/a/memory.swap.current")>0);
+        CHECK(syscall(SYS_swapoff,dev)==-1 && errno==ENOMEM);
+        verify(b,4U<<20);
+        CHECK(get("/cg/a/memory.current")<=(3U<<20));
+        put("/cg/a/memory.max","max");
+        verify(b,4U<<20);
+        CHECK(!madvise(b,4U<<20,MADV_PAGEOUT) && used());
+        _exit(0);
+    }
+    child_ok(child);
+    CHECK(!used() && !get("/cg/a/memory.swap.current"));
+    CHECK(!rmdir("/cg/a") && !umount("/cg"));
+    p=allocate(len);
+    CHECK(!madvise(p,len,MADV_PAGEOUT) && used()==len);
+    CHECK(!mprotect(p,page,PROT_NONE));
+    CHECK(!syscall(SYS_swapoff,dev) && !sysinfo(&info) && !info.totalswap);
+    CHECK(!mprotect(p,page,PROT_READ));
+    verify(p,len);CHECK(!munmap(p,len));
+    fd=open(dev,O_RDWR|O_EXCL);CHECK(fd>=0);close(fd);
+    CHECK(!syscall(SYS_swapon,dev,0));
+    puts("SWAP PASS");return 0;
+}

@@ -1,4 +1,10 @@
 #include <kernel/memory_cgroup.h>
+#include <kernel/swap.h>
+#include <kernel/block.h>
+#if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
+#pragma weak kernel_block_read_at
+#pragma weak kernel_block_write_at
+#endif
 #include <kernel/aio.h>
 #include <kernel/vdso.h>
 #include <kernel/mm_backend.h>
@@ -182,6 +188,9 @@ struct anonymous_access {
 struct kernel_mm_record {
     struct kernel_mm_retired_sources retired_sources;
     uint64_t futex_id;
+    struct swap_slot *swapped;
+    uint32_t swap_count;
+    uint64_t swap_cursor;
     uint32_t references;
     uint32_t users;
     uint32_t record_references; /* MM owner and weak pagemap/userfaultfd handles. */
@@ -401,6 +410,8 @@ static inline uint32_t user_vma_permissions(uint32_t permissions)
 
 static uint32_t backend_permissions_from_mm(uint32_t permissions);
 static enum kernel_mm_status unmap_space_range(struct kernel_mm_record *,uint64_t,uint64_t);
+static void swap_discard(struct kernel_mm_record *,uint64_t,uint64_t);
+static uint64_t swap_pagemap(struct kernel_mm_record *,uint64_t,int);
 static enum kernel_mm_status unmap_space_range_mode(struct kernel_mm_record *,uint64_t,uint64_t,int);
 static enum kernel_mm_status unmap_vma_space_range(struct kernel_mm_record *,uint64_t,uint64_t);
 static enum kernel_mm_status split_thp_boundaries(struct kernel_mm_record *,uint64_t,uint64_t);
@@ -2386,7 +2397,7 @@ int kernel_mm_pagemap_read(const struct kernel_mm_pagemap *view, uint64_t first,
         struct kernel_mm_leaf leaf;
         enum arch_mmu_status status = arch_mmu_user_leaf_snapshot(&record->space, address, &leaf);
         if (status == ARCH_MMU_STATUS_NOT_MAPPED) {
-            entries[i] = 0;
+            entries[i] = record->swapped ? swap_pagemap(record,address,show_pfn) : 0;
             continue;
         }
         if (status != ARCH_MMU_STATUS_OK) return -KERNEL_EIO;
@@ -4806,6 +4817,7 @@ static enum kernel_mm_status unmap_space_range(
         enum kernel_mm_status status=split_thp_boundaries(record,start,end);
         if (status) return status;
     }
+    if(record->swapped)swap_discard(record,start,end);
     return unmap_space_range_mode(record,start,end,0);
 }
 
@@ -6048,6 +6060,8 @@ static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
 /* A large translation must first become inaccessible on every CPU. After
  * that, an exclusive allocation can change ownership shape without copying.
  * A fork alias or a pipe reference retains the old compound allocation. */
+#include "swap.inc"
+
 static enum kernel_mm_status split_thp_leaf(struct kernel_mm_record *record,
     const struct kernel_mm_leaf *leaf)
 {
@@ -6721,6 +6735,7 @@ enum kernel_mm_status kernel_mm_release_for_task(struct kernel_mm *mm,const stru
         lazy_unregister(record);
         KERNEL_LOCK_SCOPE(retire);
         kernel_rwlock_write(&record->operations,&retire);
+        if(record->swapped)swap_discard(record,0,UINT64_MAX);
         if (pin_state_read(&record->access_pins) || pin_state_read(&record->write_pins) || mm_active_cpus(record) ||
             record->pending_retirement || record->retired_file_mappings || record->retired_shared_anon || record->retired_huge_maps) __builtin_trap();
 #if BOAROS_MAX_CPUS > 1 && (defined(BOAROS_ARCH_AARCH64) || defined(BOAROS_ARCH_LOONGARCH))
@@ -6850,6 +6865,7 @@ uint64_t kernel_mm_oom_pages(const struct kernel_mm *mm)
     uint64_t pages=__atomic_load_n(&space->leaf_pages,__ATOMIC_RELAXED);
     pages+=__atomic_load_n(&space->protected_pages,__ATOMIC_RELAXED);
     pages+=__atomic_load_n(&space->table_pages,__ATOMIC_RELAXED);
+    pages+=__atomic_load_n(&mm->record->swap_count,__ATOMIC_RELAXED);
     return pages;
 }
 
@@ -7836,6 +7852,10 @@ enum kernel_mm_status kernel_mm_fork_context(struct kernel_mm *destination,
         __atomic_fetch_sub(&record->aio_fork_waiters,1,__ATOMIC_ACQ_REL);
         if (op_status) return op_status;
     }
+    if(record->swapped) {
+        op_status=swap_restore_range(record,0,UINT64_MAX);
+        if(op_status)return op_status;
+    }
     close_pins(&operation, 1);
     return mm_fork_impl(destination, source, operation.record, context);
 }
@@ -8131,6 +8151,8 @@ int kernel_mm_mremap(struct kernel_mm *mm, uint64_t old_address,
     if (status) return status == KERNEL_MM_STATUS_CONFLICT ? -KERNEL_EAGAIN : -KERNEL_ENOMEM;
     struct kernel_mm_record *record;
     if (mutable_vma_record(mm, &record)) return -KERNEL_ENOMEM;
+    if(record->swapped && old_size<=UINT64_MAX-old_address &&
+       swap_restore_range(record,old_address,old_address+old_size))return -KERNEL_ENOMEM;
     struct kernel_vma source;
     if (old_address >= ARCH_MMU_USER_LIMIT ||
         kernel_vma_set_lookup(record->vmas, old_address, &source)) return -KERNEL_EFAULT;
@@ -9285,6 +9307,7 @@ static void select_anonymous_window(struct kernel_mm_record *record,
     const struct kernel_vma *vma = &view->vma;
     const uint64_t page = BOAROS_PAGE_SIZE;
     const struct anonymous_access *history = &record->anonymous_access[kernel_cpu_logical_id()][write];
+    if(record->swapped)return;
     uint64_t previous = history->last;
     if (previous < vma->start || previous >= vma->end) return;
     int direction = address == previous + page ? 1 : address + page == previous ? -1 : 0;
@@ -10603,6 +10626,15 @@ static __attribute__((noinline)) int try_shared_anonymous_read_fault(struct mm_o
 static enum kernel_mm_status dispatch_fault(struct mm_operation *operation, uint64_t address,
     uint32_t access, struct fault_vma *view, int force)
 {
+    if(operation->record->swapped) {
+        struct swap_slot *s=swap_find(operation->record,address);
+        if(s) {
+            if(operation->shared)return KERNEL_MM_STATUS_CONFLICT;
+            enum kernel_mm_status status=swap_restore(operation->record,s);
+            if(status)return status;
+            if(!force && !operation->fault_pin)return KERNEL_MM_STATUS_OK;
+        }
+    }
     /* Stack growth and explicit population choose the effective access
      * after the initial lookup. Hardware faults already handled this. */
     if (fault_needs_anon_history(&view->vma, access, force)) {
@@ -10682,7 +10714,7 @@ static enum kernel_mm_status resolve_user_fault(struct kernel_mm *mm,
             }
             status = grow_fault_stack(operation.record, address, access, &view.vma, &view.generation);
         }
-        if (!status && operation.shared && (huge_vma(&view.vma) ||
+        if (!status && operation.shared && (operation.record->swapped || huge_vma(&view.vma) ||
             (view.vma.flags&(KERNEL_VMA_SECRET|KERNEL_VMA_THP_TRACKED)))) { shared=0;continue; }
         if (!status) status = dispatch_fault(&operation, address, access, &view, force);
         if (status!=KERNEL_MM_STATUS_CONFLICT || current_pins(mm) ||
@@ -11660,7 +11692,7 @@ static int populate_range(struct kernel_mm *mm, uint64_t start, uint64_t end,
         struct fault_vma view;
         enum kernel_mm_status status = read_fault_vma(&operation, start, &view, 0, 0);
         if (status) return -KERNEL_ENOMEM;
-        if ((huge_vma(&view.vma)||(view.vma.flags&KERNEL_VMA_THP_TRACKED)) && operation.shared) {
+        if ((operation.record->swapped || huge_vma(&view.vma)||(view.vma.flags&KERNEL_VMA_THP_TRACKED)) && operation.shared) {
             mm_operation_end(&operation);operation.shared=0;
             if (mm_operation_begin(mm,&operation) || read_fault_vma(&operation,start,&view,0,0)) return -KERNEL_EAGAIN;
         }
@@ -11759,7 +11791,7 @@ static int advise_file(struct mm_operation *operation, const struct kernel_vma *
     struct kernel_open_file_description *file = 0;
     _Atomic uint32_t *borrow = 0;
     uint64_t offset = vma->backing_offset + address - vma->start;
-    if (vma->kind == KERNEL_VMA_KIND_ANONYMOUS) return -KERNEL_EBADF;
+    if (vma->kind == KERNEL_VMA_KIND_ANONYMOUS) return 0;
     if (vma->kind == KERNEL_VMA_KIND_ANON_SHARED || vma->kind == KERNEL_VMA_KIND_SYSV_SHM ||
         vma->kind == KERNEL_VMA_KIND_OBJECT_SHARED)
         return 0; /* shmem has no swap-in work in this kernel. */
@@ -11777,7 +11809,6 @@ static int advise_file(struct mm_operation *operation, const struct kernel_vma *
             if (offset < run->start || offset >= run->end) continue;
             uint64_t limit = address + run->end - offset;
             if (*end > limit) *end = limit;
-            if (run->kind == KERNEL_ELF64_SOURCE_RUN_ZERO) return -KERNEL_EBADF;
             if (run->kind != KERNEL_ELF64_SOURCE_RUN_FILE) return 0;
             offset = run->file_offset + offset - run->start;
             break;
@@ -12088,7 +12119,7 @@ int kernel_mm_madvise(struct kernel_mm *mm, uint64_t address, uint64_t length, i
     int dump_policy=advice==KERNEL_MM_ADVICE_DONTDUMP || advice==KERNEL_MM_ADVICE_DODUMP;
     int populate=advice==KERNEL_MM_ADVICE_POPULATE_READ || advice==KERNEL_MM_ADVICE_POPULATE_WRITE;
     int thp=advice==KERNEL_MM_ADVICE_HUGEPAGE || advice==KERNEL_MM_ADVICE_NOHUGEPAGE || advice==KERNEL_MM_ADVICE_COLLAPSE;
-    if ((!fork_policy && !dump_policy && !populate && !thp && advice != KERNEL_MM_ADVICE_REMOVE && advice != KERNEL_MM_ADVICE_FREE &&
+    if ((!fork_policy && !dump_policy && !populate && !thp && advice!=KERNEL_MM_ADVICE_PAGEOUT && advice != KERNEL_MM_ADVICE_REMOVE && advice != KERNEL_MM_ADVICE_FREE &&
         (advice < KERNEL_MM_ADVICE_NORMAL || advice > KERNEL_MM_ADVICE_DONTNEED)) ||
         (address & BOAROS_PAGE_MASK) || length > UINT64_MAX - BOAROS_PAGE_MASK) return -KERNEL_EINVAL;
     uint64_t rounded = (length + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK;
@@ -12107,7 +12138,7 @@ int kernel_mm_madvise(struct kernel_mm *mm, uint64_t address, uint64_t length, i
         struct kernel_mm_record *r=discard.record;
         KERNEL_LOCK_SCOPE(area);
         kernel_rwlock_read(&r->vma_lock,&area);
-        if (plain_anonymous_range(r,address,end) &&
+        if (!r->swapped && plain_anonymous_range(r,address,end) &&
             mm_range_claim_try_acquire(r,&discard.claim,address,end)) {
             discard.range_claimed=1;
             kernel_lock_release(&area);
@@ -12137,19 +12168,32 @@ int kernel_mm_madvise(struct kernel_mm *mm, uint64_t address, uint64_t length, i
             if (address&(ARCH_MMU_HUGE_SIZE-1)) return -KERNEL_EINVAL;
             if (advice!=KERNEL_MM_ADVICE_DONTNEED && (finish&(ARCH_MMU_HUGE_SIZE-1))) return -KERNEL_EINVAL;
         }
-        if (advice == KERNEL_MM_ADVICE_DONTNEED) {
+        if (advice==KERNEL_MM_ADVICE_PAGEOUT) {
+            if((vma.flags&KERNEL_VMA_LOCK_MASK) || huge_vma(&vma))return -KERNEL_EINVAL;
+            if(kernel_swap_active() && swap_eligible(&vma) && !current_pins(mm)) {
+                if(!operation.pins_closed)close_pins(&operation,0);
+                swap_range(record,mm->record_page_address,&vma,address,finish,NULL,UINT64_MAX);
+            }
+        } else if (advice == KERNEL_MM_ADVICE_DONTNEED) {
             if (vma.flags & KERNEL_VMA_LOCKED) return -KERNEL_EINVAL;
             if (huge_vma(&vma)) error=advise_huge_discard(&operation,&vma,address,finish & ~(ARCH_MMU_HUGE_SIZE-1));
             else if (unmap_space_range(record,address,finish)) error=-KERNEL_ENOMEM;
-        } else if (advice == KERNEL_MM_ADVICE_WILLNEED)
+        } else if (advice == KERNEL_MM_ADVICE_WILLNEED) {
+            if(record->swapped)(void)swap_restore_range(record,address,finish);
             error = advise_file(&operation, &vma, address, &finish, &budget);
+        }
         else if (advice == KERNEL_MM_ADVICE_REMOVE)
             error = advise_remove(&operation, &vma, address, finish);
         else if (advice == KERNEL_MM_ADVICE_FREE) {
             if (record->thp_active && vma.kind==KERNEL_VMA_KIND_ANONYMOUS &&
                 split_thp_range(record,address,finish)) return -KERNEL_ENOMEM;
+            if(record->swapped && vma.kind==KERNEL_VMA_KIND_ANONYMOUS)
+                swap_discard(record,address,finish);
             error=advise_free(&operation,&vma,address,&finish);
-        } else if (thp) error=advise_thp(&operation,&vma,address,finish,advice);
+        } else if (thp) {
+            if(record->swapped && swap_restore_range(record,address,finish))return -KERNEL_ENOMEM;
+            error=advise_thp(&operation,&vma,address,finish,advice);
+        }
         else if (advice == KERNEL_MM_ADVICE_NORMAL || advice == KERNEL_MM_ADVICE_RANDOM ||
                  advice == KERNEL_MM_ADVICE_SEQUENTIAL) {
             uint32_t value=advice==KERNEL_MM_ADVICE_RANDOM?KERNEL_VMA_RANDOM_READ:0;

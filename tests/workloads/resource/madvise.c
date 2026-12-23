@@ -138,13 +138,13 @@ static void hole(void)
 static void willneed(void)
 {
     unsigned char *p=area(2,MAP_PRIVATE);
-    /* The fixed references and BoarOS have no swap: Linux returns EBADF for
-     * private anonymous WILLNEED, while shmem/file mappings are accepted. */
-    ERROR(madvise(p,page,MADV_WILLNEED),EBADF);CHECK(!munmap(p,2*page));
-    ERROR(madvise(bss+page,page,MADV_WILLNEED),EBADF);
+    /* A kernel built with CONFIG_SWAP accepts anonymous WILLNEED even
+     * before any swap area is enabled. */
+    CHECK(!madvise(p,page,MADV_WILLNEED));CHECK(!munmap(p,2*page));
+    CHECK(!madvise(bss+page,page,MADV_WILLNEED));
     p=area(1,MAP_SHARED);CHECK(!madvise(p,page,MADV_WILLNEED)&&!munmap(p,page));
     uintptr_t text=(uintptr_t)willneed&~(page-1);CHECK(!madvise((void *)text,page,MADV_WILLNEED));
-    pass("willneed-no-swap-and-file-types");
+    pass("willneed-anonymous-and-file-types");
 }
 struct remote {unsigned char *p;unsigned cpu;pthread_barrier_t *gate;};
 static void gate(pthread_barrier_t *g){int e=pthread_barrier_wait(g);CHECK(!e||e==PTHREAD_BARRIER_SERIAL_THREAD);}

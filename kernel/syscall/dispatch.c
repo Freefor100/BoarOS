@@ -15,6 +15,7 @@
 #include <kernel/bpf.h>
 #include <kernel/ioprio.h>
 #include <kernel/futex.h>
+#include <kernel/swap.h>
 #include <kernel/task.h>
 #include <kernel/ptrace.h>
 #include <kernel/mm.h>
@@ -189,6 +190,7 @@ static enum kernel_syscall_status syscall_handle_sysinfo(struct kernel_task *cal
     info.freeram = memory.free;
     info.sharedram = memory.shared;
     info.bufferram = memory.buffers;
+    kernel_swap_totals(&info.totalswap,&info.freeswap);
     info.mem_unit = 1;
     size_t copied;
     enum kernel_uaccess_status access = kernel_copy_to_user(mm, address, &info, sizeof(info), &copied);
@@ -388,7 +390,7 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
     } else if (request->number == LINUX_SYSCALL_SETNS) {
         if (syscall_handle_setns(caller,request,&decoded)!=KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    } else if (request->number == LINUX_SYSCALL_MOUNT || request->number==41 ||
+    } else if (request->number==224 || request->number==225 || request->number == LINUX_SYSCALL_MOUNT || request->number==41 ||
                request->number==428 || request->number==429 || (request->number>=430 && request->number<=433) || request->number==442 ||
                request->number == LINUX_SYSCALL_UMOUNT2) {
         if (syscall_handle_mount(caller, request, &decoded,
