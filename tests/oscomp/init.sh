@@ -26,6 +26,13 @@ $BB chmod 1777 /tmp
 $BB chmod +x /glibc/basic/run-all.sh /musl/basic/run-all.sh
 export HOME=/ TERM=vt100
 # BOAROS_LOCAL_DISKS
+# 两套 glibc 的默认区域数据目录分别位于 /usr/lib 和 /usr/lib64。
+for dir in /usr/lib/locale /usr/lib64/locale; do
+    $BB mkdir -p "$dir"
+    if [ ! -e "$dir/C.utf8" ]; then
+        $BB ln -s /boaros-tools/C.utf8 "$dir/C.utf8"
+    fi
+done
 # BOAROS_CASE_PAYLOAD
 groups=${BOAROS_EVAL_GROUPS:-'basic busybox cyclictest iozone iperf libcbench libctest lmbench lua netperf ltp'}
 export BOAROS_LTP_CASE_TIMEOUT=${BOAROS_LTP_CASE_TIMEOUT:-180}
@@ -101,28 +108,6 @@ for group in $groups; do
                 else
                     /$libc/busybox sh /tmp/boaros-libctest-$libc.sh
                     result=$?
-                fi
-            elif [ "$group" = iozone ]; then
-                # RR 时间片是系统参数，本组结束时恢复原值。
-                rr_path=/proc/sys/kernel/sched_rr_timeslice_ms
-                old_rr_ms=$($BB cat "$rr_path") || exit 125
-                trap 'printf "%s\n" "$old_rr_ms" > "$rr_path" || exit 125' EXIT
-                printf '50\n' > "$rr_path" || exit 125
-                /glibc/busybox chrt -r 1 /$libc/busybox sh ./iozone_testcode.sh
-                result=$?
-                printf '%s\n' "$old_rr_ms" > "$rr_path" || exit 125
-                trap - EXIT
-            elif [ "$group" = lmbench ]; then
-                export ENOUGH=10000
-                lmbench_script=/tmp/boaros-lmbench-$libc.sh
-                # lat_fs 从固定参数槽读取目录，lmdd 按固定字节数运行。
-                if $BB sed -E \
-                    's@^(\./lmbench_all[[:blank:]]+(lat_(syscall|select|sig|pipe|proc|pagefault|mmap|ctx)|bw_(pipe|file_rd|mmap_rd)))([[:blank:]]|$)@\1 -N 3\5@' \
-                    ./lmbench_testcode.sh > "$lmbench_script"; then
-                    /$libc/busybox sh "$lmbench_script"
-                    result=$?
-                else
-                    result=125
                 fi
             else
                 /$libc/busybox sh ./${group}_testcode.sh

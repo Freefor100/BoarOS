@@ -31,12 +31,11 @@ class ScriptAdaptationTests(unittest.TestCase):
         adapted = self.target.read_text()
         for kind in ('static', 'dynamic'):
             name = f'run-{kind}.sh'
-            adapted = adapted.replace(f'"$BOAROS_CASE_SHELL" sh "$0.{kind}"', './' + name)
+            adapted = adapted.replace(f'"$BOAROS_CASE_SHELL" sh ./{name}', './' + name)
             command = f'./runtest.exe -w entry-{kind}.exe clocale_mbfuncs'
             original = command + '\n' + command + '_extra\n'
             self.assertEqual((self.root / name).read_text(), original)
-            self.assertEqual((self.root / f'adapted.sh.{kind}').read_text(),
-                             original.replace('-w', '-t 30 -w', 1))
+            self.assertFalse((self.root / f'adapted.sh.{kind}').exists())
         self.assertEqual(adapted, self.original)
         self.assertEqual(self.source.read_text(), self.original)
 

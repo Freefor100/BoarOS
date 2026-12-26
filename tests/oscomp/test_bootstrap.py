@@ -161,6 +161,28 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn('/dev/vda2 already exists', script)
         self.assertNotIn("printf '%b'", script)
 
+    def test_locale_data_is_available_before_groups_without_replacing_installed_data(self):
+        for arch, machine in [('riscv', 243), ('loongarch', 258)]:
+            result, target = self.generate(arch, machine)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            script = json.loads(target.read_text())['argv'][3]
+            start = script.index('for dir in /usr/lib/locale')
+            end = script.index('\ndone', start) + len('\ndone')
+            self.assertLess(script.index('mount -t ext4 -o ro'), start)
+            self.assertLess(end, script.index('for group in $groups'))
+            root = self.root / arch
+            data = root / 'boaros-tools/C.utf8'
+            data.mkdir(parents=True)
+            (data / 'LC_CTYPE').write_text('tools')
+            installed = root / 'usr/lib64/locale/C.utf8'
+            installed.mkdir(parents=True)
+            (installed / 'LC_CTYPE').write_text('existing')
+            setup = script[start:end].replace('/usr/', f'{root}/usr/').replace(
+                '/boaros-tools/', f'{root}/boaros-tools/')
+            subprocess.run(['sh', '-ec', 'BB=\n' + setup], check=True)
+            self.assertEqual((root / 'usr/lib/locale/C.utf8/LC_CTYPE').read_text(), 'tools')
+            self.assertEqual((installed / 'LC_CTYPE').read_text(), 'existing')
+
     def test_known_busybox_mkfs_links_are_replaced_and_foreign_files_rejected(self):
         result, target = self.generate('riscv', 243)
         self.assertEqual(result.returncode, 0, result.stderr)

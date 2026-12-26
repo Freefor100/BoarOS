@@ -274,6 +274,7 @@ def write_delivery(work, destination, arch, host, target, libgcc_s, fat):
 
     tree = work / 'tools'
     tree.mkdir()
+    shutil.copytree('/usr/lib/locale/C.utf8', tree / 'C.utf8')
     for name, path in files.items():
         tool = tree / name
         tool.parent.mkdir(exist_ok=True)
@@ -322,7 +323,7 @@ def prepare_delivery(work_directory, destination, arch):
     compiler = Path(facts['tools_prefix'] + 'gcc')
     libgcc_s = Path(facts['glibc_libgcc_s'])
     fat = Path(INPUTS['dosfstools']['path'])
-    if not all(path.is_file() for path in (compiler, fat, libgcc_s)):
+    if not all(path.is_file() for path in (compiler, fat, libgcc_s, Path('/usr/lib/locale/C.utf8/LC_CTYPE'))):
         mounts = [ROOT]
         for path in (work_directory, destination.parent.resolve()):
             if not any(path.is_relative_to(mount) for mount in mounts):

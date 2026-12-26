@@ -67,13 +67,13 @@
 
 ## 三、各组的运行参数和工具依赖
 
-IOzone 和 lmbench 调整了调度或采样参数，复核性能时要保留这些条件。其余几项涉及脚本解释器、命令搜索路径和动态装载器。
+IOzone 和 lmbench 都由当前 C 库目录的 BusyBox 直接执行测试盘上的脚本。下表列出各组运行时需要的环境。
 
 | 适用范围 | 兼容层处理方式 | 客观原因与语义依据 |
 | :--- | :--- | :--- |
-| **`iozone`** | 通过 `chrt -r 1` 选择优先级 1 的实时轮转调度，临时将 `sched_rr_timeslice_ms` 设为 50 毫秒，组结束后恢复原值 | 调度顺序影响子进程各自的计速窗口。判分器取单进程最大值，四个进程完成全部工作的用时还需另外测量。[调度与计速分析](../learning/oscomp-test-issues.md#14-iozone-计速窗口与调度配置) |
-| **`libc-test`** | [临时钩子脚本](../../tests/oscomp/libctest-hook.sh)用当前 C 库目录的 BusyBox 执行临时脚本，给静态和动态的 `clocale_mbfuncs` 单独设置 `-t 30` | 官方盘 `run-static.sh` 与 `run-dynamic.sh` 缺少 `#!/bin/sh`，Linux `execve()` 依规范返回 `-ENOEXEC` |
-| **`lmbench`** | 建立缺失路径链接，导出 `ENOUGH=10000` 并为 22 条命令附加 `-N 3` | 避开 QEMU 动态翻译下 `compute_enough()` 试探抖动退化至 1 秒窗口，在不改变核心测量路径下压缩采样耗时，详见[lmbench 采样分析](../learning/oscomp-test-issues.md#15-lmbench-测量内容与采样设置) |
+| **`iozone`** | 测试进程继承启动进程的调度策略 | 四个写进程的计速窗口可能不同。判分器取单进程最大值，整组完成时间还取决于最后退出的进程。[调度与计速分析](../learning/oscomp-test-issues.md#14-iozone-计速窗口与调度配置) |
+| **`libc-test`** | [兼容脚本](../../tests/oscomp/libctest-hook.sh)让 BusyBox 直接解释盘上的 `run-static.sh` 和 `run-dynamic.sh`，保留两份脚本里的原始命令 | 两份脚本缺少 `#!` 解释器声明。改用 `shift=1` 后，`clocale_mbfuncs` 在默认 5 秒内即可完成检查。[计时原因与复测结果](../learning/oscomp-test-issues.md#24-libc-test-的执行环境与字符转换测试超时) |
+| **`lmbench`** | 将 `/code/lmbench_src/bin/build/lmbench_all` 链接到当前 C 库目录下的 `lmbench_all` | 测试盘上的 `hello` 脚本用这个绝对路径调用 `lmbench_all hello "$@"`。采样窗口和轮数由原程序决定。[采样机制](../learning/oscomp-test-issues.md#15-lmbench-测量内容与采样设置) |
 | **`ltp`** | 把 `$LTPROOT/testcases/bin` 放在当前 C 库目录之前，按测例选择附加工具或解释器 | 避免 Lua 目录里的同名 `test.sh` 覆盖 LTP 的公共函数 |
 | **LoongArch musl 动态程序** | 通过 `LD_PRELOAD=/boaros-tools/linux-sched.so` 装入四个调度函数 | 盘内 musl 的这四个入口直接报告 `ENOSYS`。[包装函数](../../tests/oscomp/sched_compat.c)通过 `syscall()` 转发给内核，由内核检查权限和参数。例如 `sched_setscheduler(pid, policy, param)` 对应 `syscall(119L, (long)pid, (long)policy, param)` |
 
@@ -89,7 +89,8 @@ IOzone 和 lmbench 调整了调度或采样参数，复核性能时要保留这�
 | **Binutils 2.43.1、GNU Awk 5.3.1、file 5.45** | `ar`、`nm`、`readelf`、`gawk`、`file` 与魔数库 | `ar01.sh`、`nm01.sh`、`file01.sh` 的归档、符号与格式识别验证 |
 | **Shadow 4.16.0** | `useradd`、`userdel`、`groupdel` | `add_key05` 临时账户创建、密钥环配额验证与清理 |
 | **iproute2 6.1.0** | `ss` | `sendfile01.sh` 经 `NETLINK_SOCK_DIAG` 核对监听套接字与 `/proc/<pid>/fd` |
-| **RISC-V musl 交叉工具链** | `ld-musl-riscv64.so.1` | 为双精度硬浮点程序提供匹配的动态装载器和 C 库，避免[浮点返回值传递错误](../learning/oscomp-test-issues.md#52-缺失工具缺失共享库与精简版-busybox-命令能力不足) |
+| **RISC-V musl 交叉工具链** | `ld-musl-riscv64.so.1` | 为双精度硬浮点程序提供匹配的动态装载器和 C 库，避免[浮点返回值传递错误](../learning/oscomp-test-issues.md#risc-v-上的异常超长时限来自浮点调用约定) |
+| **glibc 区域设置数据** | `C.utf8/` | 供调用 `setlocale(LC_CTYPE, "C.UTF-8")` 的程序加载字符转换规则。[原盘缺少数据时的计时问题](../learning/oscomp-test-issues.md#25-libcbench-缺少字符编码数据时仍会打印耗时) |
 | **工具链运行库** | `libgcc_s.so.1` | 补齐发布盘 `/glibc/lib/` 缺省导致的 `pthread_cancel` 栈展开失败 |
 
 <a id="32-最小化临时脚本适配与基于-pidfd-的单项监督器"></a>
