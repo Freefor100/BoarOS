@@ -1249,7 +1249,8 @@ enum kernel_syscall_status syscall_handle_ioctl(
     struct kernel_mm *mm;
     int64_t linux_result;
     uint32_t command = (uint32_t)request->arguments[1];
-    bool installed_only = command == KERNEL_FILES_FIONREAD || command == KERNEL_FILES_FIONBIO;
+    bool installed_only = command == KERNEL_FILES_FIONREAD ||
+        command == KERNEL_FILES_FIONBIO || command == KERNEL_FILES_FIOASYNC;
     enum kernel_task_status task_status = installed_only ?
         kernel_task_file_io_borrow(caller, &files, &mm) :
         kernel_task_files_borrow(caller, &files);

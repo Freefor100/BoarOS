@@ -38,6 +38,23 @@ static void enable(int fd)
 }
 static void input_signal(int fd)
 { struct signalfd_siginfo info=next_signal();CHECK(info.ssi_signo==(unsigned)signo && info.ssi_code==POLL_IN && info.ssi_fd==fd && (info.ssi_band&POLLIN)); }
+static void socket_fioasync(void)
+{
+    int s[2],on=1,off=0;
+    CHECK(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0,s));
+    int alias=dup(s[0]);CHECK(alias>=0);
+    int flags=fcntl(alias,F_GETFL);CHECK(flags>=0 && (flags&O_NONBLOCK));
+    CHECK(ioctl(alias,FIOASYNC,(int *)NULL)==-1 && errno==EFAULT);
+    CHECK(!ioctl(s[0],FIOASYNC,&on) && !ioctl(alias,FIOASYNC,&on));
+    CHECK(fcntl(alias,F_GETFL)==(flags|O_ASYNC));
+    CHECK(!fcntl(alias,F_SETOWN,getpid()) && !fcntl(alias,F_SETSIG,signo));
+    CHECK(write(s[1],"a",1)==1);input_signal(s[0]);
+    char byte;
+    CHECK(read(alias,&byte,1)==1 && byte=='a');
+    CHECK(!ioctl(alias,FIOASYNC,&off) && fcntl(s[0],F_GETFL)==flags);
+    CHECK(write(s[1],"b",1)==1);empty();
+    CHECK(!close(alias) && !close(s[0]) && !close(s[1]));
+}
 static void owners_and_pipe(void)
 {
     int p[2];CHECK(!pipe(p));CHECK(fcntl(p[0],F_GETOWN)==0 && fcntl(p[0],F_GETSIG)==0);
@@ -86,6 +103,7 @@ static void consumers_and_quota(void)
 }
 static void sockets_and_inotify(void)
 {
+    socket_fioasync();
     int s[2];CHECK(!socketpair(AF_UNIX,SOCK_DGRAM,0,s));enable(s[1]);
     int owner=0,wanted=getpid();CHECK(!ioctl(s[1],0x8903,&owner) && owner==wanted);
     CHECK(!ioctl(s[1],0x8901,&wanted) && fcntl(s[1],F_GETOWN)==wanted);

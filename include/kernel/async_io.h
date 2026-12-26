@@ -14,6 +14,7 @@
 
 struct kernel_open_file_description;
 struct kernel_mm;
+int kernel_open_file_fioasync(struct kernel_open_file_description *,int fd,int on);
 int kernel_open_file_async_flags(struct kernel_open_file_description *,int fd,uint32_t flags);
 int64_t kernel_open_file_async_fcntl(struct kernel_open_file_description *,unsigned command,
     uint64_t argument,struct kernel_mm *);
