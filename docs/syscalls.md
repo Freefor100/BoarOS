@@ -89,7 +89,7 @@
 | [`dup`](syscalls/files.md#dup) | 23，已接入 | 23，已接入 | 23，已接入 | 为 `oldfd` 分配最小可用空闲描述符，共享同一个打开文件描述，新描述符清除 `FD_CLOEXEC`。 |
 | [`dup3`](syscalls/files.md#dup3) | 24，已接入 | 24，已接入 | 24，已接入 | 将 `oldfd` 原子复制到指定 `newfd`（必要时先关闭原 `newfd`）；`flags` 仅允许 `0` 或 `O_CLOEXEC`，`oldfd == newfd` 返回 `-EINVAL`。 |
 | [`fcntl`](syscalls/files.md#fcntl) | 25，部分支持 | 25，部分支持 | 25，部分支持 | 支持描述符与文件状态控制（`F_DUPFD*`、`F_GET/SETFD`、`F_GET/SETFL`）、记录锁与 OFD 锁（`F_GETLK/SETLK*`、`F_OFD_*`）、异步属主与信号（`F_SETOWN*`、`F_SETSIG`）、文件租约（`F_GET/SETLEASE`）、tmpfs/hugetlbfs 密封（`F_ADD/GET_SEALS`）及管道容量（`F_SETPIPE_SZ/GETPIPE_SZ`）；`O_PATH` 仅允许 `GETFD/SETFD/GETFL/DUPFD*`。 |
-| [`ioctl`](syscalls/files.md#ioctl) | 29，部分支持 | 29，部分支持 | 29，部分支持 | 按对象分派控制命令：覆盖 `FIONBIO`/`FIONREAD`/`FIOSETOWN`/`FS_IOC_*`、网络接口与默认路由（`SIOC*`）、命名空间查询（`NS_GET_*`）、块设备（`BLK*`）、回环（`LOOP_*`）、TTY/PTY（`TC*`/`TIOC*`）、随机数池（`RND*`）、RTC（`RTC_*`）、`seccomp` 通知与 `perf_event` 控制；不支持命令返回 `-ENOTTY` / `-ENOTSUP`。 |
+| [`ioctl`](syscalls/files.md#ioctl) | 29，部分支持 | 29，部分支持 | 29，部分支持 | 按对象分派控制命令：覆盖 `FIONBIO`/`FIOASYNC`/`FIONREAD`/`FIOSETOWN`/`FS_IOC_*`、网络接口与默认路由（`SIOC*`）、命名空间查询（`NS_GET_*`）、块设备（`BLK*`）、回环（`LOOP_*`）、TTY/PTY（`TC*`/`TIOC*`）、随机数池（`RND*`）、RTC（`RTC_*`）、`seccomp` 通知与 `perf_event` 控制；不支持命令返回 `-ENOTTY` / `-ENOTSUP`。 |
 | [`flock`](syscalls/files.md#flock) | 32，已接入 | 32，已接入 | 32，已接入 | 对打开文件描述施加或释放协作锁：支持 `LOCK_SH`（共享锁）、`LOCK_EX`（排他锁）、`LOCK_UN`（解锁）与 `LOCK_NB`（非阻塞）；过时 `LOCK_MAND` 作为空操作返回 `0`。 |
 | [`mknodat`](syscalls/files.md#mknodat) | 33，已接入 | 33，已接入 | 33，已接入 | 在 `dirfd` 目录下创建特殊/普通文件节点：支持 `S_IFREG`、`S_IFCHR`、`S_IFBLK`（后两者需 `CAP_MKNOD`）、`S_IFIFO`、`S_IFSOCK`；禁止 `S_IFDIR`（`-EPERM`）。 |
 | [`mkdirat`](syscalls/files.md#mkdirat) | 34，已接入 | 34，已接入 | 34，已接入 | 在 `dirfd` 目录下创建权限经进程 `umask` 掩码裁剪后的新目录。 |

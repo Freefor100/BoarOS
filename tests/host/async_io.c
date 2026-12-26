@@ -95,6 +95,8 @@ int main(void)
     for(unsigned i=0;i<2;i++){members[i].task=(void *)(uintptr_t)1;identities[i].members[KERNEL_PID_TGID]=&members[i];identities[i].members[KERNEL_PID_TID]=&members[i];identities[i].members[KERNEL_PID_PGID]=&members[i];}
     struct kernel_open_file_description regular={.heap=&heap,.references=1,.kind=KERNEL_OPEN_FILE_KIND_REGULAR};
     assert(!kernel_open_file_async_flags(&regular,5,020000|04000) && regular.open_flags==04000 && !regular.async_io);
+    assert(!kernel_open_file_fioasync(&regular,5,0));
+    assert(kernel_open_file_fioasync(&regular,5,1)==-KERNEL_ENOTTY && regular.open_flags==04000);
     const struct kernel_char_device expired={.async_source=expired_source,.async_owner=expired_owner};
     struct kernel_open_file_description terminal={.heap=&heap,.references=1,.kind=KERNEL_OPEN_FILE_KIND_CONSOLE,.open_flags=04000,.device=&expired};
     assert(kernel_open_file_async_flags(&terminal,6,020000)==-KERNEL_ENOTTY && terminal.open_flags==04000 && !terminal.async_io);
@@ -119,8 +121,10 @@ int main(void)
     emit_event(&pipe.async_events,KERNEL_ASYNC_POLL_OUT);assert(signals==1);
     assert(!kernel_open_file_async_flags(&file,8,020000|04000));
     emit_event(&pipe.async_events,KERNEL_ASYNC_POLL_IN);assert(signals==2&&delivered_fd==3);
-    assert(!kernel_open_file_async_flags(&file,8,04000)&&!kernel_wait_queue_registrations(&pipe.async_events));
-    assert(!kernel_open_file_async_flags(&file,8,020000));
+    assert(!kernel_open_file_fioasync(&file,8,0)&&!kernel_wait_queue_registrations(&pipe.async_events));
+    assert(file.open_flags==04000);
+    assert(!kernel_open_file_fioasync(&file,8,-1) && file.open_flags==024000);
+    assert(!kernel_open_file_fioasync(&file,9,1) && kernel_wait_queue_registrations(&pipe.async_events)==1);
     emit_event(&pipe.async_events,KERNEL_ASYNC_POLL_IN);assert(signals==3&&delivered_fd==8);
     assert(!kernel_open_file_async_fcntl(&file,KERNEL_FILES_F_SETOWN,(uint32_t)-42,NULL));
     emit_event(&pipe.async_events,KERNEL_ASYNC_POLL_IN);assert(signals==4&&delivered_owner==&identities[1]&&delivered_type==2);

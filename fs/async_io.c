@@ -230,26 +230,36 @@ int64_t kernel_open_file_async_fcntl(struct kernel_open_file_description *file,u
     return result;
 }
 
-int kernel_open_file_async_flags(struct kernel_open_file_description *file,int fd,uint32_t flags)
+static void publish_flags(struct kernel_open_file_description *file,uint32_t flags,int async_only)
+{
+    if (!async_only)
+        kernel_open_file_set_status_flags(file,flags);
+    else if (flags & KERNEL_FILES_O_ASYNC)
+        __atomic_fetch_or(&file->open_flags,(uint32_t)KERNEL_FILES_O_ASYNC,__ATOMIC_RELAXED);
+    else
+        __atomic_fetch_and(&file->open_flags,~(uint32_t)KERNEL_FILES_O_ASYNC,__ATOMIC_RELAXED);
+}
+
+static int configure_async(struct kernel_open_file_description *file,int fd,uint32_t flags,int async_only)
 {
     KERNEL_SERVICE_SCOPE_IF(service,file->device && file->device->async_owner);
     struct kernel_wait_queue *source=async_source(file);
-    if (!source && (flags&KERNEL_FILES_O_ASYNC) && file->device && file->device->async_owner)
+    if (!source && (async_only || ((flags&KERNEL_FILES_O_ASYNC) && file->device && file->device->async_owner)))
         return -KERNEL_ENOTTY;
     if (!source) flags&=~(uint32_t)KERNEL_FILES_O_ASYNC;
     struct kernel_async_io *async=__atomic_load_n(&file->async_io,__ATOMIC_ACQUIRE);
     if (!source && !async) {
-        kernel_open_file_set_status_flags(file,flags);
+        publish_flags(file,flags,async_only);
         return 0;
     }
     if (!async && (flags&KERNEL_FILES_O_ASYNC) && !(async=get_context(file))) return -KERNEL_ENOMEM;
-    if (!async) {kernel_open_file_set_status_flags(file,flags);return 0;}
+    if (!async) {publish_flags(file,flags,async_only);return 0;}
     KERNEL_LOCK_SCOPE(configure);kernel_mutex_lock(&async->configure,&configure);
     int enable=!!(flags&KERNEL_FILES_O_ASYNC) && source;
     {
         KERNEL_RAW_SCOPE(guard,&async->metadata);
         if (enable==(int)async->enabled) {
-            kernel_open_file_set_status_flags(file,flags);
+            publish_flags(file,flags,async_only);
             return 0;
         }
     }
@@ -259,7 +269,7 @@ int kernel_open_file_async_flags(struct kernel_open_file_description *file,int f
      * use the same IRQ publication boundary and invalidate captured old nodes. */
     KERNEL_IRQ_SCOPE(irq);
     source=async_source(file);
-    if (!source && (flags&KERNEL_FILES_O_ASYNC) && file->device && file->device->async_owner)
+    if (!source && (async_only || ((flags&KERNEL_FILES_O_ASYNC) && file->device && file->device->async_owner)))
         return -KERNEL_ENOTTY;
     if (!source) flags&=~(uint32_t)KERNEL_FILES_O_ASYNC;
     enable=!!(flags&KERNEL_FILES_O_ASYNC) && source;
@@ -274,9 +284,22 @@ int kernel_open_file_async_flags(struct kernel_open_file_description *file,int f
         async->source=source;
         if (enable) kernel_wait_queue_add(source,&async->subscription);
         async->enabled=(unsigned)enable;
-        kernel_open_file_set_status_flags(file,flags);
+        publish_flags(file,flags,async_only);
     }
     return 0;
+}
+
+int kernel_open_file_async_flags(struct kernel_open_file_description *file,int fd,uint32_t flags)
+{
+    return configure_async(file,fd,flags,0);
+}
+
+int kernel_open_file_fioasync(struct kernel_open_file_description *file,int fd,int on)
+{
+    uint32_t flag=on ? KERNEL_FILES_O_ASYNC : 0;
+    if ((__atomic_load_n(&file->open_flags,__ATOMIC_RELAXED)&KERNEL_FILES_O_ASYNC)==flag)
+        return 0;
+    return configure_async(file,fd,flag,1);
 }
 
 void kernel_open_file_async_close(struct kernel_open_file_description *file)
