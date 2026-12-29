@@ -913,14 +913,21 @@ enum arch_mmu_status arch_mmu_user_next_owned(struct arch_mmu_user_space *s,
 { return next_owned_leaf(s, cursor, end, address, NULL, NULL); }
 
 enum arch_mmu_status arch_mmu_user_next_owned_run(struct arch_mmu_user_space *s,
-    uint64_t *cursor, uint64_t end, uint64_t *address)
+    uint64_t *cursor, uint64_t end, uint64_t *address,
+    struct kernel_mm_frame_batch *frames)
 {
     uint64_t *slot;
     unsigned remaining;
     enum arch_mmu_status status=next_owned_leaf(s,cursor,end,address,&slot,&remaining);
     if (status) return status;
+    if (frames) {
+        unsigned room = KERNEL_MM_FRAME_BATCH - frames->count;
+        if (remaining > room) remaining = room;
+        kernel_mm_frame_append(frames, *slot & PTE_ADDRESS, *slot & PTE_FILE);
+    }
     for (unsigned i=1;i<remaining && slot[i];++i) {
         if (!(slot[i] & PTE_PRESENT) || (slot[i] & PTE_HUGE)) return ARCH_MMU_STATUS_STATE;
+        if (frames) kernel_mm_frame_append(frames, slot[i] & PTE_ADDRESS, slot[i] & PTE_FILE);
         *cursor+=BOAROS_PAGE_SIZE;
     }
     return ARCH_MMU_STATUS_OK;

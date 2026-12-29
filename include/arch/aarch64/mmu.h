@@ -153,7 +153,8 @@ enum arch_mmu_status arch_mmu_user_next_owned(struct arch_mmu_user_space *,
 /* The caller stabilizes the tables. Advance across one huge leaf or a
  * contiguous run of owned entries in one last-level table. */
 enum arch_mmu_status arch_mmu_user_next_owned_run(struct arch_mmu_user_space *,
-    uint64_t *cursor, uint64_t end, uint64_t *address);
+    uint64_t *cursor, uint64_t end, uint64_t *address,
+    struct kernel_mm_frame_batch *frames);
 enum arch_mmu_status arch_mmu_user_owned_snapshot(struct arch_mmu_user_space *,
     uint64_t address, uint64_t *physical, int *cow);
 /* Consume the data owner and exactly the prepared parents that are published.

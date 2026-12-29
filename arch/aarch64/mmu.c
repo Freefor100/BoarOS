@@ -1633,14 +1633,23 @@ enum arch_mmu_status arch_mmu_user_next_owned(struct arch_mmu_user_space *space,
 }
 
 enum arch_mmu_status arch_mmu_user_next_owned_run(struct arch_mmu_user_space *space,
-    uint64_t *cursor, uint64_t end, uint64_t *address)
+    uint64_t *cursor, uint64_t end, uint64_t *address,
+    struct kernel_mm_frame_batch *frames)
 {
     uint64_t *slot;
     uint32_t order;
     enum arch_mmu_status status=next_owned_leaf(space,cursor,end,address,&slot,&order);
-    if (status || order) return status;
+    if (status) return status;
+    if (frames) kernel_mm_frame_append(frames, *slot & PTE_ADDRESS_MASK, *slot & PTE_FILE);
+    if (order) return status;
     uint64_t limit=table_limit(*address,LEVEL2_SHIFT,end);
-    while (*cursor<limit && *++slot) *cursor+=BOAROS_PAGE_SIZE;
+    while (*cursor<limit && *++slot) {
+        if (frames) {
+            if (frames->count == KERNEL_MM_FRAME_BATCH) break;
+            kernel_mm_frame_append(frames, *slot & PTE_ADDRESS_MASK, *slot & PTE_FILE);
+        }
+        *cursor+=BOAROS_PAGE_SIZE;
+    }
     return ARCH_MMU_STATUS_OK;
 }
 

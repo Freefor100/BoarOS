@@ -11813,23 +11813,24 @@ static enum kernel_mm_status smap_count_mappings(struct smap_counts *map,
 {
     uint64_t cursor=BOAROS_PAGE_SIZE;
     while (cursor<ARCH_MMU_USER_LIMIT) {
-        uint32_t indices[32];
+        uint32_t indices[KERNEL_MM_FRAME_BATCH];
         unsigned n=0;
         {
             KERNEL_RAW_READ_SCOPE(guard,&r->metadata);
             if (!target && !__atomic_load_n(&r->users,__ATOMIC_ACQUIRE)) break;
-            for (unsigned i=0;i<32 && cursor<ARCH_MMU_USER_LIMIT;i++) {
+            struct kernel_mm_frame_batch frames;
+            frames.file_backed=frames.count=0;
+            while (frames.count < KERNEL_MM_FRAME_BATCH && cursor < ARCH_MMU_USER_LIMIT) {
                 uint64_t address;
-                struct kernel_mm_leaf leaf;
-                enum arch_mmu_status st=arch_mmu_user_next_owned(&r->space,&cursor,
-                    ARCH_MMU_USER_LIMIT,&address);
-                if (st==ARCH_MMU_STATUS_NOT_MAPPED) {cursor=ARCH_MMU_USER_LIMIT;break;}
-                if (st || arch_mmu_user_leaf_snapshot(&r->space,address,&leaf))
-                    return KERNEL_MM_STATUS_STATE;
-                if (leaf.physical_address==__atomic_load_n(&r->anonymous_zero_page,__ATOMIC_RELAXED))
-                    continue;
-                indices[n++]=physical_page_mapped_index(r->space.allocator,leaf.physical_address,NULL);
+                enum arch_mmu_status st=arch_mmu_user_next_owned_run(&r->space,&cursor,
+                    ARCH_MMU_USER_LIMIT,&address,&frames);
+                if (st==ARCH_MMU_STATUS_NOT_MAPPED) break;
+                if (st) return KERNEL_MM_STATUS_STATE;
             }
+            uint64_t zero=__atomic_load_n(&r->anonymous_zero_page,__ATOMIC_RELAXED);
+            for (unsigned i=0;i<frames.count;i++)
+                if (frames.physical[i]!=zero)
+                    indices[n++]=physical_page_mapped_index(r->space.allocator,frames.physical[i],NULL);
         }
         for (unsigned i=0;i<n;i++) {
             uint32_t **block=&map->blocks[indices[i]/SMAP_COUNTERS];
@@ -11879,48 +11880,54 @@ static void proc_smap_usage(struct kernel_mm_record *record,const struct kernel_
     uint64_t cursor=v->start,pss=0,pss_dirty=0;
     while(cursor<v->end) {
         KERNEL_RAW_READ_SCOPE(guard,&record->metadata);
-        for(unsigned i=0;i<32 && cursor<v->end;i++) {
-            struct kernel_mm_leaf leaf;
+        struct kernel_mm_frame_batch frames;
+        frames.file_backed=frames.count=0;
+        while (frames.count<KERNEL_MM_FRAME_BATCH && cursor<v->end) {
+            unsigned first=frames.count;
             uint64_t va;
-            enum arch_mmu_status st=arch_mmu_user_next_owned(&record->space,&cursor,v->end,&va);
-            if(st==ARCH_MMU_STATUS_NOT_MAPPED) {cursor=v->end;break;}
-            if(st || arch_mmu_user_leaf_snapshot(&record->space,va,&leaf))__builtin_trap();
-            if(leaf.physical_address==record->anonymous_zero_page)continue;
-            uint64_t start=va<v->start?v->start:va;
-            uint64_t bytes=(cursor>v->end?v->end:cursor)-start;
-            usage->resident+=bytes;
-            bool lazy=lazy_find(record,va)!=NULL;
-            if(lazy)usage->lazy_free+=bytes;
-            bool anon=v->kind==KERNEL_VMA_KIND_ANONYMOUS && v->role!=KERNEL_VMA_ROLE_VVAR &&
-                v->role!=KERNEL_VMA_ROLE_VDSO;
-            if(v->kind==KERNEL_VMA_KIND_FILE_PRIVATE && !leaf.file_backed) {
-                struct mm_file_resident *page=find_file_resident(record,va);
-                anon=!page || page->private;
+            enum arch_mmu_status st=arch_mmu_user_next_owned_run(&record->space,&cursor,v->end,&va,&frames);
+            if(st==ARCH_MMU_STATUS_NOT_MAPPED) break;
+            if(st)__builtin_trap();
+            bool huge=cursor-va>BOAROS_PAGE_SIZE && frames.count==first+1;
+            uint64_t bytes=BOAROS_PAGE_SIZE;
+            if (huge) {
+                uint64_t start=va<v->start?v->start:va;
+                bytes=(cursor>v->end?v->end:cursor)-start;
             }
-            if(anon) {
-                usage->anonymous+=bytes;
-                if(leaf.order)usage->anonymous_huge+=bytes;
-            }
-            int dirty;
-            uint32_t index=physical_page_mapped_index(record->space.allocator,leaf.physical_address,&dirty);
-            if (!dirty && v->kind==KERNEL_VMA_KIND_FILE_SHARED) {
-                struct mm_file_resident *page=find_file_resident(record,va);
-                dirty=page && page->memory_dirty;
-            }
-            uint32_t mappings=map->blocks[index/SMAP_COUNTERS][index%SMAP_COUNTERS];
-            if (!mappings) __builtin_trap();
-            /* Cache dirty state survives write protection. Materialized
-             * anonymous bytes have no clean file backing, even after fork. */
-            dirty |= !lazy && (anon || elf_zero_fill(v));
-            uint64_t share=(bytes<<SMAP_PSS_SHIFT)/mappings;
-            pss+=share;
-            if (dirty) pss_dirty+=share;
-            if (mappings==1) {
-                if (dirty) usage->private_dirty+=bytes;
-                else usage->private_clean+=bytes;
-            } else {
-                if (dirty) usage->shared_dirty+=bytes;
-                else usage->shared_clean+=bytes;
+            for(unsigned i=first;i<frames.count;i++,va+=BOAROS_PAGE_SIZE) {
+                uint64_t physical=frames.physical[i];
+                if(physical==record->anonymous_zero_page)continue;
+                usage->resident+=bytes;
+                bool lazy=lazy_find(record,va)!=NULL;
+                if(lazy)usage->lazy_free+=bytes;
+                bool anon=v->kind==KERNEL_VMA_KIND_ANONYMOUS && v->role!=KERNEL_VMA_ROLE_VVAR &&
+                    v->role!=KERNEL_VMA_ROLE_VDSO;
+                if(v->kind==KERNEL_VMA_KIND_FILE_PRIVATE && !(frames.file_backed & (1U<<i))) {
+                    struct mm_file_resident *page=find_file_resident(record,va);
+                    anon=!page || page->private;
+                }
+                if(anon) {
+                    usage->anonymous+=bytes;
+                    if(huge)usage->anonymous_huge+=bytes;
+                }
+                int dirty=!lazy && (anon || elf_zero_fill(v));
+                uint32_t index=physical_page_mapped_index(record->space.allocator,physical,dirty?NULL:&dirty);
+                if (!dirty && v->kind==KERNEL_VMA_KIND_FILE_SHARED) {
+                    struct mm_file_resident *page=find_file_resident(record,va);
+                    dirty=page && page->memory_dirty;
+                }
+                uint32_t mappings=map->blocks[index/SMAP_COUNTERS][index%SMAP_COUNTERS];
+                if (!mappings) __builtin_trap();
+                uint64_t share=(bytes<<SMAP_PSS_SHIFT)/mappings;
+                pss+=share;
+                if (dirty) pss_dirty+=share;
+                if (mappings==1) {
+                    if (dirty) usage->private_dirty+=bytes;
+                    else usage->private_clean+=bytes;
+                } else {
+                    if (dirty) usage->shared_dirty+=bytes;
+                    else usage->shared_clean+=bytes;
+                }
             }
         }
     }
@@ -12761,7 +12768,7 @@ static int mincore_owned_pages(struct kernel_mm_record *record, uint64_t start,
     while (cursor < end) {
         uint64_t first = cursor, found;
         enum arch_mmu_status status = arch_mmu_user_next_owned_run(&record->space,
-            &cursor, end, &found);
+            &cursor, end, &found, NULL);
         if (status == ARCH_MMU_STATUS_NOT_MAPPED) break;
         if (status != ARCH_MMU_STATUS_OK) __builtin_trap();
         /* A huge leaf can start before the range and end after it. */

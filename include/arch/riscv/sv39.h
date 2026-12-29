@@ -251,7 +251,8 @@ enum riscv_sv39_status riscv_sv39_user_next_owned(
 /* The caller stabilizes the tables. Advance across one huge leaf or a
  * contiguous run of owned entries in one last-level table. */
 enum riscv_sv39_status riscv_sv39_user_next_owned_run(
-    struct riscv_sv39_user_space *, uint64_t *, uint64_t end, uint64_t *);
+    struct riscv_sv39_user_space *, uint64_t *, uint64_t end, uint64_t *,
+    struct kernel_mm_frame_batch *frames);
 enum riscv_sv39_status riscv_sv39_user_owned_snapshot(
     struct riscv_sv39_user_space *, uint64_t, uint64_t *, int *);
 /* The caller keeps the parent page-table topology stable and owns the

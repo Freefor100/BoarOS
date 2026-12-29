@@ -2293,14 +2293,21 @@ enum riscv_sv39_status riscv_sv39_user_next_owned(struct riscv_sv39_user_space *
 { return next_owned_leaf(s, cursor, end, address, NULL, NULL); }
 
 enum riscv_sv39_status riscv_sv39_user_next_owned_run(struct riscv_sv39_user_space *s,
-    uint64_t *cursor, uint64_t end, uint64_t *address)
+    uint64_t *cursor, uint64_t end, uint64_t *address,
+    struct kernel_mm_frame_batch *frames)
 {
     uint64_t *slot;
     unsigned remaining;
     enum riscv_sv39_status status=next_owned_leaf(s,cursor,end,address,&slot,&remaining);
     if (status) return status;
+    if (frames) {
+        unsigned room = KERNEL_MM_FRAME_BATCH - frames->count;
+        if (remaining > room) remaining = room;
+        kernel_mm_frame_append(frames, entry_address(*slot), user_entry_file_backed(*slot));
+    }
     for (unsigned i=1;i<remaining && slot[i];++i) {
         if (!valid_user_leaf_entry(slot[i]) && !valid_protected_entry(slot[i])) return RISCV_SV39_STATUS_STATE;
+        if (frames) kernel_mm_frame_append(frames, entry_address(slot[i]), user_entry_file_backed(slot[i]));
         *cursor+=BOAROS_PAGE_SIZE;
     }
     return RISCV_SV39_STATUS_OK;

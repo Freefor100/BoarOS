@@ -17,9 +17,9 @@ static void byte(int fd){CHECK(write(fd,"x",1)==1);}
 static void await(int fd){char x;CHECK(read(fd,&x,1)==1&&x=='x');}
 static void joined(pid_t c){int s;CHECK(waitpid(c,&s,0)==c&&WIFEXITED(s)&&!WEXITSTATUS(s));}
 
-/* One-page VMAs with guard pages make each expected share unambiguous. */
-static void check_smaps(pid_t pid, const volatile unsigned char *address,
-    size_t rss, size_t pss, int dirty)
+/* Guard pages keep the tested address range separate from the runtime. */
+static void check_smaps_range(pid_t pid, const volatile unsigned char *address,
+    size_t length, size_t rss, size_t pss, int dirty)
 {
     char path[64], line[512];
     snprintf(path,sizeof(path),"/proc/%d/smaps",pid);
@@ -31,7 +31,7 @@ static void check_smaps(pid_t pid, const volatile unsigned char *address,
         unsigned long start,end;
         if (sscanf(line,"%lx-%lx",&start,&end)==2) {
             if (in) break;
-            in=start==(uintptr_t)address && end-start==page;
+            in=start==(uintptr_t)address && end-start==length;
         } else if (in) {
             if (sscanf(line,"Rss: %zu",&resident)==1 ||
                 sscanf(line,"Pss: %zu",&share)==1 ||
@@ -49,8 +49,43 @@ static void check_smaps(pid_t pid, const volatile unsigned char *address,
     CHECK(private+shared==(dirty?resident:0) && dirty_share==(dirty?share:0));
 }
 
+static void check_smaps(pid_t pid, const volatile unsigned char *address,
+    size_t rss, size_t pss, int dirty)
+{
+    check_smaps_range(pid,address,page,rss,pss,dirty);
+}
+
+static void sparse_smaps(void)
+{
+    enum { pages=69 };
+    unsigned char *area=mmap(NULL,(pages+2)*page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(area!=MAP_FAILED);
+    unsigned char *data=area+page, present[pages];
+    CHECK(!mprotect(data,pages*page,PROT_READ|PROT_WRITE));
+    /* Sequential faults may populate neighbouring pages. Make the holes
+     * explicit after the last write, including one at a batch boundary. */
+    for (unsigned i=0;i<pages;i++) data[i*page]=1;
+    const unsigned holes[]={3,32,52};
+    for (unsigned i=0;i<sizeof(holes)/sizeof(holes[0]);i++)
+        CHECK(!madvise(data+holes[i]*page,page,MADV_DONTNEED));
+    size_t resident=(pages-sizeof(holes)/sizeof(holes[0]))*page;
+    int done[2];CHECK(!pipe(done));
+    pid_t child=fork();CHECK(child>=0);
+    if (!child) {await(done[0]);_exit(0);}
+    check_smaps_range(child,data,pages*page,resident,resident/2,1);
+    byte(done[1]);
+    int status;
+    CHECK(waitpid(child,&status,0)==child && !status);
+    check_smaps_range(getpid(),data,pages*page,resident,resident,1);
+    CHECK(!mincore(data,pages*page,present));
+    for (unsigned i=0;i<pages;i++)
+        CHECK((present[i]&1U)==(i!=3 && i!=32 && i!=52));
+    CHECK(!close(done[0]) && !close(done[1]) && !munmap(area,(pages+2)*page));
+}
+
 static void smaps_sharing(void)
 {
+    sparse_smaps();
     unsigned char *area=mmap(NULL,5*page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     CHECK(area!=MAP_FAILED);
     volatile unsigned char *data=area+page,*zero=area+3*page;
