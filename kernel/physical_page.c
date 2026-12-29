@@ -1625,12 +1625,51 @@ static void reclaim_hooks_release(struct physical_page_reclaim_hooks *hooks)
     if (hooks->release) hooks->release(hooks->context);
 }
 
+/* A level in a private split block is contiguous in the three-bit
+ * buddy tree. Up to sixteen children share at most seven bytes. Adjacent
+ * subtrees can share the edge bytes, so only touch the owned fields. */
+static inline void claim_inactive_level(struct physical_page_allocator *a,
+    const struct physical_page_root *root, uint64_t first, unsigned count,
+    unsigned state, struct page_work *work)
+{
+    uint64_t index=root->node_offset+first;
+    if (first+count>2*order_page_count(root->order)-1 || index+count>a->tree_nodes)
+        __builtin_trap();
+    uint64_t bit=index*3, mask=(UINT64_C(1)<<(count*3))-1;
+    uint64_t fields=((mask/7)*state)<<(bit&7);
+    mask<<=bit&7;
+    unsigned char *p=a->tree+(bit>>3);
+    do {
+        if (*p & (unsigned char)mask) __builtin_trap();
+        *p++|=(unsigned char)fields;
+        mask>>=8;
+        fields>>=8;
+    } while (mask);
+#if BOAROS_COST_DIAGNOSTICS
+    work->checked+=count;
+    work->written+=count;
+#else
+    (void)work;
+#endif
+}
+
 /* Split only this private allocated subtree. The free lists and available
  * count do not change: ownership changes from one extent to its base pages. */
 static void split_allocated_pages(struct physical_page_allocator *a,
     const struct physical_page_root *root, uint64_t node, uint32_t page,
     unsigned order, struct page_work *work,struct kernel_cgroup *charge, uint16_t tag_state)
 {
+    if (!BOAROS_LOCK_DEBUG && !charge && !tag_state && order>=2 && order<=4) {
+        unsigned pages=1U<<order;
+        tree_set(a,root,node,BUDDY_SPLIT,work);
+        for (unsigned width=2; width<=pages; width*=2) {
+            node=2*node+1;
+            claim_inactive_level(a,root,node,width,width==pages?BUDDY_ALLOCATED:BUDDY_SPLIT,work);
+        }
+        for (unsigned i=0; i<pages; ++i)
+            mark_head(a,page+i,0,PHYSICAL_PAGE_STATE_ALLOCATED_HEAD,work);
+        return;
+    }
     if (!order) {
         tree_set(a, root, node, BUDDY_ALLOCATED, work);
         mark_head(a, page, 0, PHYSICAL_PAGE_STATE_ALLOCATED_HEAD, work);

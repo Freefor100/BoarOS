@@ -219,6 +219,15 @@ static void relative_attributes(void)
     extended.extra=0;
     CHECK(syscall(get_at,dir,"entry",0,name,&extended,sizeof(extended))==sizeof(value));
     CHECK(syscall(list_at,dir,"entry",0,bytes,sizeof(bytes))>=sizeof(name));
+    unsigned char payload[65], copy[65];
+    for (size_t length=64;length<=sizeof(payload);length++) {
+        memset(payload,(int)length,length);
+        CHECK(!fsetxattr(file,"user.payload",payload,length,0));
+        FAIL(ERANGE,fgetxattr(file,"user.payload",copy,length-1));
+        CHECK(fgetxattr(file,"user.payload",copy,length)==(ssize_t)length);
+        CHECK(!memcmp(payload,copy,length));
+    }
+    CHECK(!fremovexattr(file,"user.payload"));
     CHECK(!unlinkat(dir,"entry",0));
     CHECK(syscall(get_at,file,NULL,AT_EMPTY_PATH,name,&arg,sizeof(arg))==sizeof(value));
     CHECK(!syscall(remove_at,file,"",AT_EMPTY_PATH,name));

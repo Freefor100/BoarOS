@@ -372,6 +372,9 @@ enum kernel_files_status kernel_files_xattr_owned(struct kernel_files *files,
     enum kernel_xattr_operation op=request->operation;
     if (op>KERNEL_XATTR_REMOVE) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     int result=0;size_t length=0,size=0,copied=0;char name[KERNEL_XATTR_NAME_MAX+1];void *value=NULL;
+    /* The backend consumes a SET value synchronously. GET and LIST copy
+     * their results out before returning the file or path reference. */
+    uint64_t local_value[8];
     KERNEL_FILES_PIN_SCOPE(pin);KERNEL_FILES_PATH_SCOPE(path);
     if (op==KERNEL_XATTR_SET && (request->flags & ~3U)) {result=-KERNEL_EINVAL;goto Done;}
     if (op!=KERNEL_XATTR_LIST) {
@@ -384,12 +387,15 @@ enum kernel_files_status kernel_files_xattr_owned(struct kernel_files *files,
     if (op==KERNEL_XATTR_SET) {
         if (request->size>KERNEL_XATTR_SIZE_MAX) {result=-KERNEL_E2BIG;goto Done;}
         size=request->size;
-        if (size) {
+        if (size && size<=sizeof(local_value)) value=local_value;
+        else if (size) {
             enum kernel_heap_status status=kernel_heap_allocate(files->heap,size,&value);
             if (status!=KERNEL_HEAP_STATUS_OK) {
                 if (status!=KERNEL_HEAP_STATUS_EMPTY) goto State;
                 result=-KERNEL_ENOMEM;goto Done;
             }
+        }
+        if (size) {
             enum kernel_uaccess_status access=kernel_copy_from_user(mm,value,request->value,size,&copied);
             if (access==KERNEL_UACCESS_STATUS_FAULT) {result=-KERNEL_EFAULT;goto Done;}
             if (access!=KERNEL_UACCESS_STATUS_OK || copied!=size) goto State;
@@ -401,7 +407,10 @@ enum kernel_files_status kernel_files_xattr_owned(struct kernel_files *files,
         enum kernel_files_status status=KERNEL_FILES_STATUS_OK;
         if (request->path || !request->empty_path)
             status=kernel_files_copy_user_path(mm,request->path,&buffer,&result);
-        if (status!=KERNEL_FILES_STATUS_OK) {kernel_files_release_allocation(files,value);return status;}
+        if (status!=KERNEL_FILES_STATUS_OK) {
+            if (value && value!=local_value) kernel_files_release_allocation(files,value);
+            return status;
+        }
         if (result) goto Done;
         const char *pathname=buffer.data ? buffer.data : "";
         int64_t dirfd=request->relative ? request->fd : KERNEL_FS_AT_FDCWD;
@@ -421,7 +430,8 @@ enum kernel_files_status kernel_files_xattr_owned(struct kernel_files *files,
     }
     if (op==KERNEL_XATTR_GET || op==KERNEL_XATTR_LIST) {
         size=request->size>KERNEL_XATTR_SIZE_MAX ? KERNEL_XATTR_SIZE_MAX : request->size;
-        if (size) {
+        if (size && size<=sizeof(local_value)) value=local_value;
+        else if (size) {
             enum kernel_heap_status status=kernel_heap_allocate(files->heap,size,&value);
             if (status!=KERNEL_HEAP_STATUS_OK) {
                 if (status!=KERNEL_HEAP_STATUS_EMPTY) goto State;
@@ -439,10 +449,12 @@ enum kernel_files_status kernel_files_xattr_owned(struct kernel_files *files,
         else if (access!=KERNEL_UACCESS_STATUS_OK || copied!=(size_t)result) goto State;
     } else if (result==-KERNEL_ERANGE && size==KERNEL_XATTR_SIZE_MAX) result=-KERNEL_E2BIG;
 Done:
-    kernel_files_release_allocation(files,value);*linux_result=result;
+    if (value && value!=local_value) kernel_files_release_allocation(files,value);
+    *linux_result=result;
     return KERNEL_FILES_STATUS_OK;
 State:
-    kernel_files_release_allocation(files,value);return KERNEL_FILES_STATUS_STATE;
+    if (value && value!=local_value) kernel_files_release_allocation(files,value);
+    return KERNEL_FILES_STATUS_STATE;
 }
 
 
