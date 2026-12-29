@@ -107,8 +107,11 @@ static void poll_grant(struct kernel_rwlock *lock,struct kernel_lock_waiter *wai
     uint64_t now=kernel_time_monotonic_ns(),deadline;
     if(now<=UINT64_MAX-budget && kernel_time_deadline_from_monotonic(
         now+budget,&deadline)==KERNEL_TIME_STATUS_OK) {
-        while(!__atomic_load_n(&waiter->granted,__ATOMIC_ACQUIRE) &&
-              (int64_t)(arch_time_read()-deadline)<0) {
+        /* Poll the private grant on every iteration. Only the decision
+         * to switch from polling to sleep needs a clock sample. */
+        unsigned polls=0;
+        while (!__atomic_load_n(&waiter->granted,__ATOMIC_ACQUIRE)) {
+            if (!(polls++ & 31U) && (int64_t)(arch_time_read()-deadline)>=0) break;
 #if defined(__loongarch__)
             /* The writer may be waiting for this CPU to invalidate a
              * translation before returning a page and releasing the lock. */
@@ -149,16 +152,19 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
     struct kernel_lock_waiter waiter = {.owner = owner, .write = write};
     enqueue_waiter(lock, &waiter);
 #if BOAROS_MAX_CPUS > 1
-    if (!lock->pipeline_writers || !write || lock->pending_head==&waiter)
+    const bool direct=lock->pipeline_writers && write;
+    if (!direct || lock->pending_head==&waiter)
         poll_grant(lock,&waiter,metadata,irq,queued_spin_budget(lock,&waiter));
 #else
     (void)irq;
+    const bool direct=false;
 #endif
     while (!waiter.granted) {
 #if BOAROS_MAX_CPUS > 1
-        /* Register after rechecking the grant under the same object lock.
-         * The releaser either sees this token or has already granted us. */
-        if (kernel_wait_prepare(&lock->waiters, 0, 0, &waiter.token) !=
+        /* Both early wake and grant address directory writers through the
+         * FIFO token. A second list entry on the generic queue is redundant.
+         * Publish a fresh generation under metadata on each retry. */
+        if (kernel_wait_prepare(direct ? NULL : &lock->waiters, 0, 0, &waiter.token) !=
             KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
 #endif
         struct kernel_wait_token parked = waiter.token;
@@ -174,9 +180,12 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
         kernel_cost_add((enum kernel_cost_metric)(metric+2),1);
         kernel_cost_unlock(cost_irq);
 #endif
-        if (kernel_wait_park(&parked, &reason) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
-        /* pending中的token只在对象raw内更新；finish清局部副本，允许间隙授资格。 */
-        if (kernel_wait_finish(&parked) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+        /* Finish the local copy. The grant can arrive while this wake is
+         * being consumed, before the waiter reacquires metadata. */
+        if (direct) {
+            if (kernel_wait_park_and_finish(&parked, &reason)) __builtin_trap();
+        } else if (kernel_wait_park(&parked, &reason) || kernel_wait_finish(&parked))
+            __builtin_trap();
         kernel_raw_lock_acquire(lock_metadata(lock), metadata);
 #if BOAROS_MAX_CPUS > 1
         /* An early notification never grants the lock. Poll only while
@@ -257,7 +266,8 @@ static inline __attribute__((always_inline)) int acquire_with_metadata(
     uint64_t wait_start = kernel_cost_clock();
     kernel_cost_add(metric,1);
 #endif
-    struct kernel_raw_guard local_metadata = {0};
+    struct kernel_raw_guard local_metadata;
+    local_metadata.lock=NULL;
     struct kernel_raw_guard *metadata = retained ? retained : &local_metadata;
     if (!metadata_held) kernel_raw_lock_acquire(lock_metadata(lock), metadata);
     int busy = kernel_rwlock_busy_locked(lock, write);
@@ -379,6 +389,53 @@ int kernel_mutex_try_release_metadata(struct kernel_lock_guard *guard,
 }
 #endif
 
+/* Keep the FIFO wakeup loop and its register spills off the uncontended
+ * release path. The caller holds metadata on both entry and return. */
+static __attribute__((noinline)) void grant_waiters(struct kernel_rwlock *lock,
+    struct kernel_io_context *owner, struct kernel_raw_guard *metadata)
+{
+    lock->handoff_owner = owner;
+    struct kernel_lock_waiter *boundary = lock->pending_tail;
+    for (;;) {
+        for (unsigned n = 0; n < 16; n++) {
+            struct kernel_lock_waiter *next = lock->pending_head;
+            if (!next) __builtin_trap();
+            lock->pending_head = next->next;
+            if (!lock->pending_head) lock->pending_tail = 0;
+            if (next->write) {
+                if (lock->readers || lock->writer) __builtin_trap();
+                lock->writer = next->owner;
+#if BOAROS_MAX_CPUS > 1
+                lock->woken_writer = next->token.task;
+#endif
+            } else {
+                if (lock->readers == UINT32_MAX) __builtin_trap();
+                lock->readers++;
+            }
+#if BOAROS_COST_DIAGNOSTICS
+            next->grant_ticks = kernel_cost_clock();
+#endif
+            __atomic_store_n(&next->granted,1,__ATOMIC_RELEASE);
+            /* A polling waiter observes the grant directly. */
+            if ((BOAROS_MAX_CPUS == 1 || next->token.task) &&
+                kernel_wait_notify(&next->token, KERNEL_WAIT_WOKEN) != KERNEL_SCHEDULER_STATUS_OK)
+                __builtin_trap();
+#if BOAROS_MAX_CPUS > 1
+            if (next->write && lock->pipeline_writers) prepare_next_writer(lock);
+#endif
+            if (next->write || next == boundary || (lock->pending_head && lock->pending_head->write)) {
+                lock->handoff_owner = 0;
+                return;
+            }
+        }
+        kernel_raw_lock_release(metadata);
+        /* handoff_owner keeps the FIFO boundary while raw unlock/lock
+         * restores the caller's IRQ state between bounded segments. */
+        kernel_raw_lock_acquire(lock_metadata(lock), metadata);
+        if (lock->handoff_owner != owner) __builtin_trap();
+    }
+}
+
 /* RV/LA 函数体不足 1 KiB；入口对齐避免频繁释放时跨代码页拆分短指令序列。 */
 __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard *guard)
 {
@@ -398,57 +455,16 @@ __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard
         .metric=(enum kernel_cost_metric)(kernel_cost_lock_metric(kernel_cost_rank(lock->rank))+6)};
     uint64_t released;
 #endif
-    struct kernel_raw_guard metadata = {0};
+    struct kernel_raw_guard metadata;
+    metadata.lock=NULL;
     struct kernel_raw_lock *state_lock = lock_metadata(lock);
     kernel_raw_lock_acquire(state_lock, &metadata);
     drop_grant(lock, guard, owner);
 #if BOAROS_COST_DIAGNOSTICS
     released = kernel_cost_clock();
 #endif
-    if (!lock->writer && !lock->readers && !lock->handoff_owner && lock->pending_head) {
-        lock->handoff_owner = owner;
-        struct kernel_lock_waiter *boundary = lock->pending_tail;
-        int done = 0;
-        while (!done) {
-            for (unsigned n = 0; n < 16; n++) {
-                struct kernel_lock_waiter *next = lock->pending_head;
-                if (!next) __builtin_trap();
-                lock->pending_head = next->next;
-                if (!lock->pending_head) lock->pending_tail = 0;
-                if (next->write) {
-                    if (lock->readers || lock->writer) __builtin_trap();
-                    lock->writer = next->owner;
-#if BOAROS_MAX_CPUS > 1
-                    lock->woken_writer = next->token.task;
-#endif
-                } else {
-                    if (lock->readers == UINT32_MAX) __builtin_trap();
-                    lock->readers++;
-                }
-#if BOAROS_COST_DIAGNOSTICS
-                next->grant_ticks = kernel_cost_clock();
-#endif
-                __atomic_store_n(&next->granted,1,__ATOMIC_RELEASE);
-                /* A polling waiter observes the grant directly. */
-                if ((BOAROS_MAX_CPUS == 1 || next->token.task) &&
-                    kernel_wait_notify(&next->token, KERNEL_WAIT_WOKEN) != KERNEL_SCHEDULER_STATUS_OK)
-                    __builtin_trap();
-#if BOAROS_MAX_CPUS > 1
-                if (next->write && lock->pipeline_writers) prepare_next_writer(lock);
-#endif
-                if (next->write || next == boundary || (lock->pending_head && lock->pending_head->write)) {
-                    done = 1;
-                    break;
-                }
-            }
-            if (done) { lock->handoff_owner = 0; break; }
-            kernel_raw_lock_release(&metadata);
-            /* handoff_owner keeps the FIFO boundary while raw unlock/lock
-             * restores the caller's IRQ state between bounded segments. */
-            kernel_raw_lock_acquire(state_lock, &metadata);
-            if (lock->handoff_owner != owner) __builtin_trap();
-        }
-    }
+    if (!lock->writer && !lock->readers && !lock->handoff_owner && lock->pending_head)
+        grant_waiters(lock, owner, &metadata);
     kernel_raw_lock_release(&metadata);
 #if BOAROS_COST_DIAGNOSTICS
     /* Qualification has ended; observer publication must not extend its hold. */
