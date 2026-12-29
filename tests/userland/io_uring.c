@@ -508,6 +508,71 @@ static void adjacent_io(void)
     puts("IO_URING PASS adjacent reads and writes preserve errors, EOF, contents and position");
 }
 
+/* Several completions can share the inode writer. Each inaccessible range
+ * still fails independently and cannot hide the following valid write. */
+static void worker_write_ranges(void)
+{
+    enum { chunk=4096, count=8, length=chunk*count };
+    size_t page=sysconf(_SC_PAGESIZE);
+    CHECK(page<=length/2 && !(page%chunk));
+    struct ring r=setup(count);
+    unsigned char *src=mmap(NULL,length,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    unsigned char *out=malloc(length);
+    int fd=open("uring-ranges",O_RDWR|O_CREAT|O_TRUNC,0600);
+    CHECK(fd>=0 && src!=MAP_FAILED && out);
+    memset(src,0x1a,length);
+    CHECK(write(fd,src,length)==length && !fsync(fd));
+    CHECK(lseek(fd,17,SEEK_SET)==17);
+    for (unsigned pass=0;pass<3;pass++) {
+        for (unsigned i=0;i<count;i++) memset(src+i*chunk,20*pass+i,chunk);
+        if (pass==1) CHECK(!mprotect(src+page,page,PROT_NONE));
+        for (unsigned i=0;i<count;i++)
+            push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_WRITE,.flags=IOSQE_ASYNC,
+                .fd=fd,.addr=(uintptr_t)(src+i*chunk),.len=chunk,.off=i*chunk,.user_data=i});
+        CHECK(enter(&r,count,count,IORING_ENTER_GETEVENTS)==count);
+        unsigned seen=0;
+        for (unsigned i=0;i<count;i++) {
+            struct completion c=pop(&r);
+            CHECK(c.data<count && !(seen&(1U<<c.data)));
+            seen|=1U<<c.data;
+            int fault=pass==1 && c.data*chunk>=page && c.data*chunk<2*page;
+            CHECK(c.result==(fault ? -EFAULT : chunk));
+        }
+        if (pass==1) CHECK(!mprotect(src+page,page,PROT_READ|PROT_WRITE));
+        CHECK(lseek(fd,0,SEEK_CUR)==17 && pread(fd,out,length,0)==length);
+        for (unsigned i=0;i<length;i++) {
+            int unchanged=pass==1 && i>=page && i<2*page;
+            CHECK(out[i]==(unchanged ? 0 : pass*20)+i/chunk);
+        }
+    }
+    CHECK(!fsync(fd) && !posix_fadvise(fd,0,length,POSIX_FADV_DONTNEED));
+    CHECK(pread(fd,out,length,0)==length && !memcmp(out,src,length));
+    for (unsigned worker=0;worker<2;worker++) {
+        memset(src,0,length);
+        CHECK(!mprotect(src+page,page,PROT_NONE));
+        for (unsigned i=0;i<count;i++)
+            push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_READ,
+                .flags=worker ? IOSQE_ASYNC : 0,.fd=fd,.addr=(uintptr_t)(src+i*chunk),
+                .len=chunk,.off=i*chunk,.user_data=i});
+        CHECK(enter(&r,count,count,IORING_ENTER_GETEVENTS)==count);
+        unsigned seen=0;
+        for (unsigned i=0;i<count;i++) {
+            struct completion c=pop(&r);
+            CHECK(c.data<count && !(seen&(1U<<c.data)));
+            seen|=1U<<c.data;
+            int fault=c.data*chunk>=page && c.data*chunk<2*page;
+            CHECK(c.result==(fault ? -EFAULT : chunk));
+        }
+        CHECK(!mprotect(src+page,page,PROT_READ|PROT_WRITE));
+        CHECK(!memcmp(src,out,page) && !memcmp(src+2*page,out+2*page,length-2*page));
+        for (size_t i=page;i<2*page;i++) CHECK(!src[i]);
+    }
+    CHECK(!munmap(src,length) && !close(fd) && !unlink("uring-ranges"));
+    free(out);
+    destroy(&r);
+    puts("IO_URING PASS adjacent file I/O: per-range fault, offset and durable readback");
+}
+
 static void resident_read_vectors(void)
 {
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
@@ -1545,6 +1610,7 @@ int main(void)
     replace_waited_descriptor();
     resident_read_pair();
     adjacent_io();
+    worker_write_ranges();
     resident_read_vectors();
     async_file_drain();
     async_file_wait();

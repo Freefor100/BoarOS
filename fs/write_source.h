@@ -67,7 +67,7 @@ struct kernel_vfs_write_source {
     enum kernel_uaccess_status access;
     size_t chunks;
     int direct, user_payload, staging_error;
-    bool overwrite_mapped;
+    bool overwrite_mapped, worker_copy;
     const struct kernel_lock_guard *operation;
     const struct kernel_page_cache_read_page *cached;
     size_t cached_offset;
@@ -285,10 +285,13 @@ bool kernel_vfs_try_write_cached_user_irqs_off(struct kernel_vfs_file *, struct 
     bool *notify_dirty_out, struct kernel_page_cache **cache_out,
     struct kernel_vfs_node **node_out);
 #else
+enum kernel_cache_write_mode {
+    CACHE_WRITE_LOCK, CACHE_WRITE_TRY, CACHE_WRITE_WORKER
+};
 size_t kernel_vfs_try_write_cached_user_smp(struct kernel_vfs_file *, struct kernel_mm *,
     uint64_t user_buffer, size_t count, uint64_t *offset_in_out, uint64_t fsize_limit,
     bool *notify_dirty_out, struct kernel_page_cache **cache_out,
-    struct kernel_vfs_node **node_out, bool try_lock);
+    struct kernel_vfs_node **node_out, enum kernel_cache_write_mode mode);
 #endif
 /* The file-copy caller holds the destination write operation and the source
  * prefix alive until this returns. Source and destination are distinct inodes. */

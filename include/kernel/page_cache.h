@@ -253,6 +253,8 @@ size_t kernel_page_cache_try_read_pages_user(const struct kernel_vfs_file *backi
 #else
 #define KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES (64U * 1024U)
 #endif
+/* Maximum bytes copied before releasing a remote address-space borrow. */
+#define KERNEL_PAGE_CACHE_WORKER_COPY 4096U
 #define KERNEL_PAGE_CACHE_SHORT_WRITE (BOAROS_PAGE_SIZE == 4096U ? 4096U : 1024U)
 size_t kernel_page_cache_try_read_worker(const struct kernel_vfs_file *,
     uint64_t position, struct kernel_mm *, uint64_t address, size_t length);

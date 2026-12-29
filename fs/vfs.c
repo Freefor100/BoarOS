@@ -6925,7 +6925,7 @@ bool kernel_vfs_try_write_cached_user_irqs_off(struct kernel_vfs_file *file, str
 size_t kernel_vfs_try_write_cached_user_smp(struct kernel_vfs_file *file, struct kernel_mm *mm,
     uint64_t user_buffer, size_t count, uint64_t *offset_in_out, uint64_t fsize_limit,
     bool *notify_dirty_out, struct kernel_page_cache **cache_out,
-    struct kernel_vfs_node **node_out, bool try_lock)
+    struct kernel_vfs_node **node_out, enum kernel_cache_write_mode mode)
 {
     if (__builtin_expect(!file, 0)) return 0;
     struct kernel_vfs_node *node = file->private_data;
@@ -6966,7 +6966,7 @@ size_t kernel_vfs_try_write_cached_user_smp(struct kernel_vfs_file *file, struct
      * write_operation after acquiring io_lock excludes any writer that paused
      * io_lock across space reservation or user-page pinning. */
     KERNEL_LOCK_SCOPE(node_guard);
-    if (try_lock) {
+    if (mode!=CACHE_WRITE_LOCK) {
         if (!kernel_rwlock_try_write(&node->io_lock, &node_guard)) return 0;
     } else kernel_vfs_node_lock(node, &node_guard, 1);
     uint64_t state_bad =
@@ -6981,9 +6981,11 @@ size_t kernel_vfs_try_write_cached_user_smp(struct kernel_vfs_file *file, struct
     bool range = count > 4096U;
     if (range && (offset > node->size || count > node->size - offset)) return 0;
 #endif
+    if (mode==CACHE_WRITE_WORKER && (offset>=node->size || count>node->size-offset)) return 0;
     if (__builtin_expect(!ops->prepare_resident_write(node, offset, count), 0)) return 0;
     struct kernel_uaccess_iovec iov = {user_buffer, count};
-    struct kernel_vfs_write_source source = {.mm = mm, .user = {&iov, 1U, 0U, 0U}};
+    struct kernel_vfs_write_source source = {.mm = mm, .user = {&iov, 1U, 0U, 0U},
+        .worker_copy=mode==CACHE_WRITE_WORKER};
 #if defined(__loongarch__) && BOAROS_USER_SMP
     source.overwrite_mapped = range;
 #endif

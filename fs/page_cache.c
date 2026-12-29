@@ -6718,6 +6718,37 @@ static __attribute__((noinline)) size_t copy_crossing_write(struct kernel_mm *mm
 }
 #endif
 
+#if BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE
+/* The worker does not execute with the submitter's page table installed.
+ * Hold its translation across the bounded copy only. The inode writer and
+ * cache index exclude writeback, replacement and alias publication. */
+static size_t copy_worker_overwrite(struct kernel_vfs_node *node,
+    struct kernel_mm *mm,uint64_t address,uint64_t offset,size_t length)
+{
+    if (length>BOAROS_PAGE_SIZE-(address&BOAROS_PAGE_MASK) ||
+        length>BOAROS_PAGE_SIZE-(offset&BOAROS_PAGE_MASK)) return 0;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_mte_storage_active()) return 0;
+#endif
+    struct kernel_raw_read_guard mapping __attribute__((cleanup(kernel_raw_read_scope_release)))={0};
+    const void *data=kernel_mm_borrow_ready_user(mm,address,false,&mapping);
+    if (!data) return 0;
+    CACHE_INDEX_SCOPE(index,node);
+    if (node->cache_index_closed) return 0;
+    struct kernel_page_cache_entry *entry=index_find_scalar(node,offset>>BOAROS_PAGE_SHIFT);
+    if (!entry || !entry->dirty_indexed || entry->aliases || entry->writeback ||
+        entry->retry_blocked || __atomic_load_n(&entry->writes,__ATOMIC_ACQUIRE) || entry_retired(entry) ||
+        entry_load_status(entry)!=KERNEL_PAGE_CACHE_STATUS_OK) return 0;
+    size_t start=offset&BOAROS_PAGE_MASK;
+    memmove(entry->data+start,data,length);
+    dirty_update_range(entry,start,start+length);
+    COST_ADD(USER_RESOLUTIONS,1);
+    COST_ADD(COPY_FROM_USER,length);
+    COST_IO_ADD(3,length);
+    return length;
+}
+#endif
+
 static size_t try_cached_user_write(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node, uint64_t offset, struct kernel_vfs_write_source *source,
     size_t length, bool *notify_dirty, bool space_admitted)
@@ -6766,6 +6797,17 @@ static size_t try_cached_user_write(struct kernel_page_cache *cache,
     uint64_t usage = domain ? domain_bytes(domain) : 0;
     uint64_t high = domain ? domain_limit(domain, 0) : 0;
     if (domain && usage >= high) return 0;
+#if BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE
+    if (__builtin_expect(source->worker_copy,0)) {
+        size_t copied=copy_worker_overwrite(node,source->mm,address,offset,length);
+        if (copied) {
+            source->user.offset+=copied;
+            source->chunks++;
+            if (notify_dirty) *notify_dirty=!domain || usage>=background_limit(high);
+        }
+        return copied;
+    }
+#endif
 
 #if defined(__loongarch__) && BOAROS_USER_SMP && ARCH_UACCESS_NATIVE
     enum { max_pages = KERNEL_MM_LOONGARCH_SHORT_COPY_PAGES + 1U };
@@ -6963,6 +7005,22 @@ size_t kernel_page_cache_try_write_resident(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node, uint64_t offset, struct kernel_vfs_write_source *source,
     size_t length, bool *notify_dirty)
 {
+    if (__builtin_expect(source->worker_copy && length>KERNEL_PAGE_CACHE_WORKER_COPY,0)) {
+        /* Each step ends on a request boundary. Releasing the page-table
+         * and index guards between steps bounds IRQ-off time; the inode
+         * writer still owns the whole range. Only report the copied prefix. */
+        size_t done=0;
+        while (done<length) {
+            size_t step=length-done;
+            if (step>KERNEL_PAGE_CACHE_WORKER_COPY) step=KERNEL_PAGE_CACHE_WORKER_COPY;
+            bool notify=false;
+            size_t moved=try_cached_user_write(cache,node,offset+done,source,step,&notify,false);
+            if (notify && notify_dirty) *notify_dirty=true;
+            done+=moved;
+            if (moved!=step) break;
+        }
+        return done;
+    }
     return try_cached_user_write(cache,node,offset,source,length,notify_dirty,false);
 }
 

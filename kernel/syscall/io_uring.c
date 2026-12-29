@@ -13,6 +13,7 @@
 #include <kernel/nvme.h>
 #include <kernel/open_file.h>
 #include <kernel/physical_page.h>
+#include <kernel/page_cache.h>
 #include <kernel/pid.h>
 #include <kernel/signal.h>
 #include <kernel/signal_fd.h>
@@ -2237,7 +2238,7 @@ struct uring_file_batch {
     const struct kernel_credentials *submitter;
     unsigned count, first;
     bool cancel_next, reusable, exit_watch, aborting;
-    uint16_t read_count, read_bytes;
+    uint16_t copy_count, copy_bytes;
     struct uring_socket_link link;
     struct uring_file_item items[];
 };
@@ -2535,21 +2536,21 @@ static bool file_worker_waiting(struct kernel_io_uring *ring)
 static void copy_file_run(struct kernel_io_uring *ring,struct uring_file_batch *batch)
 {
     struct uring_file_item *item=batch->items;
-    struct kernel_uaccess_iovec iov={item->sqe.address,batch->read_bytes};
+    struct kernel_uaccess_iovec iov={item->sqe.address,batch->copy_bytes};
     int64_t copied=kernel_files_uring_regular_rw(&ring->file_context,&batch->mm,
         &item->pending.file,&iov,1,iov.length,(int64_t)item->sqe.offset,
-        0,false,KERNEL_URING_WORKER_RESIDENT);
+        0,item->sqe.opcode==URING_OP_WRITE,KERNEL_URING_WORKER_RESIDENT);
     unsigned i=0;
-    while (i<batch->read_count && copied>0) {
+    while (i<batch->copy_count && copied>0) {
         item[i].copied=copied<item[i].sqe.length ? copied : item[i].sqe.length;
         copied-=item[i].copied;
         i++;
     }
-    if (i<batch->read_count) {
+    if (i<batch->copy_count) {
         KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
-        for (unsigned j=i ? i : 1;j<batch->read_count;j++) item[j].pending.busy=0;
+        for (unsigned j=i ? i : 1;j<batch->copy_count;j++) item[j].pending.busy=0;
     }
-    batch->read_count=0;
+    batch->copy_count=0;
 }
 
 static bool file_events_active(void)
@@ -2592,15 +2593,15 @@ static void file_worker(void *context)
                     ring->file_batches=batch->next;
                     if (!ring->file_batches) ring->last_file_batch=NULL;
                     item->pending.busy=1;
-                    if (canceled || item->error || (batch->read_count && file_events_active()))
-                        batch->read_count=0;
-                    for (unsigned j=1;j<batch->read_count;j++) {
+                    if (canceled || item->error || (batch->copy_count && file_events_active()))
+                        batch->copy_count=0;
+                    for (unsigned j=1;j<batch->copy_count;j++) {
                         if (item[j].pending.canceled || item[j].error) {
-                            batch->read_count=0;
+                            batch->copy_count=0;
                             break;
                         }
                     }
-                    for (unsigned j=1;j<batch->read_count;j++) item[j].pending.busy=1;
+                    for (unsigned j=1;j<batch->copy_count;j++) item[j].pending.busy=1;
                 }
             }
         }
@@ -2630,7 +2631,7 @@ static void file_worker(void *context)
             struct kernel_io_context *io=kernel_io_context_current();
             io->file_actor=&batch->actor;
             io->account_task=batch->actor.task;
-            if (batch->read_count) copy_file_run(ring,batch);
+            if (batch->copy_count) copy_file_run(ring,batch);
             result=item->copied ? item->copied : file_item_result(item,batch,ring,&completion);
             if (result==-KERNEL_ERESTARTSYS && __atomic_load_n(&ring->stopping,__ATOMIC_ACQUIRE))
                 result=-KERNEL_ECANCELED;
@@ -2753,7 +2754,7 @@ static int stop_file_worker(struct kernel_io_uring *ring)
 
 /* Independent positional requests can share a fault-free resident copy.
  * An observable access, a different open file or a drain ends the run.
- * Limit both source and destination to one page. */
+ * Larger worker copies must split exactly between requests. */
 static size_t resident_run(const struct uring_submission *entry,unsigned available,
     uint64_t address,unsigned *items)
 {
@@ -2768,8 +2769,26 @@ static size_t resident_run(const struct uring_submission *entry,unsigned availab
     size_t limit=BOAROS_PAGE_SIZE-(sqe->offset&BOAROS_PAGE_MASK);
     size_t span=BOAROS_PAGE_SIZE-(address&BOAROS_PAGE_MASK);
     if (limit>span) limit=span;
-    if (limit>4096) limit=4096;
-#if BOAROS_MAX_CPUS == 1
+    const size_t step=KERNEL_PAGE_CACHE_WORKER_COPY;
+    if (limit>step) limit=step;
+#if BOAROS_MAX_CPUS > 1
+    /* The worker may cross a page boundary only between complete items.
+     * A miss in the next window leaves every later item cancelable. */
+    bool stepped=items && length<=step && !(length&(length-1)) &&
+        !((sqe->offset|address)&(step-1));
+    if (stepped) limit=URING_FILE_BATCH*step;
+#if defined(__riscv)
+    /* Aligned reads can use the existing all-or-nothing page-vector
+     * operation. A miss returns to the original single submission. */
+    if (!items && sqe->opcode==URING_OP_READ &&
+        !((address|sqe->offset|length)&BOAROS_PAGE_MASK) &&
+        !kernel_user_range_check(address,URING_FILE_BATCH*BOAROS_PAGE_SIZE)) {
+        stepped=true;
+        limit=URING_FILE_BATCH*BOAROS_PAGE_SIZE;
+    }
+#endif
+#else
+    bool stepped=false;
     /* A subpage write holds interrupts off through the resident copy. */
     if (sqe->opcode==URING_OP_WRITE && limit>1024) limit=1024;
 #endif
@@ -2780,7 +2799,8 @@ static size_t resident_run(const struct uring_submission *entry,unsigned availab
             next->sqe.flags!=sqe->flags || next->sqe.op_flags || next->error || next->credentials ||
             next->linked_file || next->may_wait_for_drain ||
             next->sqe.offset!=sqe->offset+length || next->sqe.address!=sqe->address+length ||
-            !next->sqe.length || next->sqe.length>limit-length) break;
+            !next->sqe.length || (stepped && next->sqe.length!=sqe->length) ||
+            next->sqe.length>limit-length) break;
         length+=next->sqe.length;
         if (items) (*items)++;
     }
@@ -2905,13 +2925,14 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
         if (!item->credentials && !batch->submitter)
             batch->submitter=kernel_credentials_get(kernel_credentials_current());
     }
-    if (count>1 && count<=URING_FILE_BATCH && entries->sqe.opcode==URING_OP_READ &&
+    if (count>1 && count<=URING_FILE_BATCH &&
+        (entries->sqe.opcode==URING_OP_READ || entries->sqe.opcode==URING_OP_WRITE) &&
         entries->sqe.flags==URING_ASYNC) {
         unsigned n;
         size_t length=resident_run(entries,count,batch->items[0].sqe.address,&n);
         if (n>1) {
-            batch->read_count=n;
-            batch->read_bytes=(uint16_t)length;
+            batch->copy_count=n;
+            batch->copy_bytes=(uint16_t)length;
         }
     }
     if (batch->exit_watch) link_socket(batch->actor.task,&batch->link,&batch->items[0].pending);

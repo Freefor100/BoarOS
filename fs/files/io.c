@@ -3197,7 +3197,7 @@ static bool try_cached_pwrite(struct kernel_files *files,struct kernel_mm *mm,
 #else
 static size_t try_cached_write_smp(struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *file, uint64_t buffer, size_t count,
-    uint32_t flags, uint64_t *offset_in_out, bool try_lock)
+    uint32_t flags, uint64_t *offset_in_out, enum kernel_cache_write_mode mode)
 {
     if (flags & (KERNEL_FILES_O_APPEND | KERNEL_FILES_O_DIRECT |
                  KERNEL_FILES_O_DSYNC | KERNEL_FILES_O_SYNC))
@@ -3210,12 +3210,13 @@ static size_t try_cached_write_smp(struct kernel_files *files, struct kernel_mm 
     struct kernel_page_cache *dirty_cache = NULL;
     struct kernel_vfs_node *dirty_node = NULL;
     size_t written = kernel_vfs_try_write_cached_user_smp(&file->file, mm, buffer, count,
-        offset_in_out, limit, &notify_dirty, &dirty_cache, &dirty_node, try_lock);
+        offset_in_out, limit, &notify_dirty, &dirty_cache, &dirty_node, mode);
     if (!written) return 0;
     if (__builtin_expect(notify_dirty, 0))
         kernel_page_cache_notify_dirty_node(dirty_cache, dirty_node);
     kernel_vfs_notify_file(&file->file, VFS_NOTIFY_MODIFY);
-    KERNEL_FILES_NOTE(files, write_chunks, 1);
+    KERNEL_FILES_NOTE(files, write_chunks, mode==CACHE_WRITE_WORKER ?
+        1+(written-1)/KERNEL_PAGE_CACHE_WORKER_COPY : 1);
     KERNEL_FILES_NOTE(files, bytes_written, written);
     return written;
 }
@@ -3350,7 +3351,7 @@ enum kernel_files_status kernel_files_write(
         kernel_mutex_lock(&description->offset_lock, &position);
         uint64_t pos = description->offset;
         size_t fast = try_cached_write_smp(files, mm, description, user_buffer,
-            (size_t)count, open_flags, &pos, false);
+            (size_t)count, open_flags, &pos, CACHE_WRITE_LOCK);
         if (__builtin_expect(fast == count, 1)) {
             description->offset = pos;
             *linux_result = (int64_t)fast;
@@ -3509,7 +3510,7 @@ enum kernel_files_status kernel_files_pwrite(
     if (__builtin_expect(resident && regular, 1)) {
         uint64_t pos = (uint64_t)offset;
         size_t fast = try_cached_write_smp(files, mm, description, user_buffer,
-            (size_t)count, open_flags, &pos, false);
+            (size_t)count, open_flags, &pos, CACHE_WRITE_LOCK);
         if (__builtin_expect(fast == count, 1)) {
             *linux_result = (int64_t)fast;
             return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
@@ -3648,7 +3649,7 @@ static enum kernel_files_status writev_request(
         }
 #else
         written=try_cached_write_smp(files,mm,description,source,snapshot.total,
-            open_flags,&position,false);
+            open_flags,&position,CACHE_WRITE_LOCK);
 #endif
         if (written) {
             if (!positioned) description->offset=position;
@@ -4402,31 +4403,32 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
     if (writing ? !kernel_files_description_writable(file) : !kernel_open_file_readable(file))
         return -KERNEL_EBADF;
     if (offset<-1) return -KERNEL_EINVAL;
-    /* Only a plain positioned write can use the submitter's current
-     * credentials and resident cache path. Never wait for the inode or
-     * replay a prefix already accepted by the filesystem. */
-    if (try_inline && writing) {
-        if (flags || offset<0 || elements!=1 || !count || count>4096 ||
-            count>(uint64_t)INT64_MAX-offset || file->device || file->block ||
-            count>BOAROS_PAGE_SIZE-((uint64_t)offset&BOAROS_PAGE_MASK))
-            return -KERNEL_EAGAIN;
-        uint32_t open_flags=kernel_open_file_flags(file);
+    /* A regular file worker carries the same credentials, size limit and
+     * memory owner as the submitter. Keep shared offsets and partial writes
+     * on the ordinary path. A miss by the worker must still resolve faults. */
+    bool resident_only=issue==KERNEL_URING_WORKER_RESIDENT;
+    if (writing && (try_inline || issue==KERNEL_URING_WORKER || resident_only)) {
+        bool small=count<=KERNEL_PAGE_CACHE_WORKER_COPY && count<=BOAROS_PAGE_SIZE-((uint64_t)offset&BOAROS_PAGE_MASK);
+        if (!flags && offset>=0 && elements==1 && count && (small || resident_only) &&
+            count<=(uint64_t)INT64_MAX-offset && !file->device && !file->block) {
+            uint32_t open_flags=kernel_open_file_flags(file);
 #if BOAROS_MAX_CPUS == 1
-        if (small_cached_write(file,count) && try_cached_pwrite(files,mm,file,
-                iov->base,count,open_flags,(uint64_t)offset))
-            return (int64_t)count;
+            if (small_cached_write(file,count) && try_cached_pwrite(files,mm,file,
+                    iov->base,count,open_flags,(uint64_t)offset))
+                return (int64_t)count;
 #else
-        uint64_t pos=(uint64_t)offset;
-        size_t written=try_cached_write_smp(files,mm,file,iov->base,count,open_flags,&pos,true);
-        if (written) return (int64_t)written;
+            uint64_t pos=(uint64_t)offset;
+            size_t written=try_cached_write_smp(files,mm,file,iov->base,count,open_flags,&pos,
+                try_inline ? CACHE_WRITE_TRY : CACHE_WRITE_WORKER);
+            if (written) return (int64_t)written;
 #endif
-        return -KERNEL_EAGAIN;
+        }
+        if (try_inline || resident_only) return -KERNEL_EAGAIN;
     }
     bool nowait=!!(flags&KERNEL_RWF_NOWAIT);
     bool ready_read=!writing && !(kernel_open_file_flags(file)&KERNEL_FILES_O_DIRECT) &&
         kernel_vfs_node_cache_reporting(kernel_open_file_node(file));
     if (try_inline && (!ready_read || flags)) return -KERNEL_EAGAIN;
-    bool resident_only=issue==KERNEL_URING_WORKER_RESIDENT;
     if (resident_only && (!ready_read || file->file.notify_access_perm ||
         kernel_vfs_fanotify_access_nowait(&file->file))) return -KERNEL_EAGAIN;
 #if BOAROS_MAX_CPUS > 1
@@ -4551,14 +4553,22 @@ int64_t kernel_files_uring_regular_rw(struct kernel_files *files,struct kernel_m
             }
         }
         size_t copied=0;
-        if (ready_read && !flags && offset>=0 && elements==1 && count<=4096 &&
+        if (ready_read && !flags && offset>=0 && elements==1 &&
+            (count<=KERNEL_PAGE_CACHE_WORKER_COPY || resident_only) &&
             !kernel_open_file_read_no_reuse(file) && !file->device && !file->block &&
             !__atomic_load_n(&file->read_sequential,__ATOMIC_RELAXED) &&
             kernel_vfs_data_file(&file->file)==&file->file) {
-            copied=kernel_page_cache_try_read_worker(&file->file,position,mm,iov->base,count);
+            do {
+                size_t step=count-copied;
+                if (step>KERNEL_PAGE_CACHE_WORKER_COPY) step=KERNEL_PAGE_CACHE_WORKER_COPY;
+                size_t moved=kernel_page_cache_try_read_worker(&file->file,position+copied,
+                    mm,iov->base+copied,step);
+                copied+=moved;
+                if (moved!=step) break;
+            } while (copied<count);
         }
         if (copied) {
-            KERNEL_FILES_NOTE(files,read_chunks,1);
+            KERNEL_FILES_NOTE(files,read_chunks,1+(copied-1)/KERNEL_PAGE_CACHE_WORKER_COPY);
             KERNEL_FILES_NOTE(files,bytes_read,copied);
             kernel_vfs_file_accessed_nowait(&file->file,kernel_open_file_flags(file));
             result=(int64_t)copied;
