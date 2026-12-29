@@ -455,12 +455,22 @@ enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_de
 }
 enum kernel_mm_status kernel_mm_proc_maps_snapshot_full(const struct kernel_mm *mm,
     struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count,
-    struct kernel_mm_proc_smap **details)
+    struct kernel_mm_proc_smap **details, const struct kernel_mm *peers, size_t slots)
 {
-    assert(!details);
+    if (details) {
+        unsigned seen=0;
+        for (size_t i=0;i<slots;i++) {
+            if (!peers[i].record) continue;
+            assert(peers[i].record==(void *)0x111 || peers[i].record==(void *)0x222);
+            seen+=peers[i].record==(void *)0x111?1:2;
+        }
+        assert(seen==3 && maps_mm_refs==3);
+    } else assert(!peers && !slots);
     assert(!active->raw_locks && maps_mm_refs && mm->record == (void *)(uintptr_t)1);
     maps_calls++;
-    assert(!kernel_heap_allocate_zeroed(heap, 1, sizeof(**rows), (void **)rows));
+    assert(!kernel_heap_allocate_zeroed(heap, 1,
+        sizeof(**rows)+(details?sizeof(**details):0), (void **)rows));
+    if (details) *details=(void *)(*rows+1);
     (*rows)[0] = (struct kernel_mm_proc_map){.start = 4096, .end = 8192,
         .file = (void *)(uintptr_t)3}; *count = 1; maps_file_refs++;
     pthread_barrier_wait(&maps_barrier); pthread_barrier_wait(&maps_barrier);
@@ -488,7 +498,8 @@ static void *maps_remote_change(void *unused)
 }
 static void maps_access_cases(void)
 {
-    for (maps_change = 0; maps_change <= 6; maps_change++) {
+    for (int test=0;test<14;test++) {
+        maps_change=test%7;
         setup(); active->current = &tasks[0];
         maps_from = *kernel_credentials_initial();
         maps_from.uid = maps_from.euid = maps_from.suid = maps_from.fsuid = 1000;
@@ -497,6 +508,10 @@ static void maps_access_cases(void)
         maps_to = maps_changed = maps_from;
         tasks[0].credentials = &maps_from; tasks[1].credentials = &maps_to;
         tasks[1].mm = (struct kernel_mm){.record = (void *)(uintptr_t)1, .state = KERNEL_MM_LIVE};
+        tasks[2].mm = tasks[1].mm;
+        tasks[0].mm = tasks[3].mm = (struct kernel_mm){.record=(void *)0x111,.state=KERNEL_MM_LIVE};
+        tasks[5].mm = (struct kernel_mm){.record=(void *)0x222,.state=KERNEL_MM_LIVE};
+        struct kernel_mm_proc_smap *details=NULL;
         struct kernel_mm_proc_map *rows = 0; uint32_t count = 0;
         unsigned before = maps_calls;
         kernel_exec_security_set_dumpable(tasks[1].exec_security, 0);
@@ -507,14 +522,15 @@ static void maps_access_cases(void)
         assert(!pthread_barrier_init(&maps_barrier, 0, 2));
         pthread_t remote; assert(!pthread_create(&remote, 0, maps_remote_change, 0));
         int result = kernel_proc_maps_snapshot(2, ids[1].generation,
-            &scheduler.identity_heap, &rows, &count, NULL);
+            &scheduler.identity_heap, &rows, &count, test>=7?&details:NULL);
         assert(!pthread_join(remote, 0)); assert(!pthread_barrier_destroy(&maps_barrier));
         if (!maps_change) {
             assert(!result && count == 1 && rows && maps_file_refs == 1);
+            assert(!!details==(test>=7));
             assert(!kernel_open_file_release(&rows[0].file)); kernel_heap_release(&scheduler.identity_heap, rows);
         } else {
             assert(result == (maps_change >= 5 ? -KERNEL_ENOENT : -KERNEL_EACCES));
-            assert(!rows && !count);
+            assert(!rows && !count && !details);
         }
         assert(!maps_mm_refs && !maps_file_refs); borrows_returned();
         tasks[0].credentials = tasks[1].credentials = kernel_credentials_initial();

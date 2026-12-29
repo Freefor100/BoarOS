@@ -675,6 +675,50 @@ int kernel_task_remote_mm_acquire(int32_t tid,struct kernel_mm *owner)
     return 0;
 }
 
+/* A process can share an MM across thread groups. Hold each distinct MM
+ * once, so exec, exit and address reuse cannot turn two tasks into two
+ * counts of the same page table. Never walk a table under wait_domain. */
+static enum kernel_mm_status smaps_snapshot(const struct kernel_mm *target,
+    struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count,
+    struct kernel_mm_proc_smap **details)
+{
+    size_t slots = 8;
+    for (;;) {
+        uint64_t tasks;
+        { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain); tasks=scheduler.task_count; }
+        while (slots/2 < tasks) slots *= 2;
+        struct kernel_mm *peers;
+        if (kernel_heap_allocate_zeroed(heap,slots,sizeof(*peers),(void **)&peers))
+            return KERNEL_MM_STATUS_NO_MEMORY;
+        size_t used=0;
+        struct scheduler_task_cursor cursor;
+        scheduler_task_cursor_begin(&cursor);
+        for (;cursor.task;scheduler_task_cursor_next(&cursor)) {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            const struct kernel_task *t=cursor.task;
+            if (!t->accounted || t->retirement || t->proc_exiting ||
+                t->mm.state!=KERNEL_MM_LIVE || t->mm.record==target->record ||
+                t->mm.allocator!=target->allocator) continue;
+            size_t i=((uintptr_t)t->mm.record >> BOAROS_PAGE_SHIFT) & (slots-1);
+            while (peers[i].record && peers[i].record!=t->mm.record)
+                i=(i+1)&(slots-1);
+            if (peers[i].record) continue;
+            if (used==slots/2) break;
+            if (kernel_mm_acquire(&peers[i],&t->mm)) __builtin_trap();
+            ++used;
+        }
+        bool retry=cursor.task!=NULL;
+        scheduler_task_cursor_end(&cursor);
+        enum kernel_mm_status status = retry ? KERNEL_MM_STATUS_NO_MEMORY :
+            kernel_mm_proc_maps_snapshot_full(target,heap,rows,count,details,peers,slots);
+        for (size_t i=0;i<slots;i++)
+            if (peers[i].record && kernel_mm_release(&peers[i])) __builtin_trap();
+        kernel_heap_release(heap,peers);
+        if (!retry) return status;
+        slots *= 2;
+    }
+}
+
 int kernel_proc_maps_snapshot(kernel_pid_t pid, uint64_t identity,
     struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count,
     struct kernel_mm_proc_smap **details)
@@ -699,7 +743,8 @@ int kernel_proc_maps_snapshot(kernel_pid_t pid, uint64_t identity,
             kernel_credentials_get(kernel_credentials_task_locked(task)), mm.record,
             kernel_exec_security_get(task->exec_security),1 };
     }
-    enum kernel_mm_status status = kernel_mm_proc_maps_snapshot_full(&mm, heap, rows, count, details);
+    enum kernel_mm_status status = details ? smaps_snapshot(&mm,heap,rows,count,details) :
+        kernel_mm_proc_maps_snapshot_full(&mm,heap,rows,count,NULL,NULL,0);
     int error = status == KERNEL_MM_STATUS_NO_MEMORY ? -KERNEL_ENOMEM :
                 status ? -KERNEL_EIO : 0;
     if (!error) {

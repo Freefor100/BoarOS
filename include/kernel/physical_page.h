@@ -150,6 +150,13 @@ int physical_page_allocator_is_finalized(
  * Its order-zero page reference excludes free/reuse throughout publication. */
 void physical_page_publish_cache_state(struct physical_page_allocator *,
     uint64_t address, int dirty, int writeback);
+/* The caller holds a live mapping of the allocation head. The compact
+ * index covers only managed frames, regardless of physical address holes. */
+uint32_t physical_page_mapped_index(const struct physical_page_allocator *,
+    uint64_t address, int *cache_dirty);
+/* Memory objects have no disk writeback. This bit records their first
+ * modification separately from the cache's dirty accounting. */
+void physical_page_mark_memory_dirty(struct physical_page_allocator *, uint64_t address);
 unsigned physical_page_flags_snapshot(struct physical_page_allocator *,
     uint64_t first_frame, uint64_t *output, unsigned count);
 

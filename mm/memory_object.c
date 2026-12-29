@@ -25,6 +25,7 @@ struct kernel_memory_object_page {
     uint32_t preparations;
     uint32_t publication : 2;
     uint32_t preallocated : 1;
+    uint32_t swapped_dirty : 1;
 };
 
 struct kernel_memory_object {
@@ -297,6 +298,7 @@ static enum kernel_memory_object_status allocate_backing(struct kernel_memory_ob
         size_t end = write->offset + write->length;
         arch_zero_owned_memory(bytes, write->offset);
         arch_zero_owned_memory((unsigned char *)bytes + end, BOAROS_PAGE_SIZE - end);
+        physical_page_mark_memory_dirty(object->allocator,page->physical_address);
         write->copied = 1;
     } else {
         arch_zero_owned_memory(bytes, BOAROS_PAGE_SIZE);
@@ -332,6 +334,7 @@ static int restore_backing(struct kernel_memory_object *object,struct kernel_mem
     int error=kernel_swap_load_shared(slot,&physical);
     if(error)return error;
     page->physical_address=physical;
+    if (page->swapped_dirty) physical_page_mark_memory_dirty(object->allocator,physical);
     page->publication=PAGE_ADOPTED;
     if(!charge(&object->allocator->shared_anon_pages,0))__builtin_trap();
     __atomic_fetch_sub(&object->swapped,1,__ATOMIC_RELAXED);
@@ -370,6 +373,7 @@ static enum kernel_memory_object_status get_page_locked(
                             page->physical_address, write->length)) {
                 page->publication = PAGE_ADOPTED;
                 page->preallocated = 0;
+                physical_page_mark_memory_dirty(object->allocator,page->physical_address);
                 write->copied = 1;
                 return KERNEL_MEMORY_OBJECT_OK;
             }
@@ -972,6 +976,9 @@ static __attribute__((noinline)) int store_run(struct kernel_memory_object *obje
         return -KERNEL_EBUSY;
     }
     for(int i=0;i<status;i++) {
+        int dirty;
+        physical_page_mapped_index(object->allocator,physical[i],&dirty);
+        pages[i]->swapped_dirty=dirty;
         pages[i]->slot=slots[i];
         pages[i]->publication=PAGE_SWAPPED;
     }

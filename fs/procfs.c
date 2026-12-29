@@ -3052,9 +3052,8 @@ static size_t proc_hex(char *text, uint64_t value, unsigned width)
     return digits;
 }
 
-/* At most eight 16-byte labels, 20 digits and " kB\n" per value, followed
- * by the flag names. No reference count is substituted for a map count. */
-#define PROC_SMAP_LINE_BUDGET 416U
+/* Fourteen 16-byte labels, up to 20 digits and " kB\n" per field, then flags. */
+#define PROC_SMAP_LINE_BUDGET (14U * 40U + 96U)
 static size_t proc_smap_fields(char *text,const struct kernel_mm_proc_map *row,
     const struct kernel_mm_proc_smap *stats)
 {
@@ -3065,6 +3064,12 @@ static size_t proc_smap_fields(char *text,const struct kernel_mm_proc_map *row,
     n+=append_kib(text+n,"KernelPageSize: ",page);
     n+=append_kib(text+n,"MMUPageSize:    ",page);
     n+=append_kib(text+n,"Rss:            ",stats->resident);
+    n+=append_kib(text+n,"Pss:            ",stats->pss);
+    n+=append_kib(text+n,"Pss_Dirty:      ",stats->pss_dirty);
+    n+=append_kib(text+n,"Shared_Clean:   ",stats->shared_clean);
+    n+=append_kib(text+n,"Shared_Dirty:   ",stats->shared_dirty);
+    n+=append_kib(text+n,"Private_Clean:  ",stats->private_clean);
+    n+=append_kib(text+n,"Private_Dirty:  ",stats->private_dirty);
     /* ELF boundary pages can combine file bytes and zero-fill and lack
      * per-leaf provenance. Omit that breakdown instead of guessing. */
     if(row->kind!=KERNEL_VMA_KIND_ELF_PRIVATE)
@@ -3115,7 +3120,7 @@ static int proc_maps_snapshot(struct kernel_vfs_node *node,
         proc_inode_kind(node->inode)==PROC_PID_SMAPS_KIND?&details:NULL);
     if (error) return error;
     char *data = 0, *path_text = 0;
-    size_t capacity = (size_t)count * (details?384U:80U) + 1U, used = 0;
+    size_t capacity = (size_t)count * (details?512U:80U) + 1U, used = 0;
     enum kernel_heap_status allocation = kernel_heap_allocate(heap, capacity, (void **)&data);
     if (allocation) { error = allocation == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO; goto Finish; }
     if (count) {

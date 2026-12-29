@@ -831,6 +831,7 @@ static int head_valid(const struct physical_page_allocator *a, const struct budd
  * bits; allocator state is sampled independently under its existing lock. */
 enum {
     PAGE_FLAG_DIRTY = 1U << 4, PAGE_FLAG_WRITEBACK = 1U << 8, PAGE_FLAG_BUDDY = 1U << 10,
+    PAGE_STATE_MEMORY_DIRTY = 1U << 9,
     PAGE_STATE_COLD = 1U << 11, PAGE_STATE_THP = 1U << 15, PAGE_FLAG_COMPOUND_HEAD = 1U << 15,
     PAGE_FLAG_COMPOUND_TAIL = 1U << 16, PAGE_FLAG_THP = 1U << 22,
 #if defined(BOAROS_ARCH_AARCH64)
@@ -860,7 +861,7 @@ int physical_page_is_cold(const struct physical_page_allocator *a,uint64_t addre
     return (__atomic_load_n(&a->metadata[index].cache_state,__ATOMIC_RELAXED)&PAGE_STATE_COLD)!=0;
 }
 
-#if defined(BOAROS_ARCH_AARCH64)
+#if defined(BOAROS_ARCH_AARCH64) || defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2)
 static void replace_page_state_bits(struct physical_page_metadata *page, uint16_t mask, uint16_t bits)
 {
     uint16_t previous = __atomic_load_n(&page->cache_state, __ATOMIC_RELAXED);
@@ -870,7 +871,9 @@ static void replace_page_state_bits(struct physical_page_metadata *page, uint16_
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
     } while (1);
 }
+#endif
 
+#if defined(BOAROS_ARCH_AARCH64)
 static struct physical_page_metadata *allocated_tag_metadata(struct physical_page_allocator *a,
     uint64_t physical, unsigned order)
 {
@@ -952,6 +955,32 @@ void physical_page_publish_cache_state(struct physical_page_allocator *allocator
     __atomic_store_n(&page->cache_state, flags | (old & (PAGE_STATE_CGROUP | PAGE_CHARGE_MASK)), __ATOMIC_RELAXED);
 }
 
+uint32_t physical_page_mapped_index(const struct physical_page_allocator *a,
+    uint64_t address, int *cache_dirty)
+{
+    uint32_t index;
+    if (!page_lookup(a,address,NULL,&index)) __builtin_trap();
+    if (cache_dirty)
+        *cache_dirty = !!(__atomic_load_n(&a->metadata[index].cache_state,
+            __ATOMIC_RELAXED) & (PAGE_FLAG_DIRTY | PAGE_STATE_MEMORY_DIRTY));
+    return index;
+}
+
+void physical_page_mark_memory_dirty(struct physical_page_allocator *a,uint64_t address)
+{
+    uint32_t index=physical_page_mapped_index(a,address,NULL);
+    uint16_t *state=&a->metadata[index].cache_state;
+    if (__atomic_load_n(state,__ATOMIC_RELAXED) & PAGE_STATE_MEMORY_DIRTY) return;
+#if defined(BOAROS_ARCH_AARCH64) || defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2)
+    replace_page_state_bits(&a->metadata[index],PAGE_STATE_MEMORY_DIRTY,PAGE_STATE_MEMORY_DIRTY);
+#else
+    /* Older toolchains may need libatomic for subword compare-exchange. */
+    PAGE_METADATA_SCOPE(work,a);
+    uint16_t old=__atomic_load_n(state,__ATOMIC_RELAXED);
+    __atomic_store_n(state,old|PAGE_STATE_MEMORY_DIRTY,__ATOMIC_RELAXED);
+#endif
+}
+
 unsigned physical_page_flags_snapshot(struct physical_page_allocator *allocator,
     uint64_t first_frame, uint64_t *output, unsigned count)
 {
@@ -977,7 +1006,8 @@ unsigned physical_page_flags_snapshot(struct physical_page_allocator *allocator,
         if (!owner_walk(allocator,root,index,&owner,NULL)) __builtin_trap();
         if (owner.state==BUDDY_ALLOCATED) {
             uint16_t flags = __atomic_load_n(&allocator->metadata[owner.first].cache_state, __ATOMIC_RELAXED) &
-                ~(PAGE_STATE_CGROUP | PAGE_CHARGE_MASK | PAGE_STATE_MTE_MASK | PAGE_STATE_COLD);
+                ~(PAGE_STATE_CGROUP | PAGE_CHARGE_MASK | PAGE_STATE_MTE_MASK | PAGE_STATE_COLD |
+                  PAGE_STATE_MEMORY_DIRTY);
             if (!owner.order && owner.first==index) output[i]=flags;
             else if (flags&PAGE_STATE_THP) output[i]=PAGE_FLAG_THP |
                 (owner.first==index ? PAGE_FLAG_COMPOUND_HEAD : PAGE_FLAG_COMPOUND_TAIL);

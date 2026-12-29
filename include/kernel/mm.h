@@ -592,11 +592,14 @@ struct kernel_mm_proc_map {
  * allocation, so the ordinary maps and core-dump paths need no page walk. */
 struct kernel_mm_proc_smap {
     uint64_t resident, swapped, anonymous, anonymous_huge, lazy_free;
+    uint64_t pss, pss_dirty, shared_clean, shared_dirty, private_clean, private_dirty;
     uint32_t maximum_permissions;
 };
+/* Peers are distinct borrowed address spaces other than the target. Empty
+ * slots have a null record. Only smaps needs this snapshot. */
 enum kernel_mm_status kernel_mm_proc_maps_snapshot_full(const struct kernel_mm *,
     struct kernel_heap *, struct kernel_mm_proc_map **rows, uint32_t *count,
-    struct kernel_mm_proc_smap **details);
+    struct kernel_mm_proc_smap **details, const struct kernel_mm *peers, size_t slots);
 /* Caller owns row storage and each nonnull file reference on success. */
 enum kernel_mm_status kernel_mm_proc_maps_snapshot(const struct kernel_mm *,
     struct kernel_heap *, struct kernel_mm_proc_map **rows, uint32_t *count);

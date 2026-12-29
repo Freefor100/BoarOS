@@ -6389,6 +6389,7 @@ static __attribute__((noinline)) int memory_write_source(struct kernel_vfs_node 
         count=view.size;
         kernel_vfs_node_lock(node,&io,1);
         kernel_vfs_write_source_copy_view(source,target,&view);
+        physical_page_mark_memory_dirty(allocator,address);
         node->instance->ops->memory_written(node,offset+count);
         kernel_lock_release(&io);
         kernel_vfs_write_source_finish(source,&view);

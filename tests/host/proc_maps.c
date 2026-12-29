@@ -62,6 +62,8 @@ int kernel_proc_maps_snapshot(kernel_pid_t pid, uint64_t identity,
         memset(*details,0,6*sizeof(**details));
         (*details)[0].maximum_permissions=KERNEL_MM_READ|KERNEL_MM_WRITE;
         (*details)[0].resident=4096;
+        (*details)[0].pss=(*details)[0].pss_dirty=2048;
+        (*details)[0].shared_dirty=4096;
         (*details)[1].swapped=4096;
     }
     return 0;
@@ -323,6 +325,9 @@ int main(void)
     assert(!proc_maps_snapshot(&smaps,&heap,&text,&length));
     assert(strlen(text)==length && !references && allocations==1);
     assert(strstr(text,"Size:           4 kB\n") && strstr(text,"Rss:            4 kB\n"));
+    assert(strstr(text,"Pss:            2 kB\nPss_Dirty:      2 kB\n"
+        "Shared_Clean:   0 kB\nShared_Dirty:   4 kB\n"
+        "Private_Clean:  0 kB\nPrivate_Dirty:  0 kB\n"));
     assert(strstr(text,"Swap:           4 kB\n") && strstr(text,"VmFlags: rd wr mr mw \n"));
     kernel_heap_release(&heap,text);
     for (int failed = 1; failed <= 3; failed++) {

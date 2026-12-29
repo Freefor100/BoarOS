@@ -16,6 +16,88 @@ static size_t page;
 static void byte(int fd){CHECK(write(fd,"x",1)==1);}
 static void await(int fd){char x;CHECK(read(fd,&x,1)==1&&x=='x');}
 static void joined(pid_t c){int s;CHECK(waitpid(c,&s,0)==c&&WIFEXITED(s)&&!WEXITSTATUS(s));}
+
+/* One-page VMAs with guard pages make each expected share unambiguous. */
+static void check_smaps(pid_t pid, const volatile unsigned char *address,
+    size_t rss, size_t pss, int dirty)
+{
+    char path[64], line[512];
+    snprintf(path,sizeof(path),"/proc/%d/smaps",pid);
+    FILE *f=fopen(path,"r");CHECK(f);
+    size_t resident=SIZE_MAX,share=SIZE_MAX,shared=SIZE_MAX,private=SIZE_MAX;
+    size_t shared_clean=SIZE_MAX,private_clean=SIZE_MAX,dirty_share=SIZE_MAX;
+    int in=0;
+    while (fgets(line,sizeof(line),f)) {
+        unsigned long start,end;
+        if (sscanf(line,"%lx-%lx",&start,&end)==2) {
+            if (in) break;
+            in=start==(uintptr_t)address && end-start==page;
+        } else if (in) {
+            if (sscanf(line,"Rss: %zu",&resident)==1 ||
+                sscanf(line,"Pss: %zu",&share)==1 ||
+                sscanf(line,"Shared_Clean: %zu",&shared_clean)==1 ||
+                sscanf(line,"Shared_Dirty: %zu",&shared)==1 ||
+                sscanf(line,"Private_Clean: %zu",&private_clean)==1 ||
+                sscanf(line,"Private_Dirty: %zu",&private)==1) continue;
+            (void)sscanf(line,"Pss_Dirty: %zu",&dirty_share);
+        }
+    }
+    CHECK(!ferror(f) && !fclose(f) && in);
+    CHECK(resident==rss/1024 && share==pss/1024);
+    CHECK(shared+shared_clean==(pss<rss?resident:0));
+    CHECK(private+private_clean==(pss==rss?resident:0));
+    CHECK(private+shared==(dirty?resident:0) && dirty_share==(dirty?share:0));
+}
+
+static void smaps_sharing(void)
+{
+    unsigned char *area=mmap(NULL,5*page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(area!=MAP_FAILED);
+    volatile unsigned char *data=area+page,*zero=area+3*page;
+    CHECK(!mprotect(area+page,page,PROT_READ|PROT_WRITE));
+    CHECK(!mprotect(area+3*page,page,PROT_READ));
+    *data=61;CHECK(!*zero);
+    int to[2],from[2];CHECK(!pipe(to)&&!pipe(from));
+    pid_t c=fork();CHECK(c>=0);
+    if (!c) {
+        await(to[0]);CHECK(*data==61 && !*zero);
+        *data=93;byte(from[1]);await(to[0]);CHECK(*data==93);
+        _exit(0);
+    }
+    check_smaps(getpid(),data,page,page/2,1);
+    check_smaps(c,data,page,page/2,1);
+    check_smaps(c,zero,0,0,0);
+    byte(to[1]);await(from[0]);CHECK(*data==61);
+    check_smaps(getpid(),data,page,page,1);
+    check_smaps(c,data,page,page,1);
+    byte(to[1]);joined(c);
+    CHECK(!close(to[0])&&!close(to[1])&&!close(from[0])&&!close(from[1]));
+    int fd=memfd_create("smaps",0);CHECK(fd>=0 && !ftruncate(fd,page));
+    for (size_t i=1;i<=3;i+=2)
+        CHECK(mmap(area+i*page,page,PROT_READ|PROT_WRITE,MAP_FIXED|MAP_SHARED,fd,0)==area+i*page);
+    CHECK(!*data && !*zero);
+    check_smaps(getpid(),data,page,page/2,0);
+    CHECK(!mprotect(area+page,page,PROT_READ));
+    CHECK(!mprotect(area+page,page,PROT_READ|PROT_WRITE));
+    *data=73;CHECK(*zero==73);
+    check_smaps(getpid(),data,page,page/2,1);
+    check_smaps(getpid(),zero,page,page/2,0);
+    CHECK(!munmap(area+page,page));
+    check_smaps(getpid(),zero,page,page,1);
+    CHECK(!ftruncate(fd,2*page) && pwrite(fd,"w",1,page)==1);
+    CHECK(mmap(area+3*page,page,PROT_READ,MAP_FIXED|MAP_SHARED,fd,page)==area+3*page);
+    CHECK(*zero=='w');
+    check_smaps(getpid(),zero,page,page,1);
+    CHECK(mmap(area+page,page,PROT_READ|PROT_WRITE,
+        MAP_FIXED|MAP_SHARED|MAP_ANONYMOUS,-1,0)==area+page);
+    CHECK(!*data);
+    check_smaps(getpid(),data,page,page,0);
+    *data=0;
+    check_smaps(getpid(),data,page,page,1);
+    CHECK(!close(fd) && !munmap(area,5*page));
+    puts("PROCESS_MEMORY CASE smaps-cow-zero-alias PASS");
+}
+
 static void process_advice(void)
 {
     unsigned char *p=mmap(NULL,3*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -210,6 +292,6 @@ int main(int argc,char **argv)
     ERROR(process_vm_readv(c,&local,1,&remote,1,0),ESRCH);
     CHECK(!close(to[0])&&!close(to[1])&&!close(from[0])&&!close(from[1])&&!munmap(p,3*page));
     puts("PROCESS_MEMORY CASE child-cow-exit PASS");
-    process_advice();permissions();write_only_mapping();replaced_mm(argv[0]);
+    smaps_sharing();process_advice();permissions();write_only_mapping();replaced_mm(argv[0]);
     puts("PROCESS_MEMORY PASS");return 0;
 }

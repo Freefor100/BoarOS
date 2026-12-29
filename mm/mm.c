@@ -129,7 +129,7 @@ struct mm_file_resident {
     struct mm_file_resident *hash_next;
     uint64_t address;
     uint64_t physical_address;
-    unsigned private:1, with_alias:1;
+    unsigned private:1, with_alias:1, memory_dirty:1;
 };
 
 /* Only a shared disk mapping participates in cache writeback callbacks. */
@@ -1061,6 +1061,13 @@ static void forget_file_residents(struct kernel_mm_record *record)
             KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
             while (record->file_residents && count < KERNEL_MM_RETIRE_CAPACITY) {
                 struct mm_file_resident *page = record->file_residents;
+                if (page->memory_dirty && record->space.state==ARCH_MMU_USER_SPACE_LIVE) {
+                    /* An aborted fork may have staged the resident before
+                     * installing the corresponding child leaf. */
+                    struct kernel_mm_leaf leaf;
+                    if (!arch_mmu_user_leaf_snapshot(&record->space,page->address,&leaf))
+                        physical_page_mark_memory_dirty(record->space.allocator,leaf.physical_address);
+                }
                 unindex_file_resident(record, page);
                 detached[count++] = page;
             }
@@ -2262,6 +2269,14 @@ static enum kernel_mm_status mm_fork_impl(
         destination->allocator = source->allocator;
         destination->record = destination_record;
         destination->record_page_address = record_page_address;
+        /* Inherited read-only zero aliases share the parent's template.
+         * The child needs its own lifetime reference to recognize them
+         * after the parent exits or drops the last parent mapping. */
+        if (source_record->anonymous_zero_page!=KERNEL_MM_NO_PAGE) {
+            destination_record->anonymous_zero_page=source_record->anonymous_zero_page;
+            if (physical_page_acquire(source->allocator,destination_record->anonymous_zero_page))
+                __builtin_trap();
+        }
         destination->state = KERNEL_MM_LIVE;
         destination->cleanup_stage = KERNEL_MM_CLEANUP_NONE;
         if (source_record->has_droppable) register_droppable(destination_record);
@@ -4719,6 +4734,8 @@ static void unmap_resident_before_pte(void *owner,uint64_t address,uint64_t phys
     if (!link) return;
     struct mm_file_resident *page = *link;
     if (page->physical_address!=physical) __builtin_trap();
+    if (page->memory_dirty)
+        physical_page_mark_memory_dirty(residents->record->space.allocator,physical);
     unlink_file_resident(residents->record, link);
     page->next=residents->removed; residents->removed=page;
 }
@@ -6004,9 +6021,32 @@ enum kernel_mm_status kernel_mm_shmdt(struct kernel_mm *mm, uint64_t address)
     return KERNEL_MM_STATUS_OK;
 }
 
-static uint32_t protection_for_leaf(struct kernel_mm_record *record, uint64_t leaf, uint32_t permissions)
+/* A clean memory-object page must trap on its first write even after a
+ * permission change. The ordinary anonymous edit never needs this check. */
+static uint32_t memory_read_permissions(struct physical_page_allocator *allocator,
+    uint64_t physical,uint32_t permissions)
 {
-    if (!(permissions & KERNEL_MM_WRITE) || !record->alias_resident_count) return permissions;
+    if (!(permissions & KERNEL_MM_WRITE)) return permissions;
+    int dirty;
+    physical_page_mapped_index(allocator,physical,&dirty);
+    return dirty ? permissions : user_effective_permissions(permissions) & ~KERNEL_MM_WRITE;
+}
+
+static uint32_t protection_for_leaf(struct kernel_mm_record *record, uint64_t leaf,
+    uint32_t permissions, bool check_memory)
+{
+    if (!(permissions & KERNEL_MM_WRITE)) return permissions;
+    if (check_memory) {
+        struct kernel_vma v;
+        if (kernel_vma_set_lookup(record->vmas,leaf,&v)) __builtin_trap();
+        if (v.kind==KERNEL_VMA_KIND_ANON_SHARED || v.kind==KERNEL_VMA_KIND_SYSV_SHM ||
+            (v.kind==KERNEL_VMA_KIND_FILE_SHARED && kernel_open_file_memory_backed(v.backing))) {
+            struct kernel_mm_leaf pte;
+            if (!arch_mmu_user_leaf_snapshot(&record->space,leaf,&pte))
+                return memory_read_permissions(record->space.allocator,pte.physical_address,permissions);
+        }
+    }
+    if (!record->alias_resident_count) return permissions;
     struct mm_file_resident *resident=find_file_resident(record,leaf);
     if (resident) {
         COST_ADD(MPROTECT_RESIDENT_VISITS, 1);
@@ -6020,13 +6060,14 @@ static uint32_t protection_for_leaf(struct kernel_mm_record *record, uint64_t le
 struct leaf_protection {
     struct kernel_mm_record *record;
     uint32_t permissions;
+    bool check_memory;
 };
 
 static uint32_t protection_for_batch_entry(void *context, uint64_t address)
 {
     struct leaf_protection *protection = context;
     return backend_permissions_from_mm(
-        protection_for_leaf(protection->record, address, protection->permissions));
+        protection_for_leaf(protection->record,address,protection->permissions,protection->check_memory));
 }
 
 static uint32_t note_protection_change_locked(struct kernel_mm_record *record,
@@ -6040,8 +6081,8 @@ static uint32_t note_protection_change_locked(struct kernel_mm_record *record,
     return note_tlb_change_locked(record, batch, instructions);
 }
 
-static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
-    const struct kernel_vma_edit *edit)
+static enum kernel_mm_status protect_vma_pages_mode(struct kernel_mm_record *record,
+    const struct kernel_vma_edit *edit, bool check_memory)
 {
     uint64_t address = edit->start, end = edit->end;
     uint32_t normalized = edit->permissions;
@@ -6054,7 +6095,7 @@ static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
          * lookup and update together and reports a hole without a fence.
          * Capture the invalidation targets before dropping this guard. */
         KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
-        uint32_t leaf_permissions=protection_for_leaf(record,address,normalized);
+        uint32_t leaf_permissions=protection_for_leaf(record,address,normalized,check_memory);
         enum arch_mmu_status status=arch_mmu_user_protect_resident_page(&record->space,address,
             backend_permissions_from_mm(leaf_permissions));
         if (status==ARCH_MMU_STATUS_NOT_MAPPED) return KERNEL_MM_STATUS_OK;
@@ -6062,7 +6103,7 @@ static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
         targets=note_protection_change_locked(record,&batch,end-address,instructions);
     } else {
         uint64_t cursor = address;
-        struct leaf_protection protection = {record, normalized};
+        struct leaf_protection protection = {record,normalized,check_memory};
         int touched=0;
         for (;;) {
             KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
@@ -6078,6 +6119,12 @@ static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
     }
     finish_tlb_change(record,&batch,targets,address,end-address,instructions);
     return KERNEL_MM_STATUS_OK;
+}
+
+static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
+    const struct kernel_vma_edit *edit)
+{
+    return protect_vma_pages_mode(record,edit,false);
 }
 
 #include "swap.inc"
@@ -6259,7 +6306,8 @@ static enum kernel_mm_status protect_vma_range(
 {
     enum kernel_mm_status status=record->thp_active ? split_thp_boundaries(record,edit->start,edit->end) :
         KERNEL_MM_STATUS_OK;
-    if (!status) status=protect_vma_pages(record,edit);
+    if (!status) status=protect_vma_pages_mode(record,edit,
+        record->shared_anon || record->resident_count);
     if (status) return status;
     {
         struct kernel_lock_guard vma_guard = {0};
@@ -9016,6 +9064,19 @@ static __attribute__((noinline)) enum kernel_mm_status mapped_file_fault(struct 
         KERNEL_RAW_WRITE_SCOPE(guard, &record->metadata);
         status = fault_lookup_leaf(record,address,force,&leaf,&missing,
             access == KERNEL_MM_WRITE ? &cow_slot : NULL);
+        if (status==KERNEL_MM_STATUS_OK && shared && !disk && access==KERNEL_MM_WRITE &&
+            !(leaf.permissions & KERNEL_MM_WRITE)) {
+            if (arch_mmu_user_protect_owned_page(&record->space,address,
+                backend_permissions_from_mm(vma->permissions))) __builtin_trap();
+            struct mm_file_resident *page=find_file_resident(record,address);
+            if (!page || page->physical_address!=leaf.physical_address) __builtin_trap();
+            page->memory_dirty=1;
+            targets=note_tlb_change_locked(record,&batch,0);
+            kernel_raw_lock_release(&guard);
+            finish_tlb_change(record,&batch,targets,address,BOAROS_PAGE_SIZE,0);
+            kernel_open_file_memory_modified(file);
+            goto finish;
+        }
         if (status == KERNEL_MM_STATUS_OK && shared && disk && access==KERNEL_MM_WRITE) {
             kernel_raw_lock_release(&guard);
 #if !defined(BOAROS_ARCH_LOONGARCH)
@@ -9217,10 +9278,13 @@ prepare_file_tables:
                 int flags = 0;
                 if (!shared && access != KERNEL_MM_WRITE)
                     flags = KERNEL_MM_LEAF_COW | (disk ? KERNEL_MM_LEAF_FILE : 0);
+                uint32_t permissions=vma->permissions;
+                if ((!shared && access!=KERNEL_MM_WRITE) || (shared && disk))
+                    permissions=user_effective_permissions(permissions) & ~KERNEL_MM_WRITE;
+                else if (shared && access!=KERNEL_MM_WRITE)
+                    permissions=memory_read_permissions(allocator,replacement,permissions);
                 backend = arch_mmu_user_map_prepared_page(&record->space,address,replacement,
-                    backend_permissions_from_mm((!shared && access != KERNEL_MM_WRITE) || (shared && disk) ?
-                        user_effective_permissions(vma->permissions) & ~KERNEL_MM_WRITE : vma->permissions),
-                    flags,&prepared);
+                    backend_permissions_from_mm(permissions),flags,&prepared);
                 missing = prepared.table_mask;
             }
             if (!backend) {
@@ -9229,6 +9293,7 @@ prepare_file_tables:
                     if (!page) __builtin_trap();
                     page->address=address; page->physical_address=replacement;
                     page->private=!shared && access==KERNEL_MM_WRITE;
+                    page->memory_dirty=shared && !disk && access==KERNEL_MM_WRITE;
                     if (resident) {
                         resident->with_alias = shared && disk;
                         publish_file_resident(record,resident);
@@ -9640,6 +9705,16 @@ static __attribute__((noinline)) enum kernel_mm_status memory_fault(struct mm_op
                 if (status!=KERNEL_MM_STATUS_OK || (leaf.permissions&access))
                     return KERNEL_MM_STATUS_CONFLICT;
             }
+            if (shared && write) {
+                if (arch_mmu_user_protect_owned_page(&record->space,address,
+                    backend_permissions_from_mm(vma->permissions))) __builtin_trap();
+                physical_page_mark_memory_dirty(allocator,leaf.physical_address);
+                targets=note_tlb_change_locked(record,&batch,0);
+                kernel_raw_lock_release(&guard);
+                kernel_lock_scope_release(&vma_guard);
+                finish_tlb_change(record,&batch,targets,address,BOAROS_PAGE_SIZE,0);
+                return KERNEL_MM_STATUS_OK;
+            }
             if (shared || !write ||
                 !fault_cow_source(record,address,&leaf,force,&cookie,&old))
                 return KERNEL_MM_STATUS_ADDRESS_SPACE;
@@ -9929,8 +10004,12 @@ prepare_memory_tables:
                     int cow = source_shared || zero_alias;
                     uint32_t permissions = cow ? user_effective_permissions(vma->permissions) &
                         ~KERNEL_MM_WRITE : vma->permissions;
+                    if (shared && !write)
+                        permissions=memory_read_permissions(allocator,replacement,permissions);
                     backend = arch_mmu_user_map_prepared_page(&record->space, address, replacement,
                         backend_permissions_from_mm(permissions), cow, &prepared);
+                    if (!backend && shared && write)
+                        physical_page_mark_memory_dirty(allocator,replacement);
                 }
                 missing = prepared.table_mask;
                 if (backend == ARCH_MMU_STATUS_NEED_TABLES) {
@@ -10179,6 +10258,7 @@ unsigned kernel_mm_copy_to_missing_anon_pages(struct kernel_mm *mm, uint64_t fir
         void *destination;
         if (physical_page_map_owned(mm->allocator,pages[copied],&destination)) __builtin_trap();
         if (destination!=source[copied]) riscv_copy_page(destination,source[copied]);
+        physical_page_mark_memory_dirty(mm->allocator,pages[copied]);
     }
 #if BOAROS_COST_DIAGNOSTICS
     kernel_cost_add_tag(tag,COST_UACCESS_COPY_TICKS,kernel_cost_clock()-start);
@@ -10714,8 +10794,11 @@ static __attribute__((noinline)) int try_shared_anonymous_read_fault(struct mm_o
         KERNEL_RAW_WRITE_SCOPE(raw, &record->metadata);
         if (!fault_range_claimed(record, first, end) &&
             !kernel_memory_object_epoch(object, &current) && current == epoch) {
+            uint32_t permissions=vma->permissions;
+            for (unsigned mask=ready,i=0;mask && (permissions & KERNEL_MM_WRITE);mask&=mask-1,i++)
+                permissions=memory_read_permissions(record->space.allocator,refs[i],permissions);
             installed = arch_mmu_user_map_required_window(&record->space, first, ready, refs,
-                backend_permissions_from_mm(vma->permissions), 0, demand);
+                backend_permissions_from_mm(permissions),0,demand);
             if (installed) targets = note_fault_change_locked(record, &batch, 0, 0);
         }
     }
@@ -11706,55 +11789,143 @@ static void proc_map_elf_backing(const struct kernel_vma *vma,
     if (!found) __builtin_trap();
 }
 
-/* The MM operation writer keeps the leaves and private swap slots stable.
- * Never fault a page in to answer smaps. Hugetlb leaves are not Linux RSS. */
+/* Count mappings only on smaps reads. The target operation writer stabilizes
+ * its frames for the complete scan. Peer handles own their roots, and each
+ * short metadata read takes only frame indices out of the page table.
+ * Counts are sampled across peers, not a simultaneous system-wide snapshot. */
+enum { SMAP_COUNTERS = BOAROS_PAGE_SIZE / sizeof(uint32_t), SMAP_PSS_SHIFT = 12 };
+struct smap_counts {
+    uint32_t **blocks;
+    size_t count;
+    struct kernel_heap *heap;
+};
+
+static void smap_counts_end(struct smap_counts *map)
+{
+    if (!map->blocks) return;
+    for (size_t i=0;i<map->count;i++)
+        if (map->blocks[i]) kernel_heap_release(map->heap,map->blocks[i]);
+    kernel_heap_release(map->heap,map->blocks);
+}
+
+static enum kernel_mm_status smap_count_mappings(struct smap_counts *map,
+    struct kernel_mm_record *r, bool target)
+{
+    uint64_t cursor=BOAROS_PAGE_SIZE;
+    while (cursor<ARCH_MMU_USER_LIMIT) {
+        uint32_t indices[32];
+        unsigned n=0;
+        {
+            KERNEL_RAW_READ_SCOPE(guard,&r->metadata);
+            if (!target && !__atomic_load_n(&r->users,__ATOMIC_ACQUIRE)) break;
+            for (unsigned i=0;i<32 && cursor<ARCH_MMU_USER_LIMIT;i++) {
+                uint64_t address;
+                struct kernel_mm_leaf leaf;
+                enum arch_mmu_status st=arch_mmu_user_next_owned(&r->space,&cursor,
+                    ARCH_MMU_USER_LIMIT,&address);
+                if (st==ARCH_MMU_STATUS_NOT_MAPPED) {cursor=ARCH_MMU_USER_LIMIT;break;}
+                if (st || arch_mmu_user_leaf_snapshot(&r->space,address,&leaf))
+                    return KERNEL_MM_STATUS_STATE;
+                if (leaf.physical_address==__atomic_load_n(&r->anonymous_zero_page,__ATOMIC_RELAXED))
+                    continue;
+                indices[n++]=physical_page_mapped_index(r->space.allocator,leaf.physical_address,NULL);
+            }
+        }
+        for (unsigned i=0;i<n;i++) {
+            uint32_t **block=&map->blocks[indices[i]/SMAP_COUNTERS];
+            if (!*block) {
+                if (!target) continue;
+                if (kernel_heap_allocate_zeroed_nosleep(map->heap,SMAP_COUNTERS,
+                    sizeof(**block),(void **)block)) return KERNEL_MM_STATUS_NO_MEMORY;
+            }
+            uint32_t *counter=&(*block)[indices[i]%SMAP_COUNTERS];
+            if (target || *counter) {
+                if (*counter==UINT32_MAX) return KERNEL_MM_STATUS_STATE;
+                ++*counter;
+            }
+        }
+    }
+    return KERNEL_MM_STATUS_OK;
+}
+
+/* Allocate one counter block per touched region, never an order proportional
+ * to resident size. A compound mapping has one leaf and one allocation head. */
+static enum kernel_mm_status smap_counts_begin(struct smap_counts *map, struct kernel_heap *heap,
+    struct kernel_mm_record *r, const struct kernel_mm *peers, size_t slots)
+{
+    map->heap=heap;
+    map->count=(r->space.allocator->total_pages+SMAP_COUNTERS-1)/SMAP_COUNTERS;
+    if (kernel_heap_allocate_zeroed_nosleep(heap,map->count,sizeof(*map->blocks),
+            (void **)&map->blocks)) return KERNEL_MM_STATUS_NO_MEMORY;
+    enum kernel_mm_status status=smap_count_mappings(map,r,true);
+    for (size_t i=0;i<slots && !status;i++)
+        if (peers[i].record) status=smap_count_mappings(map,peers[i].record,false);
+    return status;
+}
+
+/* Never fault a page in to answer smaps. Hugetlb leaves are not Linux RSS.
+ * Accumulate fractional bytes before truncation, including repeated aliases. */
 static void proc_smap_usage(struct kernel_mm_record *record,const struct kernel_vma *v,
-    bool shared,struct kernel_mm_proc_smap *usage)
+    const struct smap_counts *map,struct kernel_mm_proc_smap *usage)
 {
     usage->maximum_permissions=v->maximum_permissions;
     if(huge_vma(v))return;
-    if(v->kind==KERNEL_VMA_KIND_ANON_SHARED || v->kind==KERNEL_VMA_KIND_SYSV_SHM) {
+    bool shmem=v->kind==KERNEL_VMA_KIND_ANON_SHARED || v->kind==KERNEL_VMA_KIND_SYSV_SHM;
+    if(shmem) {
         uint64_t first=v->backing_offset>>BOAROS_PAGE_SHIFT;
         uint64_t pages=(v->end-v->start)>>BOAROS_PAGE_SHIFT;
         usage->swapped=kernel_memory_object_swapped_range(v->backing,first,first+pages)<<BOAROS_PAGE_SHIFT;
     }
-    uint64_t cursor=v->start;
-    /* Shared mappings have neither private COW copies nor MADV_FREE
-     * candidates. Count each contiguous leaf run with a single walk. */
-    if(shared) {
-        while(cursor<v->end) {
-            uint64_t va;
-            KERNEL_RAW_READ_SCOPE(guard,&record->metadata);
-            enum arch_mmu_status st=arch_mmu_user_next_owned_run(&record->space,&cursor,v->end,&va);
-            if(st==ARCH_MMU_STATUS_NOT_MAPPED)break;
-            if(st)__builtin_trap();
-            usage->resident+=(cursor>v->end?v->end:cursor)-(va<v->start?v->start:va);
-        }
-        return;
-    }
+    uint64_t cursor=v->start,pss=0,pss_dirty=0;
     while(cursor<v->end) {
         KERNEL_RAW_READ_SCOPE(guard,&record->metadata);
         for(unsigned i=0;i<32 && cursor<v->end;i++) {
             struct kernel_mm_leaf leaf;
             uint64_t va;
             enum arch_mmu_status st=arch_mmu_user_next_owned(&record->space,&cursor,v->end,&va);
-            if(st==ARCH_MMU_STATUS_NOT_MAPPED)return;
+            if(st==ARCH_MMU_STATUS_NOT_MAPPED) {cursor=v->end;break;}
             if(st || arch_mmu_user_leaf_snapshot(&record->space,va,&leaf))__builtin_trap();
             if(leaf.physical_address==record->anonymous_zero_page)continue;
             uint64_t start=va<v->start?v->start:va;
             uint64_t bytes=(cursor>v->end?v->end:cursor)-start;
             usage->resident+=bytes;
-            if(lazy_find(record,va))usage->lazy_free+=bytes;
-            if(v->kind==KERNEL_VMA_KIND_ANONYMOUS && v->role!=KERNEL_VMA_ROLE_VVAR &&
-               v->role!=KERNEL_VMA_ROLE_VDSO) {
+            bool lazy=lazy_find(record,va)!=NULL;
+            if(lazy)usage->lazy_free+=bytes;
+            bool anon=v->kind==KERNEL_VMA_KIND_ANONYMOUS && v->role!=KERNEL_VMA_ROLE_VVAR &&
+                v->role!=KERNEL_VMA_ROLE_VDSO;
+            if(v->kind==KERNEL_VMA_KIND_FILE_PRIVATE && !leaf.file_backed) {
+                struct mm_file_resident *page=find_file_resident(record,va);
+                anon=!page || page->private;
+            }
+            if(anon) {
                 usage->anonymous+=bytes;
                 if(leaf.order)usage->anonymous_huge+=bytes;
-            } else if(v->kind==KERNEL_VMA_KIND_FILE_PRIVATE && !leaf.file_backed) {
+            }
+            int dirty;
+            uint32_t index=physical_page_mapped_index(record->space.allocator,leaf.physical_address,&dirty);
+            if (!dirty && v->kind==KERNEL_VMA_KIND_FILE_SHARED) {
                 struct mm_file_resident *page=find_file_resident(record,va);
-                if(!page || page->private)usage->anonymous+=bytes;
+                dirty=page && page->memory_dirty;
+            }
+            uint32_t mappings=map->blocks[index/SMAP_COUNTERS][index%SMAP_COUNTERS];
+            if (!mappings) __builtin_trap();
+            /* Cache dirty state survives write protection. Materialized
+             * anonymous bytes have no clean file backing, even after fork. */
+            dirty |= !lazy && (anon || elf_zero_fill(v));
+            uint64_t share=(bytes<<SMAP_PSS_SHIFT)/mappings;
+            pss+=share;
+            if (dirty) pss_dirty+=share;
+            if (mappings==1) {
+                if (dirty) usage->private_dirty+=bytes;
+                else usage->private_clean+=bytes;
+            } else {
+                if (dirty) usage->shared_dirty+=bytes;
+                else usage->shared_clean+=bytes;
             }
         }
     }
+    usage->pss=pss>>SMAP_PSS_SHIFT;
+    usage->pss_dirty=pss_dirty>>SMAP_PSS_SHIFT;
 }
 
 /* Each private alias contributes to its own mapping, including when the
@@ -11775,7 +11946,7 @@ static void proc_smap_swap(struct kernel_mm_record *record,struct kernel_mm_proc
 
 enum kernel_mm_status kernel_mm_proc_maps_snapshot_full(const struct kernel_mm *mm,
     struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count,
-    struct kernel_mm_proc_smap **details)
+    struct kernel_mm_proc_smap **details,const struct kernel_mm *peers,size_t slots)
 {
     if (!heap || !rows || *rows || !count) return KERNEL_MM_STATUS_INVALID_ARGUMENT;
     if(details)*details=NULL;
@@ -11807,6 +11978,11 @@ enum kernel_mm_status kernel_mm_proc_maps_snapshot_full(const struct kernel_mm *
             continue;
         }
         struct kernel_mm_proc_smap *usage=details && needed?(void *)(data+needed):NULL;
+        struct smap_counts map __attribute__((cleanup(smap_counts_end)))={0};
+        if (usage) {
+            status=smap_counts_begin(&map,heap,record,peers,slots);
+            if (status) break;
+        }
         for (uint32_t i = 0; i < needed; i++) {
             struct kernel_vma vma;
             if (kernel_vma_set_get_at(record->vmas, i, &vma)) __builtin_trap();
@@ -11827,7 +12003,7 @@ enum kernel_mm_status kernel_mm_proc_maps_snapshot_full(const struct kernel_mm *
             } else if (vma.kind == KERNEL_VMA_KIND_ELF_PRIVATE)
                 proc_map_elf_backing(&vma, row);
             if (row->file && kernel_open_file_acquire(row->file)) __builtin_trap();
-            if(usage)proc_smap_usage(record,&vma,row->shared,&usage[i]);
+            if(usage)proc_smap_usage(record,&vma,&map,&usage[i]);
         }
         if(usage) {
             proc_smap_swap(record,data,needed,usage);
@@ -11843,7 +12019,7 @@ enum kernel_mm_status kernel_mm_proc_maps_snapshot_full(const struct kernel_mm *
 enum kernel_mm_status kernel_mm_proc_maps_snapshot(const struct kernel_mm *mm,
     struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count)
 {
-    return kernel_mm_proc_maps_snapshot_full(mm,heap,rows,count,NULL);
+    return kernel_mm_proc_maps_snapshot_full(mm,heap,rows,count,NULL,NULL,0);
 }
 
 /* VMA policy commits under the existing MM edit gate. Population is a separate
