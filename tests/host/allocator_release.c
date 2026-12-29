@@ -167,6 +167,16 @@ static void invalid_release(unsigned int which, uint64_t page, void *object)
 {
     uint32_t references;
     switch (which) {
+    case 33: {
+        uint64_t base;
+        assert(!physical_page_allocate_contiguous(&allocator,3,&base));
+        uint64_t batch[]={base,base+5*BOAROS_PAGE_SIZE};
+        /* Previous and next page share a root, but the next lower branch
+         * must still be checked all the way back to the shared prefix. */
+        assert(corrupt_allocated_ancestor(batch[1]));
+        physical_page_release_batch(&allocator,batch,2);
+        break;
+    }
     case 30: {
         uint8_t order = 0;
         physical_page_release_order_batch(&allocator, &page, &order, 1); break;
@@ -593,13 +603,15 @@ static void test_batch_allocation(void)
     /* A packed level may start or end in the byte of another subtree. */
     for (unsigned order=2;order<=4;order++) {
         unsigned n=1U<<order;
-        for (unsigned reverse=0;reverse<2;reverse++) {
+        for (unsigned pattern=0;pattern<3;pattern++) {
             for (unsigned borrowed=0;borrowed<2;borrowed++) {
                 uint64_t first,run[16],neighbor;
                 assert(!physical_page_allocate_contiguous(&allocator,order,&first));
                 assert(!physical_page_allocate(&allocator,&neighbor));
-                for (unsigned i=0;i<n;i++)
-                    run[i]=first+(reverse?n-1U-i:i)*BOAROS_PAGE_SIZE;
+                for (unsigned i=0;i<n;i++) {
+                    unsigned index=pattern==2?(i*3U)%n:pattern==1?n-1U-i:i;
+                    run[i]=first+index*BOAROS_PAGE_SIZE;
+                }
                 if (borrowed) assert(!physical_page_acquire(&allocator,run[n/2]));
                 physical_page_release_batch(&allocator,run,n);
                 assert(physical_page_available(&allocator)==initial-borrowed-1);
@@ -786,7 +798,7 @@ int main(void)
     test_fault_reserve();
     test_legal_release_is_silent();
     test_retired_payload_is_not_owner();
-    for (unsigned int i = 0; i < 33; i++) {
+    for (unsigned int i = 0; i < 34; i++) {
         int output[2];
         char diagnostic[2048];
         size_t length = 0U;

@@ -2526,6 +2526,25 @@ static unsigned release_contiguous_base_pages(struct physical_page_allocator *a,
     return 0;
 }
 
+/* Number nodes from one here, so a shift names the parent. The highest
+ * differing bit gives the first common ancestor of two base pages. Recheck
+ * that ancestor too: if the first release merged through it, it is no longer
+ * split. Otherwise its already-validated ancestors cannot have changed under
+ * this allocator guard. A fresh root starts with a full validation. */
+static inline int batch_base_owner(const struct physical_page_allocator *a,
+    const struct physical_page_root *root, uint32_t page, uint64_t *previous,
+    struct buddy_owner *owner, struct page_work *work)
+{
+    uint64_t leaf=order_page_count(root->order)+(page-root->first_page_index);
+    if (tree_get(a,root,leaf-1,work)!=BUDDY_ALLOCATED) return 0;
+    uint64_t different=leaf^*previous;
+    for (uint64_t node=leaf>>1; node && different; node>>=1,different>>=1)
+        if (tree_read(a,root,node-1,work)!=BUDDY_SPLIT) return 0;
+    *previous=leaf;
+    *owner=(struct buddy_owner){root,leaf-1,page,0,BUDDY_ALLOCATED};
+    return 1;
+}
+
 void physical_page_release_batch(struct physical_page_allocator *a,
     const uint64_t *addresses, unsigned count)
 {
@@ -2557,12 +2576,13 @@ void physical_page_release_batch(struct physical_page_allocator *a,
     }
     PAGE_METADATA_SCOPE(work, a);
     const struct physical_page_root *root = NULL;
-    uint64_t length = 0;
+    uint64_t length = 0, previous = 0;
     for (unsigned i = 0; i < count; i++) {
         uint64_t address = addresses[i];
         if (address & BOAROS_PAGE_MASK)
             physical_page_release_fatal(a, address, 0, "unaligned-address", address);
         if (!root || address - root->address >= length) {
+            previous=0;
             root = root_for_address(a, address, &work);
             if (!root) physical_page_release_fatal(a, address, 0, "address-range", address);
             length = order_page_count(root->order) << BOAROS_PAGE_SHIFT;
@@ -2583,16 +2603,22 @@ void physical_page_release_batch(struct physical_page_allocator *a,
         if (!BOAROS_LOCK_DEBUG && count-i>=4) {
             unsigned merged=release_contiguous_base_pages(a,addresses+i,count-i,root,&work);
             if (merged) {
+                previous=0;
                 i += merged - 1;
                 continue;
             }
         }
         if (root->order && i+1<count && addresses[i+1]==(address^BOAROS_PAGE_SIZE) &&
             physical_page_release_pair(a,address&~(uint64_t)BOAROS_PAGE_SIZE,root,&work)) {
+            previous=0;
             i++;
             continue;
         }
-        (void)physical_page_release_owner(a, address, 0, root, page, &work, 0);
+        struct buddy_owner owner;
+        if (!BOAROS_LOCK_DEBUG && batch_base_owner(a,root,page,&previous,&owner,&work) && head_valid(a,&owner,&work))
+            physical_page_free_owner(a,address,owner,&work);
+        else
+            (void)physical_page_release_owner(a,address,0,root,page,&work,0);
     }
 }
 
