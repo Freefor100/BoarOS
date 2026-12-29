@@ -2022,8 +2022,8 @@ static int unix_wait_queue(struct kernel_socket *target,uint64_t deadline,uint32
     struct socket_state_guard *state=socket_state_owner(&socket_state_lock);
     uintptr_t interrupts=socket_state_unlock_wait(state);
     if(gc)kernel_lock_release(gc);
-    int result=kernel_wait_park(&token,&reason)!=KERNEL_SCHEDULER_STATUS_OK?-KERNEL_EIO:0;
-    if(kernel_wait_finish(&token)!=KERNEL_SCHEDULER_STATUS_OK)__builtin_trap();
+    int result=kernel_wait_park_and_finish(&token,&reason)!=KERNEL_SCHEDULER_STATUS_OK?-KERNEL_EIO:0;
+    if(result && kernel_wait_finish(&token)!=KERNEL_SCHEDULER_STATUS_OK)__builtin_trap();
     arch_interrupt_restore(interrupts);
     if(result)return result;
     if(reason==KERNEL_WAIT_TIMEOUT)return -KERNEL_EAGAIN;
@@ -6024,6 +6024,18 @@ static void socket_receive_before_wait(struct kernel_socket *socket)
     kernel_socket_protocol_leave(&scope);
 }
 
+static enum kernel_scheduler_status datagram_reader_wait(struct kernel_socket *socket,
+    uint64_t target_ns, uint32_t flags, struct kernel_wait_token *token)
+{
+    uint32_t input = KERNEL_POLLIN | KERNEL_POLLRDNORM;
+    uint32_t mask = input | KERNEL_POLLERR | KERNEL_POLLHUP;
+    /* Peeks and poll observe readiness without consuming a record. Close,
+     * errors and changes to more than one direction still reach everyone. */
+    if (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX && !(flags & KERNEL_SOCKET_MSG_PEEK))
+        return kernel_wait_prepare_consumer(&socket->wait, target_ns, mask, input, token);
+    return kernel_wait_prepare_poll(&socket->wait, target_ns, mask, token);
+}
+
 static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
     uint64_t target_ns, uint32_t flags, struct kernel_socket_read_request *request,
     const uint64_t *connecting)
@@ -6094,7 +6106,9 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
             else if (events == KERNEL_POLLOUT)
                 wait_mask = KERNEL_POLLOUT | KERNEL_POLLWRNORM | KERNEL_POLLWRBAND | KERNEL_POLLERR | KERNEL_POLLHUP;
         }
-        enum kernel_scheduler_status prep = wait_mask
+        enum kernel_scheduler_status prep = request && socket->type == SOCKET_DGRAM &&
+            socket->domain == KERNEL_SOCKET_DOMAIN_UNIX
+            ? datagram_reader_wait(socket, target_ns, flags, &token) : wait_mask
             ? kernel_wait_prepare_poll(&socket->wait, target_ns, wait_mask, &token)
             : kernel_wait_prepare(&socket->wait, deadline, 1, &token);
         if (prep != KERNEL_SCHEDULER_STATUS_OK)
@@ -6330,9 +6344,7 @@ int kernel_socket_try_recv_dgram(struct kernel_socket *socket,
             }
             struct kernel_wait_token token;
             enum kernel_wait_wake_reason reason = KERNEL_WAIT_WOKEN;
-            enum kernel_scheduler_status prep = kernel_wait_prepare_poll(&socket->wait, target,
-                    KERNEL_POLLIN | KERNEL_POLLRDNORM | KERNEL_POLLERR | KERNEL_POLLHUP,
-                    &token);
+            enum kernel_scheduler_status prep = datagram_reader_wait(socket, target, flags, &token);
             if (prep != KERNEL_SCHEDULER_STATUS_OK) {
                 *result = -KERNEL_EIO;
                 return 1;
@@ -7322,21 +7334,26 @@ static int unix_reserve_packet(struct kernel_socket_write_request *request,
 }
 /* Sender memory is reserved before copying. Receiver queue admission follows
  * filtering: a dropped datagram succeeds even when the peer queue is full. */
-static int unix_reserve_receive(struct kernel_socket_write_request *request,uint32_t flags)
+static int unix_admit_receive(struct kernel_socket_write_request *request,
+    struct socket_state_guard *state)
 {
-    uint64_t deadline=(flags&KERNEL_SOCKET_MSG_DONTWAIT)?0:unix_deadline(request->socket);
+    uint64_t deadline=0;
+    int waiting=0;
     for(;;) {
-        SOCKET_STATE(state);
         struct kernel_socket *sender=request->socket,*peer=request->unix_destination;
         if(sender->write_closed)return -KERNEL_EPIPE;
         if(peer->destroying)return sender->type==SOCKET_DGRAM?-KERNEL_ECONNREFUSED:-KERNEL_EPIPE;
         if(peer->read_closed)return -KERNEL_EPIPE;
         if(sender->type==SOCKET_DGRAM && peer->peer && peer->peer!=sender)return -KERNEL_EPERM;
-        if(!unix_queue_full(sender,peer)) {
-            peer->unix_reserved++;request->unix_receive_reserved=1;return 0;
+        if(!unix_queue_full(sender,peer))return 0;
+        if(request->flags&KERNEL_SOCKET_MSG_DONTWAIT)return -KERNEL_EAGAIN;
+        if(!waiting) {
+            deadline=unix_deadline(sender);
+            waiting=1;
         }
-        int result=unix_wait_queue(peer,deadline,flags,NULL);
+        int result=unix_wait_queue(peer,deadline,request->flags,NULL);
         if(result)return result;
+        socket_state_acquire(state);
     }
 }
 /* Publication has no user access. Keep its state guard off the stack while
@@ -7376,10 +7393,28 @@ static void unix_queue_packet(struct kernel_socket *sender,struct kernel_socket 
         socket_async(peer,KERNEL_ASYNC_POLL_IN);
 }
 
+static int unix_commit_packet_locked(
+    struct kernel_socket_write_request *request,uint32_t count,struct kernel_socket_control **control)
+{
+    struct kernel_socket *peer=request->unix_destination;
+    struct socket_packet *packet=request->packet;
+    uint32_t charge=request->reserved;
+    if(!charge || request->socket->tx_reserved<charge)__builtin_trap();
+    request->socket->tx_reserved-=charge;request->reserved=0;
+    if(kernel_socket_preserves_messages(request->socket))peer->unix_queued++;
+    if(*control) {
+        packet->control=*control;*control=NULL;
+        if(packet->control->count)control_queue(packet->control,peer,packet);
+    }
+    unix_queue_packet(request->socket,peer,packet,charge);
+    request->packet=NULL;
+    if(socket_write_end_locked(request))__builtin_trap();
+    return (int)count;
+}
+
 static __attribute__((noinline)) int unix_publish_packet(
     struct kernel_socket_write_request *request,uint32_t count,struct kernel_socket_control **control)
 {
-    struct socket_packet *packet=request->packet;
     struct kernel_lock_guard gc __attribute__((cleanup(kernel_lock_scope_release)));gc.lock=0;
     int result=0;
     if(*control && (*control)->unix_count)rights_acquire(&gc);
@@ -7391,24 +7426,14 @@ static __attribute__((noinline)) int unix_publish_packet(
     } else if(request->socket->type==SOCKET_DGRAM && peer->peer && peer->peer!=request->socket) {
         result=-KERNEL_EPERM;
     } else {
-        uint32_t charge=request->reserved;
-        if(!charge || request->socket->tx_reserved<charge)__builtin_trap();
-        request->socket->tx_reserved-=charge;request->reserved=0;
         if(kernel_socket_preserves_messages(request->socket)) {
             if(!request->unix_receive_reserved || !peer->unix_reserved)__builtin_trap();
-            peer->unix_reserved--;request->unix_receive_reserved=0;peer->unix_queued++;
+            peer->unix_reserved--;request->unix_receive_reserved=0;
         }
-        if(*control) {
-            packet->control=*control;*control=NULL;
-            if(packet->control->count)control_queue(packet->control,peer,packet);
-        }
-        unix_queue_packet(request->socket,peer,packet,charge);
-        request->packet=NULL;
-        result=(int)count;
-        /* 发布已经归还全部reservation；同一次提交撤销request和peer借用。 */
-        if(socket_write_end_locked(request))__builtin_trap();
+        return unix_commit_packet_locked(request,count,control);
     }
-    return result;}
+    return result;
+}
 
 static __attribute__((noinline)) int unix_stream_send_spare(struct kernel_socket *socket,
     struct kernel_mm *mm,struct kernel_uaccess_iov_cursor *cursor,const void *buffer,
@@ -7749,8 +7774,6 @@ static __attribute__((noinline)) int socket_finish_packet(
 {
     struct kernel_socket *socket=request->socket;
     struct socket_packet *packet=request->packet;
-    uint32_t flags=request->flags;
-    int result=0;
     if(kernel_socket_preserves_messages(socket)) {
         struct kernel_bpf_program *program=kernel_socket_filter_get(request->unix_destination);
         if (program) {
@@ -7760,10 +7783,16 @@ static __attribute__((noinline)) int socket_finish_packet(
             if(!kept) {clear_write_request(request);return (int)count;}
             if(kept<packet->length)packet->length=kept;
         }
-        result=unix_reserve_receive(request,flags);if(result)return result;
+        SOCKET_STATE(admission);
+        int result=unix_admit_receive(request,&admission);
+        if(result)return result;
+        /* A plain record has no remaining work outside the endpoint lock.
+         * Control messages keep their slot while acquiring rights ownership. */
+        if(!*control)return unix_commit_packet_locked(request,count,control);
+        request->unix_destination->unix_reserved++;
+        request->unix_receive_reserved=1;
     }
-    result=unix_publish_packet(request,(uint32_t)count,control);
-    return result;
+    return unix_publish_packet(request,count,control);
 }
 
 #define ROUTE_RESPONSE_MAX 16384U

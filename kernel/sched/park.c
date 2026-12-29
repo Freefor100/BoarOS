@@ -1,6 +1,10 @@
 #include <kernel/time.h>
 #include <kernel/wait_internal.h>
 #include <kernel/irq.h>
+#if BOAROS_USER_SMP
+#include <kernel/task_state.h>
+#include <arch/timer.h>
+#endif
 #include <string.h>
 
 struct kernel_raw_lock kernel_wait_domain __attribute__((section(".bss.scheduler.wait")));
@@ -237,8 +241,9 @@ enum kernel_scheduler_status kernel_wait_node_bind(struct kernel_wait_queue *que
     KERNEL_IRQ_LOCK_SCOPE(guard,&queue->lock);
     return kernel_wait_node_bind_locked(queue,node,token);
 }
+struct wait_interest { uint32_t mask, consume; };
 static enum kernel_scheduler_status prepare_owner(struct kernel_wait_queue *queue,
-    struct kernel_wait_node *node, uint64_t deadline, int interruptible, uint32_t readiness_mask,
+    struct kernel_wait_node *node, uint64_t deadline, int interruptible, struct wait_interest interest,
     struct kernel_wait_token *token)
 {
     struct kernel_task *task=kernel_wait_current_task();
@@ -273,10 +278,13 @@ static enum kernel_scheduler_status prepare_owner(struct kernel_wait_queue *queu
     kernel_wait_record_store(record,generation,KERNEL_WAIT_PREPARED,KERNEL_WAIT_WOKEN);
     *token=(struct kernel_wait_token){task,generation};
     if (queue) {
-        if (!node) node=kernel_wait_default_node(task);
+        if (!node) {
+            node=kernel_wait_default_node(task);
+            node->consume_mask=interest.consume;
+        }
         if (node->generation || node->queue || kernel_wait_node_references(node) ||
             (node->task && node->task!=task)) __builtin_trap();
-        node->task=task;node->generation=generation;node->readiness_mask=readiness_mask;
+        node->task=task;node->generation=generation;node->readiness_mask=interest.mask;
         record->nodes=node;
         kernel_wait_node_add_locked(queue,node);
     }
@@ -286,10 +294,10 @@ enum kernel_scheduler_status kernel_wait_prepare_node_locked(struct kernel_wait_
     struct kernel_wait_node *node, int interruptible, struct kernel_wait_token *token)
 {
     if (!kernel_wait_backend_initialized()) return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
-    return prepare_owner(queue,node,0,interruptible,0,token);
+    return prepare_owner(queue,node,0,interruptible,(struct wait_interest){0},token);
 }
 static enum kernel_scheduler_status wait_prepare(struct kernel_wait_queue *queue,
-    uint64_t deadline,int interruptible,uint32_t readiness_mask,struct kernel_wait_token *token)
+    uint64_t deadline,int interruptible,struct wait_interest interest,struct kernel_wait_token *token)
 {
     if (!token || (unsigned)interruptible>KERNEL_WAIT_BLOCK_IO ||
         (queue && queue->initialized!=KERNEL_WAIT_QUEUE_INITIALIZED))
@@ -297,25 +305,25 @@ static enum kernel_scheduler_status wait_prepare(struct kernel_wait_queue *queue
     if (!kernel_wait_backend_initialized()) return KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED;
     if (queue) {
         KERNEL_IRQ_LOCK_SCOPE(guard,&queue->lock);
-        return prepare_owner(queue,NULL,deadline,interruptible,readiness_mask,token);
+        return prepare_owner(queue,NULL,deadline,interruptible,interest,token);
     }
     KERNEL_IRQ_SCOPE(irq);
-    return prepare_owner(NULL,NULL,deadline,interruptible,0,token);
+    return prepare_owner(NULL,NULL,deadline,interruptible,(struct wait_interest){0},token);
 }
 enum kernel_scheduler_status kernel_wait_prepare(struct kernel_wait_queue *queue,
     uint64_t deadline,int interruptible,struct kernel_wait_token *token)
 {
-    return wait_prepare(queue,deadline,interruptible,0,token);
+    return wait_prepare(queue,deadline,interruptible,(struct wait_interest){0},token);
 }
 static enum kernel_scheduler_status wait_prepare_clock(struct kernel_wait_queue *queue,
-    uint64_t ns,int interruptible,uint32_t readiness_mask,struct kernel_wait_token *token,
+    uint64_t ns,int interruptible,struct wait_interest interest,struct kernel_wait_token *token,
     enum kernel_time_status (*convert)(uint64_t,uint64_t *))
 {
     uint64_t deadline;
     enum kernel_time_status time=convert(ns,&deadline);
     if (time==KERNEL_TIME_STATUS_DEADLINE_PASSED) deadline=1;
     else if (time!=KERNEL_TIME_STATUS_OK) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
-    enum kernel_scheduler_status status=wait_prepare(queue,deadline,interruptible,readiness_mask,token);
+    enum kernel_scheduler_status status=wait_prepare(queue,deadline,interruptible,interest,token);
     if (!status) {
         struct kernel_wait_record *record=kernel_wait_record_of(token->task);
         record->clock_deadline=ns;
@@ -328,7 +336,7 @@ enum kernel_scheduler_status kernel_wait_prepare_clock(struct kernel_wait_queue 
     uint64_t ns,int interruptible,struct kernel_wait_token *token,
     enum kernel_time_status (*convert)(uint64_t,uint64_t *))
 {
-    return wait_prepare_clock(queue,ns,interruptible,0,token,convert);
+    return wait_prepare_clock(queue,ns,interruptible,(struct wait_interest){0},token,convert);
 }
 
 enum kernel_scheduler_status kernel_wait_prepare_realtime(struct kernel_wait_queue *queue,
@@ -345,10 +353,16 @@ enum kernel_scheduler_status kernel_wait_prepare_monotonic(struct kernel_wait_qu
 enum kernel_scheduler_status kernel_wait_prepare_poll(struct kernel_wait_queue *queue,
     uint64_t deadline, uint32_t mask, struct kernel_wait_token *token)
 {
-    if (!queue || !mask) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
+    return kernel_wait_prepare_consumer(queue,deadline,mask,0,token);
+}
+enum kernel_scheduler_status kernel_wait_prepare_consumer(struct kernel_wait_queue *queue,
+    uint64_t deadline, uint32_t mask, uint32_t consume_mask, struct kernel_wait_token *token)
+{
+    if (!queue || !mask || (consume_mask & ~mask)) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
+    struct wait_interest interest = {mask, consume_mask};
     return deadline ? wait_prepare_clock(queue,deadline,KERNEL_WAIT_INTERRUPTIBLE,
-        mask,token,kernel_time_deadline_from_monotonic) :
-        wait_prepare(queue,0,KERNEL_WAIT_INTERRUPTIBLE,mask,token);
+        interest,token,kernel_time_deadline_from_monotonic) :
+        wait_prepare(queue,0,KERNEL_WAIT_INTERRUPTIBLE,interest,token);
 }
 static inline void notify_committed(const struct kernel_wait_token *token,
     struct kernel_wait_record *record,uint32_t reason,unsigned ready_flags)
@@ -474,6 +488,102 @@ enum kernel_scheduler_status kernel_wait_notify(const struct kernel_wait_token *
     (void)notify_token(token,reason);
     return KERNEL_SCHEDULER_STATUS_OK;
 }
+#if BOAROS_USER_SMP
+/* A datagram sender may block immediately for a reply. Keep only timing
+ * hints for one pair of queues on this CPU. Queue addresses are compared
+ * as opaque values, never dereferenced after releasing a registration. */
+struct reply_history {
+    uint64_t dispatch, sent, completed;
+    uintptr_t destination, source;
+    kernel_pid_t tid;
+    uint32_t estimate, samples;
+} __attribute__((aligned(64)));
+static struct reply_history replies[BOAROS_MAX_CPUS];
+
+static void record_delivery(const struct kernel_wait_token *reader,
+    const struct kernel_wait_queue *queue)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    struct kernel_task *sender = cpu->current;
+    if (!sender || !sender->arch.user_mode || sender->idle ||
+        __atomic_load_n(&reader->task->cpu, __ATOMIC_RELAXED) == cpu) return;
+    struct reply_history *h = &replies[cpu->logical_id];
+    uint64_t now = kernel_time_raw_ns();
+    if (h->tid != sender->tid || h->destination != (uintptr_t)queue ||
+        now - h->completed > 250000U) h->samples = 0;
+    h->tid = sender->tid;
+    h->destination = (uintptr_t)queue;
+    h->dispatch = cpu->accounting_dispatch_ticks;
+    h->sent = now;
+}
+
+static inline int reply_work_pending(struct kernel_cpu *cpu, struct kernel_task *task)
+{
+    return kernel_cpu_schedule_requested(cpu) || __atomic_load_n(&cpu->events, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&cpu->runqueue.count, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&cpu->remote_rt_ready, __ATOMIC_RELAXED) ||
+        kernel_wait_backend_signal(task);
+}
+
+static uint64_t check_reply(struct kernel_task *task, struct kernel_wait_record *record, uintptr_t irq)
+{
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    struct reply_history *h = &replies[cpu->logical_id];
+    uint64_t sent = h->sent;
+    if (!sent) return 0;
+    h->sent = 0;
+    if (h->dispatch != cpu->accounting_dispatch_ticks || h->tid != task->tid || record->deadline ||
+        record->interruptible != KERNEL_WAIT_INTERRUPTIBLE || !record->nodes ||
+        record->nodes != kernel_wait_default_node(task) || record->nodes->token_next ||
+        __atomic_load_n(&task->scheduling.priority, __ATOMIC_RELAXED) || task->sched_deadline ||
+        reply_work_pending(cpu, task)) return 0;
+    uintptr_t source = (uintptr_t)__atomic_load_n(&record->nodes->queue, __ATOMIC_ACQUIRE);
+    if (!source || kernel_time_raw_ns() - sent > 30000U) return 0;
+    if (h->source != source) {
+        h->source = source;
+        h->samples = 0;
+    }
+    if (h->samples < 2) return sent;
+
+    /* The measured interval includes the user-side turn. Leave half a
+     * recent interval for jitter, bounded by the next timer and 64 us
+     * since delivery. The ordinary notifier owns the completion. */
+    uint64_t span = h->estimate + h->estimate / 2U;
+    if (span > 64000U) span = 64000U;
+    uint64_t deadline;
+    if (kernel_time_deadline_from_raw(sent + span, &deadline)) return sent;
+    if (cpu->timer_deadline && cpu->timer_deadline < deadline) deadline = cpu->timer_deadline;
+    arch_interrupt_restore(irq | ARCH_INTERRUPT_ENABLE_MASK);
+    for (unsigned i = 0; i < 4096; i++) {
+        if (kernel_wait_record_phase(record) != KERNEL_WAIT_PREPARED ||
+            kernel_cpu_current() != cpu || reply_work_pending(cpu, task) ||
+            (int64_t)(arch_time_read() - deadline) >= 0) break;
+    }
+    (void)arch_interrupt_save();
+    if (kernel_cpu_current() != cpu || h->tid != task->tid || h->sent) return 0;
+    if (kernel_wait_record_phase(record) == KERNEL_WAIT_PREPARED) {
+        h->samples = 0;
+        return 0;
+    }
+    return sent;
+}
+
+static void learn_reply(struct kernel_task *task, uint64_t sent, int delivered)
+{
+    struct reply_history *h = &replies[kernel_cpu_current()->logical_id];
+    if (h->tid != task->tid || h->sent) return;
+    uint64_t now = kernel_time_raw_ns();
+    uint64_t sample = now - sent;
+    if (!delivered || sample > 200000U) {
+        h->samples = 0;
+        return;
+    }
+    h->estimate = h->samples ? (h->estimate + sample) / 2U : sample;
+    if (h->samples < 2) h->samples++;
+    h->completed = now;
+}
+#endif
+
 static enum kernel_scheduler_status park_owner(const struct kernel_wait_token *token,
     struct kernel_wait_record *record,enum kernel_wait_wake_reason *reason)
 {
@@ -591,7 +701,13 @@ enum kernel_scheduler_status kernel_wait_park_and_finish(struct kernel_wait_toke
     if (!token || !reason || !token->task) return KERNEL_SCHEDULER_STATUS_INVALID_ARGUMENT;
     if (token->task!=kernel_wait_current_task()) __builtin_trap();
     struct kernel_wait_record *record=kernel_wait_record_of(token->task);
+#if BOAROS_USER_SMP
+    uint64_t sent=check_reply(token->task,record,irq);
+#endif
     enum kernel_scheduler_status status=park_owner(token,record,reason);
+#if BOAROS_USER_SMP
+    if (sent) learn_reply(token->task,sent,!status && *reason==KERNEL_WAIT_WOKEN);
+#endif
     /* A successful park returns to this owner with a stable NOTIFIED result.
      * Finish under the same interrupt scope and keep the token until borrows drain. */
     if (!status) finish_owner(token,record);
@@ -607,7 +723,7 @@ enum kernel_scheduler_status kernel_wait_sleep_clock(uint64_t ns, uint64_t slack
     struct kernel_wait_token token;
     /* The task immediately commits the sleep. Publish the timed mode here,
      * and convert nanoseconds only once under the clock-adjustment domain. */
-    enum kernel_scheduler_status status = prepare_owner(NULL,NULL,1,1,0,&token);
+    enum kernel_scheduler_status status = prepare_owner(NULL,NULL,1,1,(struct wait_interest){0},&token);
     if (status) return status;
     struct kernel_wait_record *record = kernel_wait_record_of(token.task);
     if (slack > (uint64_t)INT64_MAX - ns) slack = (uint64_t)INT64_MAX - ns;
@@ -638,6 +754,12 @@ static int readiness_accepts(const struct kernel_wait_node *node,uint64_t event)
 {
     uint32_t mask = __atomic_load_n(&node->readiness_mask, __ATOMIC_RELAXED);
     return !event || !mask || (mask & event);
+}
+static int consumes_event(const struct kernel_wait_node *node, uint64_t event)
+{
+    return event && node->task && !node->callback && !node->event_mask &&
+        node == kernel_wait_default_node(node->task) &&
+        !(event & ~(uint64_t)node->consume_mask);
 }
 static int event_accepts(const struct kernel_wait_node *node,uint64_t event,struct kernel_task *recipient)
 {
@@ -693,6 +815,14 @@ int kernel_wait_notification_prepare(struct kernel_wait_queue *queue,
         notification->token = (struct kernel_wait_token){node->task, node->generation};
         kernel_wait_task_pin(node->task);
         notification->direct = KERNEL_WAIT_DELIVERY_DIRECT;
+        /* The pinned generation is sufficient for this sole reader. Remove
+         * its registration now, under the lock already held for selection. */
+        if (consumes_event(node, event)) {
+#if BOAROS_USER_SMP
+            notification->direct = KERNEL_WAIT_DELIVERY_CONSUMER;
+#endif
+            kernel_wait_node_remove_locked(node);
+        }
     } else {
         if (!cursor_prepare_queue_locked(queue, &notification->cursor, 0, event, NULL))
             return 0;
@@ -716,7 +846,12 @@ void kernel_wait_notification_wake(struct kernel_wait_notification *notification
             (void)notify_locked(&notification->token, KERNEL_WAIT_WOKEN, 1, flags);
         }
 #else
+#if BOAROS_USER_SMP
+        if (notify_token(&notification->token,KERNEL_WAIT_WOKEN) && notification->direct == KERNEL_WAIT_DELIVERY_CONSUMER)
+            record_delivery(&notification->token,notification->queue);
+#else
         (void)notify_token(&notification->token, KERNEL_WAIT_WOKEN);
+#endif
 #endif
         kernel_wait_task_unpin(notification->token.task);
     } else {
@@ -793,11 +928,23 @@ enum kernel_scheduler_status kernel_wait_node_move_locked(struct kernel_wait_nod
     return KERNEL_SCHEDULER_STATUS_OK;
 }
 enum cursor_delivery { CURSOR_ONE, CURSOR_ALL, CURSOR_ONE_OWNER, CURSOR_CLOSE };
+/* A short queue containing only competing readers needs no walk after the
+ * first successful wake. Leave large or mixed queues to the normal cursor,
+ * which drops the queue lock between callbacks and notifications. */
+static int only_consumers_locked(const struct kernel_wait_cursor *cursor)
+{
+    if (cursor->queue->registrations > 16) return 0;
+    for (struct kernel_wait_node *node = cursor->node->next;
+         node && node->sequence <= cursor->sequence; node = node->next)
+        if (!consumes_event(node, cursor->event)) return 0;
+    return 1;
+}
 static int cursor_wake_reason(struct kernel_wait_cursor *cursor,
     enum cursor_delivery delivery, uint32_t reason)
 {
     unsigned claimed = 0;
     int owner_notified = 0;
+    int checked_consumers = 0;
     struct kernel_cpu *cpu=kernel_cpu_current();
     if (!cpu->wait_notification_depth++) {
         if (cpu->wait_notification_sequence==(UINT64_MAX>>8)) __builtin_trap();
@@ -807,6 +954,7 @@ static int cursor_wake_reason(struct kernel_wait_cursor *cursor,
         struct kernel_wait_node *node=cursor->node;
         kernel_wait_callback_fn callback=0;
         struct kernel_wait_token token={0};
+        int owner = 0;
 #if BOAROS_MAX_CPUS > 1
         /* A cursor pins the callback and forbids re-registration until
          * all borrows return. Detach publishes NULL. A mutable signal mask
@@ -821,18 +969,33 @@ static int cursor_wake_reason(struct kernel_wait_cursor *cursor,
             KERNEL_IRQ_LOCK_SCOPE(guard,&cursor->queue->lock);
             if (node->queue==cursor->queue && event_accepts(node,cursor->event,cursor->recipient)) {
                 callback=node->callback;
-                if (!callback && node->task && node->generation)
+                if (!callback && node->task && node->generation) {
                     token=(struct kernel_wait_token){node->task,node->generation};
+                    if (delivery == CURSOR_ONE_OWNER)
+                        owner = node == kernel_wait_default_node(node->task);
+                    else if (delivery == CURSOR_ALL && consumes_event(node, cursor->event)) {
+                        owner = 1;
+                        if (!checked_consumers && only_consumers_locked(cursor))
+                            delivery = CURSOR_ONE;
+                        checked_consumers = 1;
+                    }
+                }
             }
         }
         int notified=0;
         /* Cursor/node borrows cover both the token and callback after unlock. */
         if (token.task) {
-            int owner = delivery == CURSOR_ONE_OWNER &&
-                node == kernel_wait_default_node(token.task);
+            /* Only a successful transition consumes this notification.
+             * Stale, signalled or already notified tokens cannot take it
+             * from the next reader. Always visit the remaining observers. */
             if (!owner || !owner_notified) {
                 notified = notify_token(&token, KERNEL_WAIT_WOKEN);
-                if (owner && notified) owner_notified = 1;
+                if (owner && notified) {
+                    owner_notified = 1;
+#if BOAROS_USER_SMP
+                    if (checked_consumers) record_delivery(&token,cursor->queue);
+#endif
+                }
             }
         }
         if (callback) {

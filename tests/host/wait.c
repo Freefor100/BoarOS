@@ -982,6 +982,78 @@ static void event_filtering(void)
     assert(!kernel_wait_queue_close(&queue)&&!kernel_wait_queue_destroy(&queue));
     puts("wait: directed event filters, shared callbacks and mask-change broadcast passed");
 }
+static void consuming_readers(void)
+{
+    struct kernel_wait_queue queue;
+    struct kernel_wait_node callback;
+    struct kernel_task readers[5] = {0};
+    struct kernel_wait_token tokens[5];
+    struct kernel_wait_notification notification;
+    unsigned calls = 0;
+    kernel_wait_queue_init(&queue);
+    for (unsigned i = 0; i < 5; i++) {
+        selected_task = &readers[i];
+        readers[i].wait.on_cpu = 1;
+        kernel_wait_node_init(&readers[i].node, &readers[i]);
+        if (i == 2)
+            assert(!kernel_wait_prepare_poll(&queue, 0, 3, &tokens[i]));
+        else
+            assert(!kernel_wait_prepare_consumer(&queue, i ? 0 : 50, 3, 1, &tokens[i]));
+    }
+    selected_task = NULL;
+    kernel_wait_node_init_callback(&callback, event_callback, &calls);
+    kernel_wait_queue_add(&queue, &callback);
+    /* The first reader times out between sampling and issuing the wake.
+     * A poll task and a callback behind the winner must still both run. */
+    assert(kernel_wait_notification_prepare(&queue, &notification, 1));
+    assert(!kernel_wait_notify(&tokens[0], KERNEL_WAIT_TIMEOUT));
+    kernel_wait_notification_wake(&notification);
+    assert(calls == 1 && kernel_wait_record_reason(&readers[0].wait) == KERNEL_WAIT_TIMEOUT);
+    for (unsigned i = 1; i < 5; i++)
+        assert(kernel_wait_record_phase(&readers[i].wait) ==
+               (i <= 2 ? KERNEL_WAIT_NOTIFIED : KERNEL_WAIT_PREPARED));
+    assert(kernel_wait_notification_prepare(&queue, &notification, 1));
+    kernel_wait_notification_wake(&notification);
+    assert(calls == 2 && kernel_wait_record_phase(&readers[3].wait) == KERNEL_WAIT_NOTIFIED &&
+           kernel_wait_record_phase(&readers[4].wait) == KERNEL_WAIT_PREPARED);
+    assert(!kernel_wait_queue_close(&queue));
+    assert(calls == 3 && kernel_wait_record_phase(&readers[4].wait) == KERNEL_WAIT_NOTIFIED);
+    assert(!kernel_wait_node_remove_sync(&callback));
+    for (unsigned i = 0; i < 5; i++) {
+        selected_task = &readers[i];
+        assert(!kernel_wait_finish(&tokens[i]));
+    }
+    selected_task = NULL;
+    assert(!kernel_wait_queue_destroy(&queue));
+    kernel_wait_queue_init(&queue);
+    selected_task = &readers[0];
+    assert(!kernel_wait_prepare_consumer(&queue, 0, 3, 1, &tokens[0]));
+    assert(kernel_wait_notification_prepare(&queue, &notification, 1));
+    assert(notification.direct && !queue.registrations && !readers[0].node.queue);
+    kernel_wait_notification_wake(&notification);
+    assert(!kernel_wait_finish(&tokens[0]));
+    for (unsigned i = 0; i < 5; i++) {
+        selected_task = &readers[i];
+        assert(!kernel_wait_prepare_consumer(&queue, 0, 3, 1, &tokens[i]));
+    }
+    selected_task = NULL;
+    assert(kernel_wait_notification_prepare(&queue, &notification, 1));
+    assert(!kernel_wait_notify(&tokens[0], KERNEL_WAIT_SIGNALLED));
+    kernel_wait_notification_wake(&notification);
+    for (unsigned i = 0; i < 5; i++)
+        assert(kernel_wait_record_phase(&readers[i].wait) ==
+               (i < 2 ? KERNEL_WAIT_NOTIFIED : KERNEL_WAIT_PREPARED));
+    assert(kernel_wait_notification_prepare(&queue, &notification, 3));
+    kernel_wait_notification_wake(&notification);
+    for (unsigned i = 0; i < 5; i++) {
+        selected_task = &readers[i];
+        assert(kernel_wait_record_phase(&readers[i].wait) == KERNEL_WAIT_NOTIFIED);
+        assert(!kernel_wait_finish(&tokens[i]));
+    }
+    selected_task = NULL;
+    assert(!kernel_wait_queue_close(&queue) && !kernel_wait_queue_destroy(&queue));
+    puts("wait: one live consumer per event, all observers and close notifications");
+}
 static void singleton_default_wake(void)
 {
     for (unsigned committed=0;committed<2;committed++) {
@@ -1428,6 +1500,7 @@ int main(void)
     pollfree_lifetime();
     singleton_callback_wake();
     event_filtering();
+    consuming_readers();
     finish_waits_for_cursor_before_storage_reuse();
     if (BOAROS_MAX_CPUS>1) committed_segments();
     task_segments();

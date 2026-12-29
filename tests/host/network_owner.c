@@ -754,6 +754,12 @@ enum kernel_scheduler_status kernel_wait_prepare_poll(struct kernel_wait_queue *
     (void)mask;
     return kernel_wait_prepare(q,d,1,t);
 }
+enum kernel_scheduler_status kernel_wait_prepare_consumer(struct kernel_wait_queue *q,
+    uint64_t d,uint32_t mask,uint32_t consume,struct kernel_wait_token *t)
+{
+    CHECK(consume == (KERNEL_POLLIN | KERNEL_POLLRDNORM));
+    return kernel_wait_prepare_poll(q,d,mask,t);
+}
 enum kernel_scheduler_status kernel_wait_notify(const struct kernel_wait_token *t,enum kernel_wait_wake_reason reason)
 {
     struct remote_waiter *waiter=(void *)t->task;

@@ -155,6 +155,10 @@ enum kernel_scheduler_status kernel_wait_node_bind_locked(struct kernel_wait_que
 /* Register an untimed wait on a caller-owned node under its queue lock. */
 enum kernel_scheduler_status kernel_wait_prepare_node_locked(struct kernel_wait_queue *,
     struct kernel_wait_node *, int interruptible, struct kernel_wait_token *);
+/* A keyed notification consisting entirely of consume_mask events admits
+ * one such task. Observers and unkeyed state changes retain broadcast. */
+enum kernel_scheduler_status kernel_wait_prepare_consumer(struct kernel_wait_queue *,
+    uint64_t monotonic_ns, uint32_t mask, uint32_t consume_mask, struct kernel_wait_token *);
 int kernel_wait_notify_locked(const struct kernel_wait_token *, uint32_t);
 #if BOAROS_USER_SMP
 void kernel_wait_interrupt_locked(struct kernel_task *);
@@ -179,6 +183,7 @@ enum kernel_wait_delivery {
     KERNEL_WAIT_DELIVERY_DIRECT,
     KERNEL_WAIT_DELIVERY_HANDOFF,
     KERNEL_WAIT_DELIVERY_READ,
+    KERNEL_WAIT_DELIVERY_CONSUMER,
 };
 struct kernel_wait_notification {
     struct kernel_wait_queue *queue;

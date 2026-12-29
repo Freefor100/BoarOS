@@ -186,7 +186,11 @@ typedef void (*kernel_wait_callback_fn)(struct kernel_wait_node *node,
 struct kernel_wait_node {
     struct kernel_task *task;
     kernel_wait_callback_fn callback;
-    void *context;
+    union {
+        void *context;
+        /* Only for a task's default readiness registration. */
+        uint32_t consume_mask;
+    };
     struct kernel_wait_queue *queue;
     struct kernel_wait_node *previous;
     struct kernel_wait_node *next;
