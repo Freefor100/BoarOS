@@ -29,7 +29,7 @@
 | `/proc/sys/kernel/{shmmax,shmall,shmmni}` | 控制文件（`0644`） | 当前进程间通信命名空间的 System V 共享内存单段字节数、总基础页面数与段数上限。打开的文件描述符保留原配置，命名空间销毁后访问返回 `ENOENT`。 |
 | `/proc/sys/kernel/keys/{maxkeys,maxbytes,root_maxkeys,root_maxbytes}` | 控制文件（`0644`） | 按真实用户标识执行的密钥数量和计费字节上限，分别配置普通用户和用户标识为 0 的账户。 |
 | `/proc/key-users` | 只读快照（`0444`） | 按用户标识列出账户引用数、密钥总数与已实例化数、计入额度的密钥数和字节数及各自上限。数据分批从密钥服务的额度账本复制，格式化在锁外完成。 |
-| `/proc/sys/vm/*` | `compact_memory` 和 `drop_caches` 仅允许根用户写入（`0200`），`min_free_kbytes` 只读（`0444`），其余为 `0644` | 向 `compact_memory` 写入 `1` 触发[物理内存规整](physical-pages.md#32-规整碎片腾出连续物理内存)。`nr_hugepages` 调整持久大页池容量，`nr_overcommit_hugepages` 限制[按需临时增加的大页数](hugepages.md#31-持久大页和临时增加的大页)。`drop_caches` 的值 1 回收干净页缓存，2 回收目录项与后端元数据，3 同时回收两类缓存。`vfs_cache_pressure` 默认值为 100，设为 0 停用自动元数据回收。 |
+| `/proc/sys/vm/*` | `compact_memory` 和 `drop_caches` 仅允许根用户写入（`0200`），`min_free_kbytes` 和 `overcommit_memory` 只读（`0444`），其余为 `0644` | 向 `compact_memory` 写入 `1` 触发[物理内存规整](physical-pages.md#32-规整碎片腾出连续物理内存)。`nr_hugepages` 调整持久大页池容量，`nr_overcommit_hugepages` 限制[按需临时增加的大页数](hugepages.md#31-持久大页和临时增加的大页)。`drop_caches` 的值 1 回收干净页缓存，2 回收目录项与后端元数据，3 同时回收两类缓存。`vfs_cache_pressure` 默认值为 100，设为 0 停用自动元数据回收。 |
 | `/proc/sys/fs/*` | 控制文件（`aio-nr` `0444`、`aio-max-nr` `0644`） | 异步 I/O 全局在途请求计数与上限控制 |
 | `/proc/sys/fs/{pipe-max-size,pipe-user-pages-soft,pipe-user-pages-hard}` | 控制文件（`0644`） | 首项按字节限制单条管道容量，后两项按基础页限制同一真实用户创建的全部管道容量。软、硬限额设为零时分别停用该项检查。 |
 | `/proc/sys/fs/inotify/` | 三个可读控制文件，管理员可写（`0644`） | [文件通知限额](../syscalls/events.md#inotify_init1)中的 `max_user_instances` 和 `max_user_watches` 限制同一用户新建实例和监视项。`max_queued_events` 指定新实例最多积压多少条事件。 |
@@ -39,6 +39,8 @@
 | `/proc/<pid>/task/<tid>/*` | 线程目录与子项 | 除 `task/` 与 `coredump_filter` 外与进程目录一致，所有统计与资源精确绑定目标线程 `TID` |
 | `/proc/sys/abi/*`（AArch64） | 控制文件（`0644`） | `sve_default_vector_length`、`sme_default_vector_length`（控制后续 `execve` 默认 SVE/SME 向量长度）与 `tagged_addr_disabled` |
 | `/proc/boaros_*`（仅诊断构建） | 只读 / 控制文件 | 开启 `BOAROS_COST_DIAGNOSTICS` 时提供 `boaros_cost`、`boaros_cost_control`、`boaros_net_stats`、`boaros_mem_stats`（详见[成本观测模块](kernel-cost.md)） |
+
+用户态分配器可以读取 `/proc/sys/vm/overcommit_memory` 判断是否允许内存过量承诺。BoarOS 只读报告 `1`。普通私有匿名映射默认按需分配物理页，建立映射时不按区域长度预留等量的物理内存或交换空间，指定 `MAP_NORESERVE` 时也一样。进程仍受地址空间和数据段限额约束。缺页时能否取得物理页还取决于可用内存和控制组上限。显式使用 `MAP_HUGETLB` 的映射另按[原生大页池的预留规则](hugepages.md)处理。
 
 ### 1.1 `/proc/config.gz` 与构建配置导出
 

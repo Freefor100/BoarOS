@@ -130,6 +130,24 @@ int main(void)
         assert(!proc_control(&control,NULL,1,&off,"0",1,&n) && !limits[i]);
     }
     assert(!proc_lookup(&instance,PROC_SYS_INODE,"vm",2,&inode,&mode) && inode==PROC_VM_INODE);
+    assert(!proc_lookup(&instance,PROC_VM_INODE,"overcommit_memory",17,&inode,&mode));
+    assert(inode==PROC_OVERCOMMIT_MEMORY_INODE && mode==(KERNEL_VFS_S_IFREG|0444));
+    {
+        struct kernel_vfs_node control={.inode=inode,.instance=&instance};
+        struct kernel_credentials reader={.euid=1000};
+        assert(!proc_permission(&control,&reader,4));
+        assert(proc_permission(&control,&reader,2)==-KERNEL_EACCES);
+        reader.euid=0;
+        assert(proc_permission(&control,&reader,2)==-KERNEL_EACCES);
+        uint64_t off=0;size_t n=0;char text[8];
+        assert(!proc_control(&control,NULL,0,&off,text,1,&n) && n==1 && text[0]=='1');
+        assert(!proc_control(&control,NULL,0,&off,text,1,&n) && !n);
+        off=0;
+        assert(!proc_control(&control,NULL,0,&off,text,sizeof(text),&n) &&
+            n==2 && !memcmp(text,"1\n",2));
+        off=0;
+        assert(proc_control(&control,NULL,1,&off,"0",1,&n)==-KERNEL_EACCES && !n);
+    }
     assert(!proc_lookup(&instance,PROC_VM_INODE,"nr_hugepages",12,&inode,&mode) && inode==PROC_NR_HUGEPAGES_INODE && mode==(KERNEL_VFS_S_IFREG|0644));
     struct kernel_vfs_node node={.inode=inode,.instance=&instance};
     struct kernel_credentials cred={.euid=123,.effective=UINT64_MAX};
