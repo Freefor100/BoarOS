@@ -726,7 +726,7 @@ static void start_image(struct jbd_image *image)
     image->next = NULL;
 }
 
-void jbd_take_create_buffers(struct jbd_trans *trans, struct jbd_create_buffers *batch)
+void jbd_take_create_buffers(struct jbd_trans *trans, struct jbd_create_buffers *batch, unsigned limit)
 {
     struct jbd_journal *journal = trans->journal;
     struct jbd_memory *memory = journal->memory;
@@ -742,7 +742,8 @@ void jbd_take_create_buffers(struct jbd_trans *trans, struct jbd_create_buffers 
         KERNEL_TASK_LOCK_SCOPE(guard, &memory->metadata);
         if (memory->closing || memory->cache_disabled) return;
         size_t taken = 0;
-        while (batch->count < sizeof(batch->records)/sizeof(batch->records[0]) &&
+        if (limit > sizeof(batch->records)/sizeof(batch->records[0])) __builtin_trap();
+        while (batch->count < limit &&
                memory->image_cache && memory->allocation_cache[index]) {
             void *control = memory->allocation_cache[index];
             memory->allocation_cache[index] = *(void **)control;

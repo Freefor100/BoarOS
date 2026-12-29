@@ -39,6 +39,11 @@ static void *resource_allocate(struct boaros_lwext4_domain *domain,size_t bytes)
     if (kernel_heap_allocate_zeroed(domain->heap,1,bytes,&owner)!=KERNEL_HEAP_STATUS_OK) return NULL;
     return owner;
 }
+static inline void resource_get_locked(struct boaros_lwext4_resource *resource)
+{
+    if (resource->references==UINT32_MAX) __builtin_trap();
+    resource->references++;
+}
 static struct boaros_lwext4_resource *resource_find(struct boaros_lwext4_domain *domain,
     enum ext4_resource_kind kind,uint32_t key)
 {
@@ -46,10 +51,8 @@ static struct boaros_lwext4_resource *resource_find(struct boaros_lwext4_domain 
     {
         KERNEL_TASK_LOCK_SCOPE(guard,&domain->resource_index);
         resource=RB_FIND(boaros_lwext4_resource_tree,&domain->resources,&probe);
-        if(resource) {
-            if(resource->references==UINT32_MAX)__builtin_trap();
-            resource->references++;
-        } else if (kind==EXT4_RESOURCE_BLOCK_GROUP && domain->idle_group &&
+        if (resource) resource_get_locked(resource);
+        else if (kind==EXT4_RESOURCE_BLOCK_GROUP && domain->idle_group &&
                    domain->idle_group->key==key) {
             resource=domain->idle_group;
             domain->idle_group=NULL;
@@ -69,41 +72,46 @@ static struct boaros_lwext4_resource *resource_find(struct boaros_lwext4_domain 
         if (!resource) {
             if (RB_INSERT(boaros_lwext4_resource_tree,&domain->resources,candidate)) __builtin_trap();
             resource=candidate;candidate=NULL;
-        } else {
-            if(resource->references==UINT32_MAX)__builtin_trap();
-            resource->references++;
-        }
+        } else resource_get_locked(resource);
     }
     if (candidate) kernel_heap_release(domain->heap,candidate);
     return resource;
 }
-static void resource_put(struct boaros_lwext4_domain *domain,struct boaros_lwext4_resource *resource)
+/* Find+borrow and final removal share resource_index. Return only detached
+ * storage: a retained idle group still belongs to the domain. */
+static struct boaros_lwext4_resource *resource_put_locked(
+    struct boaros_lwext4_domain *domain,struct boaros_lwext4_resource *resource)
 {
-    int last;
-    {
-        KERNEL_TASK_LOCK_SCOPE(guard,&domain->resource_index);
-        if(!resource->references)__builtin_trap();
-        last=!--resource->references;
-        if(last) {
-            /* Find+borrow and final removal use the same index protection. */
-            if(resource->lock.writer || resource->lock.readers ||
-               resource->lock.pending_head || resource->lock.handoff_owner)__builtin_trap();
-            RB_REMOVE(boaros_lwext4_resource_tree,&domain->resources,resource);
-            /* Reuse the last group's empty lock, never an active or replay
-             * qualification. Return the displaced storage after unlocking. */
-            if (resource->kind==EXT4_RESOURCE_BLOCK_GROUP) {
-                struct boaros_lwext4_resource *old=domain->idle_group;
-                domain->idle_group=resource;
-                resource=old;
-            }
-        }
-    }
-    if(last && resource)kernel_heap_release(domain->heap,resource);
+    if(!resource->references)__builtin_trap();
+    if(--resource->references)return NULL;
+    if(resource->lock.writer || resource->lock.readers ||
+       resource->lock.pending_head || resource->lock.handoff_owner)__builtin_trap();
+    RB_REMOVE(boaros_lwext4_resource_tree,&domain->resources,resource);
+    if (resource->kind!=EXT4_RESOURCE_BLOCK_GROUP) return resource;
+    struct boaros_lwext4_resource *old=domain->idle_group;
+    domain->idle_group=resource;
+    return old;
 }
 int boaros_lwext4_inode_get(struct boaros_lwext4_domain *domain,uint32_t inode,
     struct boaros_lwext4_resource **owner)
 {
     if(!domain || !inode || !owner || *owner)__builtin_trap();
+    /* A create binds the live inode before the transaction can publish
+     * its name. Its request already pins the indexed resource. Keep the
+     * transaction's reference independent for abort and ordered replay. */
+    struct kernel_io_context *context=kernel_io_context_inline();
+    if (context->backend_domain==domain && context->backend_resources.operation) {
+        struct boaros_lwext4_resource_request *request=context->backend_resources.head;
+        for (unsigned i=0;i<BOAROS_LWEXT4_INLINE_RESOURCES && request;i++,request=request->next) {
+            struct boaros_lwext4_resource *resource=request->resource;
+            if (resource->kind!=EXT4_RESOURCE_INODE || resource->key>inode) break;
+            if (resource->key!=inode) continue;
+            KERNEL_TASK_LOCK_SCOPE(guard,&domain->resource_index);
+            resource_get_locked(resource);
+            *owner=resource;
+            return EOK;
+        }
+    }
     *owner=resource_find(domain,EXT4_RESOURCE_INODE,inode);
     return *owner?EOK:ENOMEM;
 }
@@ -114,7 +122,12 @@ void boaros_lwext4_inode_put(struct boaros_lwext4_domain *domain,
     struct boaros_lwext4_resource *resource=*owner;
     if(!resource)return;
     if(resource->kind!=EXT4_RESOURCE_INODE)__builtin_trap();
-    *owner=NULL;resource_put(domain,resource);
+    *owner=NULL;
+    {
+        KERNEL_TASK_LOCK_SCOPE(guard,&domain->resource_index);
+        resource=resource_put_locked(domain,resource);
+    }
+    if(resource)kernel_heap_release(domain->heap,resource);
 }
 static void resource_request_free(struct boaros_lwext4_domain *domain,
     struct boaros_lwext4_resource_set *set,struct boaros_lwext4_resource_request *request)
@@ -129,11 +142,25 @@ static void resource_requests_discard(struct boaros_lwext4_domain *domain,
 {
     if (set->held_last) __builtin_trap();
     while (set->head) {
-        struct boaros_lwext4_resource_request *request=set->head;
-        set->head=request->next;
-        if (request->guard.lock) __builtin_trap();
-        resource_put(domain,request->resource);
-        resource_request_free(domain,set,request);
+        /* The caller has finished all replays and owns the request list.
+         * Bound lock hold time even for a multi-group truncate. Use the
+         * consumed requests to carry detached objects out of the lock. */
+        struct boaros_lwext4_resource_request *first=set->head;
+        {
+            KERNEL_TASK_LOCK_SCOPE(guard,&domain->resource_index);
+            for (unsigned i=0;i<BOAROS_LWEXT4_INLINE_RESOURCES && set->head;i++) {
+                struct boaros_lwext4_resource_request *request=set->head;
+                if (request->guard.lock) __builtin_trap();
+                set->head=request->next;
+                request->resource=resource_put_locked(domain,request->resource);
+            }
+        }
+        while (first!=set->head) {
+            struct boaros_lwext4_resource_request *request=first;
+            first=request->next;
+            if (request->resource) kernel_heap_release(domain->heap,request->resource);
+            resource_request_free(domain,set,request);
+        }
     }
     set->tail=NULL;set->request_count=0;
 }

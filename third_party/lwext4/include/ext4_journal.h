@@ -133,6 +133,7 @@ struct jbd_quarantine {
 	bool inode;
 	bool allocation;
 	bool file_data;
+	bool pending;
 	RB_ENTRY(jbd_quarantine) index_node;
 	LIST_ENTRY(jbd_quarantine) node;
 	struct jbd_trans *owner;
@@ -150,10 +151,11 @@ struct jbd_parent_times {
     bool super_available;
 };
 
-/* A regular create normally edits the descriptor, inode bitmap, inode
- * table and directory leaf. Borrow only pairs already in the cache. */
+/* A regular create edits four blocks. Direct retirement may also modify
+ * the data bitmap, parent inode table and superblock. */
+enum { JBD_CREATE_BLOCKS = 4, JBD_RECLAIM_BLOCKS = 5, JBD_RECLAIM_PRIVATE_BLOCKS = 7 };
 struct jbd_create_buffers {
-    struct jbd_buf *records[4];
+    struct jbd_buf *records[JBD_RECLAIM_PRIVATE_BLOCKS];
     unsigned count;
 };
 
@@ -290,7 +292,7 @@ static inline size_t jbd_private_record_size(const struct jbd_journal *journal)
     size_t words = jbd_range_map_words(journal);
     return sizeof(struct jbd_buf) + 2 * words * sizeof(uint64_t);
 }
-void jbd_take_create_buffers(struct jbd_trans *, struct jbd_create_buffers *);
+void jbd_take_create_buffers(struct jbd_trans *, struct jbd_create_buffers *, unsigned limit);
 /* Obtain a private replacement before changing a buffer. */
 int jbd_trans_get_write_access(struct jbd_trans *trans,
 			       struct ext4_block *block);
@@ -467,6 +469,9 @@ static inline int jbd_trans_quarantine(struct ext4_fs *fs, ext4_fsblk_t first,
 int jbd_journal_find_reusable(struct ext4_fs *fs, const void *bitmap,
     ext4_fsblk_t base, uint32_t start, uint32_t end, uint32_t maximum,
     bool inode, uint32_t *found, uint32_t *length);
+/* ENOENT advances to the next group. ENOSPC exhausts the mount quota. */
+int jbd_reserve_inode_in_group(struct ext4_fs *, const void *bitmap,
+    ext4_fsblk_t base, uint32_t end, uint32_t *found);
 bool jbd_journal_find_recycled_range(struct ext4_fs *fs, const void *bitmap,
     ext4_fsblk_t base, uint32_t start, uint32_t maximum, uint32_t *found);
 int jbd_trans_claim_blocks(struct ext4_block_group_ref *, struct ext4_block *,

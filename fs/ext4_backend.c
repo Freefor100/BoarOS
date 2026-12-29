@@ -3666,7 +3666,8 @@ static bool claim_cached_unlink(struct lwext4_mount_adapter *adapter, struct lwe
     return true;
 }
 
-static void finish_cached_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target)
+static void finish_cached_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target,
+    struct kernel_page_cache_disposal *disposal)
 {
     struct kernel_vfs_node *node = &target->node, *pin = NULL;
     {
@@ -3678,12 +3679,12 @@ static void finish_cached_unlink(struct lwext4_mount_adapter *adapter, struct lw
         target->reclaiming_dirty = false;
     }
     if (pin && kernel_vfs_node_release(&pin)) __builtin_trap();
-    if (node->retired) kernel_page_cache_truncate(node->instance->page_cache, node, 0);
+    if (node->retired) kernel_page_cache_detach(node->instance->page_cache,node,0,disposal);
 }
 
 static int ext4_backend_remove_resolved(struct kernel_vfs_mount *mount,
     uint64_t parent, const char *name, struct kernel_vfs_node *node,
-    bool directory, bool exclusive)
+    bool directory, bool exclusive, struct kernel_page_cache_disposal *disposal)
 {
     struct lwext4_mount_adapter *adapter = mount->private_data;
     if (!parent || parent > UINT32_MAX || !node->inode || node->inode > UINT32_MAX ||
@@ -3700,7 +3701,7 @@ static int ext4_backend_remove_resolved(struct kernel_vfs_mount *mount,
     }
     int result = ext4_unlink_child_resolved(adapter->mount_point, parent, name,
         directory, node->inode, &orphan, exclusive ? retire_resolved_inode : NULL, node);
-    if (cached) finish_cached_unlink(adapter, target);
+    if (cached) finish_cached_unlink(adapter, target, disposal);
     /* VFS still owns the target through its dentry. If it or another path is
      * kept, the normal final close owns reclaim and any cleanup retry. */
     if (result == EOK && orphan) node->unlinked = 1;

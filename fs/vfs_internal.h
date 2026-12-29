@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <kernel/sync.h>
 #include <kernel/raw_lock.h>
+#include <kernel/physical_page.h>
 
 /* Weak identities, mount edges and FS context publication; no I/O or callbacks. */
 extern struct kernel_raw_lock kernel_vfs_state_lock;
@@ -145,6 +146,17 @@ struct kernel_vfs_node;
 int kernel_page_cache_pin_dirty_nodes(struct kernel_page_cache *,
     const struct kernel_vfs_instance *, struct kernel_vfs_node **, size_t, size_t *, size_t *);
 unsigned kernel_page_cache_unlink_pins(struct kernel_vfs_node *, struct kernel_lock_guard *);
+/* The caller keeps a dentry pin through disposal. Only entries withdrawn
+ * from all indexes and without outstanding borrowers may be handed off. */
+struct kernel_page_cache_disposal {
+    struct kernel_vfs_node *node;
+    unsigned count;
+    bool drain;
+    void *entries[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+};
+void kernel_page_cache_detach(struct kernel_page_cache *,struct kernel_vfs_node *,
+    uint64_t size,struct kernel_page_cache_disposal *);
+void kernel_page_cache_dispose(struct kernel_page_cache_disposal *);
 int kernel_page_cache_writeback_mount(struct kernel_page_cache *,
     struct kernel_vfs_node **, size_t);
 #if BOAROS_COST_DIAGNOSTICS

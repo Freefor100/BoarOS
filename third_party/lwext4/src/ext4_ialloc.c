@@ -97,6 +97,35 @@ static uint32_t ext4_ialloc_get_bgid_of_inode(struct ext4_sblock *sb,
 static uint32_t inode_bitmap_bytes(struct ext4_sblock *sb)
 { return (ext4_get32(sb, inodes_per_group) + 7U) / 8U; }
 
+/* Allocation and release both hold the group exclusively through acceptance.
+ * A private bitmap from an earlier edit still needs its normal write loan. */
+static struct jbd_trans *inode_bitmap_transaction(struct ext4_fs *fs __unused,
+    uint32_t bytes __unused)
+{
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+    if (bytes>32 && fs->jbd_journal && fs->jbd_journal->grouped &&
+        (ext4_fs_serial_writer(fs) || (fs->os_locks && fs->os_locks->resource_acquire)) &&
+        ext4_sb_feature_ro_com(ext4_fs_super(fs), EXT4_FRO_COM_METADATA_CSUM))
+        return ext4_current_trans(fs);
+#endif
+    return NULL;
+}
+
+static int inode_bitmap_prepare(struct jbd_trans *trans __unused, struct ext4_block *b __unused,
+    uint32_t bit __unused, uint32_t bytes __unused, bool *single_bit)
+{
+    *single_bit=false;
+#if CONFIG_JOURNALING_ENABLE
+    if (trans) {
+        int rc=jbd_trans_prepare_checked_patch(trans,b,(bit/8)&~31U,32,UINT32_MAX);
+        if (rc==ENOTSUP) return jbd_trans_get_write_access_range(trans,b,0,bytes);
+        *single_bit=!rc;
+        return rc;
+    }
+#endif
+    return EOK;
+}
+
 #if CONFIG_META_CSUM_ENABLE
 static uint32_t ext4_ialloc_bitmap_csum(struct ext4_sblock *sb,	void *bitmap)
 {
@@ -259,9 +288,16 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	int rc;
 
 	struct ext4_block_group_ref bg_ref;
-	rc = ext4_fs_get_block_group_ref_accounting(fs, block_group, &bg_ref);
-	if (rc != EOK)
-		return rc;
+	struct ext4_operation *op = ext4_current_operation(fs);
+	struct ext4_block_group_ref *held = op ? op->retiring_group : NULL;
+	if (held && held->fs == fs && held->index == block_group) {
+		bg_ref = *held;
+		op->retiring_group = NULL;
+	} else {
+		rc = ext4_fs_get_block_group_ref_accounting(fs, block_group, &bg_ref);
+		if (rc != EOK)
+			return rc;
+	}
 
 	struct ext4_bgroup *bg = bg_ref.block_group;
 
@@ -275,7 +311,10 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 		return EUCLEAN;
 	}
 	struct ext4_block b;
-	rc = ext4_trans_block_get_range(fs->bdev, &b, bitmap_block_addr, 0, inode_bitmap_bytes(sb));
+	uint32_t bytes = inode_bitmap_bytes(sb);
+	struct jbd_trans *trans = inode_bitmap_transaction(fs, bytes);
+	rc = trans ? ext4_block_get_range(fs->bdev, &b, bitmap_block_addr, 0, bytes, EXT4_BLOCK_READ) :
+	    ext4_trans_block_get_range(fs->bdev, &b, bitmap_block_addr, 0, bytes);
 	if (rc != EOK) {
 		ext4_fs_put_block_group_ref(&bg_ref);
 		return rc;
@@ -294,6 +333,8 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	}
 
     rc = jbd_trans_quarantine(fs, index, 1, true);
+    bool single_bit = false;
+    if (rc == EOK) rc = inode_bitmap_prepare(trans, &b, index_in_group, bytes, &single_bit);
     if (rc != EOK) {
         ext4_block_set(fs->bdev, &b);
         ext4_fs_put_block_group_ref(&bg_ref);
@@ -302,7 +343,7 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	/* Free i-node in the bitmap */
 	ext4_bmap_bit_clr(b.data, index_in_group);
 	/* Put back the block with bitmap */
-	rc = inode_bitmap_dirty(&bg_ref, &b, index_in_group, false, 0);
+	rc = inode_bitmap_dirty(&bg_ref, &b, index_in_group, single_bit, bytes);
 	int release = ext4_block_set(fs->bdev, &b);
 	if (!rc) rc = release;
 	if (rc != EOK) {
@@ -390,16 +431,7 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir,
     if (selected) return selected;
     uint32_t bg_count = ext4_block_group_cnt(sb);
     uint32_t bitmap_bytes = inode_bitmap_bytes(sb);
-    struct jbd_trans *trans = NULL;
-#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
-    /* get_block_group_ref_alloc holds the exclusive group qualification
-     * through acceptance. A single bit can use a checked private patch
-     * under either that qualification or the serial mount writer. */
-    if (bitmap_bytes>32 && fs->jbd_journal && fs->jbd_journal->grouped &&
-        (ext4_fs_serial_writer(fs) || (fs->os_locks && fs->os_locks->resource_acquire)) &&
-        ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
-        trans = ext4_current_trans(fs);
-#endif
+    struct jbd_trans *trans = inode_bitmap_transaction(fs, bitmap_bytes);
     for (uint32_t step = 0; step < bg_count; step++) {
         uint32_t bgid = (first_group + step) % bg_count;
 		/* Load block group to check */
@@ -443,12 +475,10 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir,
 			uint32_t idx_in_bg;
 
 			inodes_in_bg = ext4_inodes_in_group_cnt(sb, bgid);
-            uint32_t reusable;
-            rc=jbd_journal_find_reusable(fs,b.data,
-                (uint64_t)bgid*ext4_get32(sb,inodes_per_group)+1,
-                0,inodes_in_bg,1,true,&idx_in_bg,&reusable);
+            rc=jbd_reserve_inode_in_group(fs,b.data,
+                (uint64_t)bgid*ext4_get32(sb,inodes_per_group)+1,inodes_in_bg,&idx_in_bg);
 			/* Block group has not any free i-node */
-			if (rc == ENOSPC) {
+			if (rc == ENOENT) {
 				rc = ext4_block_set(fs->bdev, &b);
 				if (rc != EOK) {
 					ext4_fs_put_block_group_ref(&bg_ref);
@@ -462,17 +492,8 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir,
 				continue;
 			}
 
-            rc = ext4_fs_reserve_inodes(fs, 1);
             bool single_bit = false;
-#if CONFIG_JOURNALING_ENABLE
-            if (!rc && trans) {
-                uint32_t offset = (idx_in_bg / 8) & ~31U;
-                rc = jbd_trans_prepare_checked_patch(trans, &b, offset, 32, UINT32_MAX);
-                if (!rc) single_bit = true;
-                else if (rc == ENOTSUP)
-                    rc = jbd_trans_get_write_access_range(trans, &b, 0, bitmap_bytes);
-            }
-#endif
+            if (!rc) rc=inode_bitmap_prepare(trans,&b,idx_in_bg,bitmap_bytes,&single_bit);
             if (rc) {
                 ext4_block_set(fs->bdev, &b);
                 ext4_fs_put_block_group_ref(&bg_ref);

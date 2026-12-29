@@ -300,7 +300,7 @@ static void create_buffer_reuse(unsigned size)
     struct jbd_trans trans={.journal=&journal};
     struct jbd_create_buffers batch;
     size_t bytes=jbd_private_record_size(&journal);
-    for (unsigned n=1;n<=4;n++) {
+    for (unsigned n=1;n<=JBD_RECLAIM_PRIVATE_BLOCKS;n++) {
         for (unsigned i=0;i<n;i++) {
             void *control=NULL;
             struct jbd_image *image=jbd_image_alloc_control(&journal,bytes,&control);
@@ -313,7 +313,7 @@ static void create_buffer_reuse(unsigned size)
         unsigned before=calls, acquisitions=0;
         size_t charge=jbd_memory_cached(&journal);
         count_metadata_locks=&acquisitions;
-        jbd_take_create_buffers(&trans,&batch);
+        jbd_take_create_buffers(&trans,&batch,n);
         count_metadata_locks=NULL;
         assert(acquisitions==1 && calls==before && batch.count==n && trans.create_buffers==&batch);
         assert(!jbd_memory_cached(&journal) && jbd_memory_used(&journal)==charge);

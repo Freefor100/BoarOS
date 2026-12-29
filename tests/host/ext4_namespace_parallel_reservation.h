@@ -489,7 +489,11 @@ static void serial_reservation_case(struct lwext4_mount_adapter *adapter,int ser
             struct ext4_sblock changed = *old;
             ext4_set32(&changed, free_inodes_count, count);
             ext4_sb_set_csum(&changed);
-            assert(ext4_sb_inode_count_csum(old, count) == changed.checksum);
+            uint32_t blocks = ext4_get32(old, free_blocks_count_lo);
+            assert(ext4_sb_free_counts_csum(old, blocks, count) == changed.checksum);
+            ext4_set32(&changed, free_blocks_count_lo, blocks ^ mask);
+            ext4_sb_set_csum(&changed);
+            assert(ext4_sb_free_counts_csum(old, blocks ^ mask, count) == changed.checksum);
         }
         serial_super_mode = 2;
         assert(!ext4_fopen(&opened,probe,"w+") && !ext4_fclose(&opened));

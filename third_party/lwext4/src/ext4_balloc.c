@@ -101,12 +101,10 @@ static uint32_t ext4_balloc_bitmap_csum(struct ext4_sblock *sb,
 #define ext4_balloc_bitmap_csum(...) 0
 #endif
 
-void ext4_balloc_set_bitmap_csum(struct ext4_sblock *sb,
-				 struct ext4_bgroup *bg,
-				 void *bitmap __unused)
+static void set_block_bitmap_checksum(struct ext4_sblock *sb,
+				     struct ext4_bgroup *bg, uint32_t checksum)
 {
 	int desc_size = ext4_sb_get_desc_size(sb);
-	uint32_t checksum = ext4_balloc_bitmap_csum(sb, bitmap);
 	uint16_t lo_checksum = to_le16(checksum & 0xFFFF),
 		 hi_checksum = to_le16(checksum >> 16);
 
@@ -118,6 +116,13 @@ void ext4_balloc_set_bitmap_csum(struct ext4_sblock *sb,
 	if (desc_size == EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
 		bg->block_bitmap_csum_hi = hi_checksum;
 
+}
+
+void ext4_balloc_set_bitmap_csum(struct ext4_sblock *sb,
+				 struct ext4_bgroup *bg,
+				 void *bitmap __unused)
+{
+	set_block_bitmap_checksum(sb,bg,ext4_balloc_bitmap_csum(sb,bitmap));
 }
 
 bool
@@ -147,16 +152,23 @@ ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,
 	return true;
 }
 
+#if CONFIG_META_CSUM_ENABLE
+static uint32_t block_bitmap_stored_checksum(struct ext4_sblock *sb,const struct ext4_bgroup *bg)
+{
+    uint32_t checksum=to_le16(bg->block_bitmap_csum_lo);
+    if (ext4_sb_get_desc_size(sb)==EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
+        checksum|=(uint32_t)to_le16(bg->block_bitmap_csum_hi)<<16;
+    return checksum;
+}
+#endif
+
 static uint64_t block_bitmap_key(const struct ext4_block_group_ref *group __unused)
 {
 #if CONFIG_META_CSUM_ENABLE
     struct ext4_sblock *sb=ext4_fs_super(group->fs);
     if (!ext4_sb_feature_ro_com(sb,EXT4_FRO_COM_METADATA_CSUM)) return 0;
-    const struct ext4_bgroup *bg=group->block_group;
-    uint32_t checksum=to_le16(bg->block_bitmap_csum_lo);
-    if (ext4_sb_get_desc_size(sb)==EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
-        checksum|=(uint32_t)to_le16(bg->block_bitmap_csum_hi)<<16;
-    return ext4_block_check_key(group->index,checksum,EXT4_TREE_BLOCK_BITMAP);
+    return ext4_block_check_key(group->index,
+        block_bitmap_stored_checksum(sb,group->block_group),EXT4_TREE_BLOCK_BITMAP);
 #else
     return 0;
 #endif
@@ -166,10 +178,82 @@ static bool block_bitmap_checked(struct ext4_block_group_ref *group, struct ext4
 {
 #if CONFIG_JOURNALING_ENABLE
     uint64_t key=block_bitmap_key(group);
-    struct jbd_trans *trans=ext4_current_trans(group->fs);
-    if (key && trans && jbd_trans_first_tree_copy_checked(trans,block,key,group->fs->bdev->lg_bsize)) return true;
+    if (key) {
+        uint64_t observed=__atomic_load_n(&block->payload->tree_verified,__ATOMIC_ACQUIRE);
+        if (observed==key) return true;
+        if (observed==UINT64_MAX) {
+            struct jbd_trans *trans=ext4_current_trans(group->fs);
+            if (trans && jbd_trans_first_tree_copy_checked(trans,block,key,
+                group->fs->bdev->lg_bsize)) return true;
+        }
+    }
 #endif
     return ext4_balloc_verify_bitmap_csum(ext4_fs_super(group->fs),group->block_group,block->data);
+}
+
+/* Releasing a small inline extent changes at most five bytes, including
+ * when the range straddles a journal unit. Keep the checked bitmap pinned
+ * until the private record has taken over that exact version. */
+static int release_bitmap_range(struct ext4_block_group_ref *group,
+    uint32_t first, uint32_t count)
+{
+    struct ext4_fs *fs=group->fs;
+    struct ext4_sblock *sb=ext4_fs_super(fs);
+    struct ext4_bgroup *bg=group->block_group;
+    ext4_fsblk_t lba=ext4_bg_get_block_bitmap(bg,sb);
+    struct jbd_trans *trans=NULL;
+    struct ext4_block block;
+    uint32_t size=fs->bdev->lg_bsize;
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+    uint32_t bytes=ext4_get32(sb,blocks_per_group)/8U;
+    if (count && count<=32 && first+count<=bytes*8U &&
+        fs->jbd_journal && fs->jbd_journal->grouped &&
+        (ext4_fs_serial_writer(fs) || (fs->os_locks && fs->os_locks->resource_acquire)) &&
+        ext4_sb_feature_ro_com(sb,EXT4_FRO_COM_METADATA_CSUM))
+        trans=ext4_current_trans(fs);
+#endif
+    int rc=trans ? ext4_block_get_range(fs->bdev,&block,lba,0,size,EXT4_BLOCK_READ) :
+        ext4_trans_block_get(fs->bdev,&block,lba);
+    if (rc) return rc;
+    if (!block_bitmap_checked(group,&block)) {
+        rc=EUCLEAN;
+        goto out;
+    }
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+    if (trans) {
+        uint32_t offset=(first/8U)&~31U;
+        uint32_t end=((first+count+255U)/256U)*32U;
+        rc=jbd_trans_prepare_checked_patch(trans,&block,offset,end-offset,UINT32_MAX);
+        if (!rc) {
+            uint32_t checksum=block_bitmap_stored_checksum(sb,bg);
+            for (uint32_t bit=first;bit<first+count;) {
+                uint32_t shift=bit%8U,n=first+count-bit;
+                if (n>8U-shift) n=8U-shift;
+                uint8_t mask=((1U<<n)-1U)<<shift;
+                uint32_t byte=bit/8U;
+                if ((block.data[byte]&mask)!=mask) {
+                    rc=EUCLEAN;
+                    goto out;
+                }
+                block.data[byte]&=~mask;
+                checksum=ext4_crc32c_change_byte(checksum,mask,bytes-byte-1);
+                bit+=n;
+            }
+            set_block_bitmap_checksum(sb,bg,checksum);
+            rc=ext4_trans_set_tree_dirty_range(&block,offset,end-offset,block_bitmap_key(group));
+            goto out;
+        }
+        /* Earlier edits in this transaction may already own this bitmap. */
+        if (rc==ENOTSUP) rc=jbd_trans_get_write_access_range(trans,&block,0,size);
+        if (rc) goto out;
+    }
+#endif
+    ext4_bmap_bits_free(block.data,first,count);
+    ext4_balloc_set_bitmap_csum(sb,bg,block.data);
+    rc=ext4_trans_set_tree_dirty(&block,block_bitmap_key(group));
+out:;
+    int release=ext4_block_set(fs->bdev,&block);
+    return rc ? rc : release;
 }
 
 static int ext4_balloc_prepare_free_groups(struct ext4_inode_ref *inode,
@@ -219,35 +303,7 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 
 	struct ext4_bgroup *bg = bg_ref.block_group;
 
-	/* Load block with bitmap */
-	ext4_fsblk_t bitmap_block_addr =
-	    ext4_bg_get_block_bitmap(bg, sb);
-
-	struct ext4_block bitmap_block;
-
-	rc = ext4_trans_block_get(fs->bdev, &bitmap_block, bitmap_block_addr);
-	if (rc != EOK) {
-		ext4_fs_put_block_group_ref(&bg_ref);
-		return rc;
-	}
-
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg, bitmap_block.data)) {
-		ext4_dbg(DEBUG_BALLOC,
-			DBG_WARN "Bitmap checksum failed."
-			"Group: %" PRIu32"\n",
-			bg_ref.index);
-		ext4_block_set(bg_ref.fs->bdev, &bitmap_block);
-		ext4_fs_put_block_group_ref(&bg_ref);
-		return EUCLEAN;
-	}
-
-	/* Modify bitmap */
-	ext4_bmap_bit_clr(bitmap_block.data, index_in_group);
-	ext4_balloc_set_bitmap_csum(sb, bg, bitmap_block.data);
-	ext4_trans_set_block_dirty(bitmap_block.buf);
-
-	/* Release block with bitmap */
-	rc = ext4_block_set(fs->bdev, &bitmap_block);
+	rc = release_bitmap_range(&bg_ref, index_in_group, 1);
 	if (rc != EOK) {
 		/* Error in saving bitmap */
 		ext4_fs_put_block_group_ref(&bg_ref);
@@ -326,45 +382,19 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 		uint32_t idx_in_bg_first;
 		idx_in_bg_first = ext4_fs_addr_to_idx_bg(sb, first);
 
-		/* Load block with bitmap */
-		ext4_fsblk_t bitmap_blk = ext4_bg_get_block_bitmap(bg, sb);
-
-		struct ext4_block blk;
-		rc = ext4_trans_block_get(fs->bdev, &blk, bitmap_blk);
-		if (rc != EOK) {
-			ext4_fs_put_block_group_ref(&bg_ref);
-			return rc;
-		}
-
-		if (!ext4_balloc_verify_bitmap_csum(sb, bg, blk.data)) {
-			ext4_dbg(DEBUG_BALLOC,
-				DBG_WARN "Bitmap checksum failed."
-				"Group: %" PRIu32"\n",
-				bg_ref.index);
-			ext4_block_set(bg_ref.fs->bdev, &blk);
-			ext4_fs_put_block_group_ref(&bg_ref);
-			return EUCLEAN;
-		}
 		uint32_t free_cnt;
-		free_cnt = ext4_sb_get_block_size(sb) * 8 - idx_in_bg_first;
+		free_cnt = ext4_get32(sb, blocks_per_group) - idx_in_bg_first;
 
 		/*If last block, free only count blocks*/
 		free_cnt = count > free_cnt ? free_cnt : count;
 
-		/* Modify bitmap */
-		ext4_bmap_bits_free(blk.data, idx_in_bg_first, free_cnt);
-		ext4_balloc_set_bitmap_csum(sb, bg, blk.data);
-		ext4_trans_set_block_dirty(blk.buf);
-
-		count -= free_cnt;
-		first += free_cnt;
-
-		/* Release block with bitmap */
-		rc = ext4_block_set(fs->bdev, &blk);
+		rc = release_bitmap_range(&bg_ref, idx_in_bg_first, free_cnt);
 		if (rc != EOK) {
 			ext4_fs_put_block_group_ref(&bg_ref);
 			return rc;
 		}
+		count -= free_cnt;
+		first += free_cnt;
 
 		uint32_t block_size = ext4_sb_get_block_size(sb);
 
@@ -385,10 +415,17 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 		ext4_bg_set_free_blocks_count(bg, sb, free_blocks);
 		bg_ref.dirty = true;
 
-		/* Release block group reference */
-		rc = ext4_fs_put_block_group_ref(&bg_ref);
-		if (rc != EOK)
-			break;
+		/* A final unlink updates both bitmaps under one group writer.
+		 * Transfer the private descriptor loan for a single checksum. */
+		struct ext4_operation *op = ext4_current_operation(fs);
+		struct ext4_block_group_ref *next = op ? op->retiring_group : NULL;
+		if (next && next->index == bg_first && !next->fs && !count)
+			*next = bg_ref;
+		else {
+			rc = ext4_fs_put_block_group_ref(&bg_ref);
+			if (rc != EOK)
+				break;
+		}
 
 		bg_first++;
 	}

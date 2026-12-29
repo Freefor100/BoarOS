@@ -9348,43 +9348,53 @@ static __attribute__((noinline)) void release_detached_pages(struct kernel_page_
     kernel_vfs_node_release_pinned_refs(node,count);
 }
 
+void kernel_page_cache_detach(struct kernel_page_cache *cache,
+    struct kernel_vfs_node *node, uint64_t size,struct kernel_page_cache_disposal *batch)
+{
+    if (cache_live(cache)) readahead_cancel_node(cache, node);
+    uint64_t cancelled = 0;
+    unsigned count=0;
+    batch->node=node;
+    {
+        CACHE_SCOPE(guard,cache);
+        uint64_t first=(size>>BOAROS_PAGE_SHIFT)+!!(size&BOAROS_PAGE_MASK);
+        shadow_forget_range(cache->record, node, size >> BOAROS_PAGE_SHIFT, UINT64_MAX);
+        struct kernel_page_cache_entry *entry=index_at_or_after(node,first);
+        while (entry) {
+            struct kernel_page_cache_entry *next=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
+            /* The old writeback borrower observes retirement before capture. */
+            if (entry->dirty_indexed) cancelled += BOAROS_PAGE_SIZE;
+            remove_entry(cache,entry);
+            if (kernel_wait_queue_registrations(&entry->ready)) cache_wake(&entry->ready);
+            if (count<PHYSICAL_PAGE_REFERENCE_BATCH_MAX &&
+                entry->page_references_owned==1 && entry_cleanup_ready(entry)) {
+                cache->record->cleanup_entries=entry->cleanup_next;
+                batch->entries[count++]=entry;
+            }
+            entry=next;
+        }
+        batch->drain=cache->record->cleanup_entries!=NULL;
+    }
+    batch->count=count;
+    if (cancelled) kernel_task_account_cancelled_write(cancelled);
+}
+
+void kernel_page_cache_dispose(struct kernel_page_cache_disposal *batch)
+{
+    struct kernel_page_cache *cache=batch->node->instance->page_cache;
+    if (batch->count) release_detached_pages(cache,batch->node,batch->entries,batch->count);
+    if (batch->drain) {
+        uint64_t released=0;
+        (void)drain_entries(cache,&released);
+    }
+}
+
 void kernel_page_cache_truncate(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node, uint64_t size)
 {
-    if (cache_live(cache)) readahead_cancel_node(cache, node);
-    {
-        uint64_t cancelled = 0;
-        void *retired[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
-        unsigned count=0;
-        bool drain;
-        {
-            CACHE_SCOPE(guard,cache);
-            uint64_t first=(size>>BOAROS_PAGE_SHIFT)+!!(size&BOAROS_PAGE_MASK);
-            shadow_forget_range(cache->record, node, size >> BOAROS_PAGE_SHIFT, UINT64_MAX);
-            struct kernel_page_cache_entry *entry=index_at_or_after(node,first);
-            while (entry) {
-                struct kernel_page_cache_entry *next=RB_NEXT(kernel_page_cache_tree,&node->cache_pages,entry);
-                /* The old writeback borrower observes retirement before capture. */
-                if (entry->dirty_indexed) cancelled += BOAROS_PAGE_SIZE;
-                remove_entry(cache,entry);
-                cache_wake(&entry->ready);
-                if (count<PHYSICAL_PAGE_REFERENCE_BATCH_MAX &&
-                    entry->page_references_owned==1 && entry_cleanup_ready(entry)) {
-                    cache->record->cleanup_entries=entry->cleanup_next;
-                    retired[count++]=entry;
-                }
-                entry=next;
-            }
-            drain=cache->record->cleanup_entries!=NULL;
-        }
-        if (cancelled) kernel_task_account_cancelled_write(cancelled);
-        if (count) release_detached_pages(cache,node,retired,count);
-        if (drain) {
-            uint64_t released=0;
-            (void)drain_entries(cache,&released);
-        }
-        return;
-    }
+    struct kernel_page_cache_disposal batch;
+    kernel_page_cache_detach(cache,node,size,&batch);
+    kernel_page_cache_dispose(&batch);
 }
 
 void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,

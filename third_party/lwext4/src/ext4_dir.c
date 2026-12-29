@@ -918,7 +918,10 @@ static inline __attribute__((always_inline)) int find_directory_record(uint8_t *
 				header >> 24 == EXT4_DIRENTRY_DIR_CSUM;
 			if (!tail && length - split >= 8) first_possible = data - begin;
 		}
+		/* Equal-length names often share a long prefix. Reject a different
+		 * suffix before comparing the full name in a validated record. */
 		if (!found && bytes == name_len && used &&
+		    (word_name || !bytes || data[8U + bytes - 1] == (uint8_t)name[bytes - 1]) &&
 		    (word_name ? *(const directory_word *)(const void *)(data+8) == name_word :
 		        !memcmp(name, de->name, name_len))) {
 			result->dentry = de;

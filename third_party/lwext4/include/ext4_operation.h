@@ -37,6 +37,7 @@ struct ext4_operation {
         struct { uint64_t first, last; } range;
     } delalloc_plan;
     struct ext4_small_writeback *small_writeback;
+    struct ext4_block_group_ref *retiring_group;
     uint64_t delalloc_credit, delalloc_used, delalloc_extent_used;
     enum ext4_extent_allocation extent_allocation;
 
@@ -54,6 +55,8 @@ struct ext4_operation {
 #endif
     uint32_t depth;
     int error;
+    uint32_t retiring_inode;
+    bool concurrent_at_start;
     bool aborted;
     bool orphan_metadata;
     bool orphan_chain;

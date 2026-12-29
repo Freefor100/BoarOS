@@ -450,7 +450,8 @@ struct kernel_vfs_backend {
      * Exclusive means only the caller and name cache hold the dentry, whose
      * embedded file is the only open file. Check other node pins separately. */
     int (*remove_resolved)(struct kernel_vfs_mount *, uint64_t parent_inode,
-        const char *name, struct kernel_vfs_node *target, bool directory, bool exclusive);
+        const char *name, struct kernel_vfs_node *target, bool directory, bool exclusive,
+        struct kernel_page_cache_disposal *);
     void (*release_unlinked)(struct kernel_vfs_node *node);
     int (*read_directory)(struct kernel_vfs_file *, struct kernel_vfs_dir_batch *);
     int (*dir_entry)(struct kernel_vfs_file *file,

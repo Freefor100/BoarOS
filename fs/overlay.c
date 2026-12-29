@@ -865,9 +865,9 @@ static int create_with_handle(struct kernel_vfs_mount *view, uint64_t parent, co
 }
 
 static int remove_resolved(struct kernel_vfs_mount *view,uint64_t number,const char *name,
-    struct kernel_vfs_node *node,bool directory,bool exclusive)
+    struct kernel_vfs_node *node,bool directory,bool exclusive,struct kernel_page_cache_disposal *disposal)
 {
-    (void)exclusive;
+    (void)exclusive;(void)disposal;
     struct overlay_mount *m=volume(view->private_data);
     struct overlay_node *e=entry(node);
     if (directory != (bool)is_dir(real(e))) return directory ? -KERNEL_ENOTDIR : -KERNEL_EISDIR;

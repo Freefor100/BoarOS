@@ -7805,6 +7805,10 @@ int kernel_vfs_mkdir(struct kernel_vfs_mount *mount, const char *path,
 
 static int path_is_mountpoint(const struct kernel_vfs_path *path)
 {
+    /* A file mount sets this sticky bit under the parent writer.
+     * Directory edges can also move during pivot_root. */
+    if ((path->file.mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR &&
+        !__atomic_load_n(&path->dentry->mountpoint_seen,__ATOMIC_ACQUIRE)) return 0;
     KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
     return path->dentry->mountpoints!=0;
 }
@@ -7842,6 +7846,8 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
     KERNEL_LOCK_SCOPE(inode_guard);
     struct kernel_vfs_path *parent = 0, *path = 0;
     struct kernel_vfs_path leaf = {0};
+    struct kernel_page_cache_disposal disposal;
+    disposal.node=NULL;
     char name[256];
     int special, trailing;
     const char *non_slash=input;
@@ -7899,7 +7905,7 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
     if (path->file.mount != parent->file.mount || path_is_mountpoint(path)) result = -KERNEL_EBUSY;
     else if (trailing && (path->file.mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR)
         result = -KERNEL_ENOTDIR;
-    else if (kernel_vfs_mount_is_readonly(parent->file.mount)) result = -KERNEL_EROFS;
+    else if (directory && kernel_vfs_mount_is_readonly(parent->file.mount)) result = -KERNEL_EROFS;
     else {
         struct kernel_vfs_node *node = path->file.private_data;
         const struct kernel_vfs_backend *ops = node->instance->ops;
@@ -7909,7 +7915,7 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
             uint64_t directory_inode = kernel_vfs_path_inode(parent);
             if (ops->remove_resolved)
                 result = ops->remove_resolved(parent->file.mount, directory_inode, name,
-                    node, directory, unlink_exclusive_name(path, node));
+                    node, directory, unlink_exclusive_name(path, node), &disposal);
             else result = directory ? vfs_rmdir_raw(parent->file.mount, directory_inode, name)
                                     : vfs_unlink_raw(parent->file.mount, directory_inode, name);
         }
@@ -7931,6 +7937,7 @@ Finish:
      * the pinned victim and mount, not the parent directory writer. */
     if (!result) {
         kernel_vfs_namespace_guard_release(&walk.guard);
+        if (disposal.node) kernel_page_cache_dispose(&disposal);
         result=sync_changed_metadata(parent->file.mount,VFS_MS_SYNC_FLAGS);
     }
     if (path) (void)kernel_vfs_path_release(&path);

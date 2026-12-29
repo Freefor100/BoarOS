@@ -2972,13 +2972,15 @@ bool jbd_trans_try_reuse_superblock(struct jbd_trans *trans)
 {
     struct jbd_journal *journal = trans->journal;
     struct ext4_operation *operation = &trans->operation;
-    if (!journal->grouped || !operation->inode_delta || operation->block_delta ||
+    if (!journal->grouped || !operation->inode_delta ||
+        (operation->block_delta && !(trans->parent_times.sequence &&
+          operation->inode_delta==1 && operation->block_delta>0)) ||
         operation->ro_flags_add || operation->orphan_chain || operation->orphan_metadata ||
         (!trans->parent_times.sequence && !ext4_fs_serial_writer(operation->fs)) ||
         jbd_trans_find_buf(trans, EXT4_SUPERBLOCK_OFFSET / journal->block_size))
         return false;
 
-    /* A qualified create already sampled the same running group. Its
+    /* A qualified directory operation already sampled the same running group. Its
      * acceptance will revalidate both records together or retry privately.
      * Other callers here hold the serial mount writer. */
     if (trans->parent_times.sequence) {
@@ -3109,7 +3111,7 @@ static int jbd_publish_reused_metadata(struct jbd_trans *trans, struct jbd_trans
         return EAGAIN;
     struct ext4_running_patch targets[2];
     unsigned count = 0;
-    uint32_t inodes;
+    uint32_t counts[2];
     struct ext4_block_patch super_patches[2], parent_patches[4];
     if (trans->reused_super_sequence) {
         if (running->sequence != trans->reused_super_sequence) return EAGAIN;
@@ -3118,9 +3120,10 @@ static int jbd_publish_reused_metadata(struct jbd_trans *trans, struct jbd_trans
         unsigned offset = EXT4_SUPERBLOCK_OFFSET % journal->block_size;
         int result = ext4_operation_prepare_super(operation, NULL);
         if (result) return result;
-        inodes = to_le32(operation->super_publish.inodes);
+        counts[0] = to_le32((uint32_t)operation->super_publish.blocks);
+        counts[1] = to_le32(operation->super_publish.inodes);
         super_patches[0] = (struct ext4_block_patch){
-            offset + offsetof(struct ext4_sblock, free_inodes_count), sizeof(inodes), &inodes};
+            offset + offsetof(struct ext4_sblock, free_blocks_count_lo), sizeof(counts), counts};
         super_patches[1] = (struct ext4_block_patch){
             offset + offsetof(struct ext4_sblock, checksum), sizeof(operation->super_publish.checksum),
             &operation->super_publish.checksum};
@@ -3372,9 +3375,30 @@ int jbd_trans_try_revoke_range(struct jbd_trans *trans,
     }
 }
 
+/* STATE protects both the overlap check and the free-space accounting. */
+static int jbd_index_quarantine(struct jbd_journal *journal, struct jbd_quarantine *q)
+{
+    struct jbd_quarantine_tree *index = &journal->quarantine_index[q->inode];
+    struct jbd_quarantine *after = RB_NFIND(jbd_quarantine_tree, index, q);
+    struct jbd_quarantine *before = after ? RB_PREV(jbd_quarantine_tree, index, after) :
+        RB_MAX(jbd_quarantine_tree, index);
+    if ((after && after->first - q->first < q->count) ||
+        (before && q->first - before->first < before->count)) return EUCLEAN;
+    if (RB_INSERT(jbd_quarantine_tree, index, q)) __builtin_trap();
+    uint64_t *total = q->inode ? &journal->quarantined_inodes : &journal->quarantined_blocks;
+    if (*total > UINT64_MAX - q->count) __builtin_trap();
+    *total += q->count;
+    q->pending = false;
+    return EOK;
+}
+
 static void jbd_remove_quarantine(struct jbd_journal *journal, struct jbd_quarantine *q)
 {
     LIST_REMOVE(q, node);
+    if (q->pending) {
+        jbd_free(q);
+        return;
+    }
     RB_REMOVE(jbd_quarantine_tree, &journal->quarantine_index[q->inode], q);
     uint64_t *count = q->inode ? &journal->quarantined_inodes : &journal->quarantined_blocks;
     if (*count < q->count) __builtin_trap();
@@ -3999,7 +4023,8 @@ static void jbd_quarantine_accept(struct jbd_journal *journal,
         struct jbd_quarantine_tree *index = &journal->quarantine_index[q->inode];
         struct jbd_quarantine *before = RB_PREV(jbd_quarantine_tree, index, q);
         struct jbd_quarantine *after = RB_NEXT(jbd_quarantine_tree, index, q);
-        RB_REMOVE(jbd_quarantine_tree, index, q);
+        /* Disjoint intervals are ordered by first block. Absorbing an
+         * immediate neighbour preserves q's position among survivors. */
         q->owner = group;
         while (before && !before->allocation && before->owner == group &&
             before->file_data == q->file_data &&
@@ -4007,8 +4032,8 @@ static void jbd_quarantine_accept(struct jbd_journal *journal,
             before->count <= UINT32_MAX - q->count) {
             struct jbd_quarantine *old = before;
             before = RB_PREV(jbd_quarantine_tree, index, old);
-            q->first = old->first; q->count += old->count;
             RB_REMOVE(jbd_quarantine_tree, index, old);
+            q->first = old->first; q->count += old->count;
             LIST_REMOVE(old, node); jbd_free(old);
         }
         while (after && !after->allocation && after->owner == group &&
@@ -4021,7 +4046,6 @@ static void jbd_quarantine_accept(struct jbd_journal *journal,
             RB_REMOVE(jbd_quarantine_tree, index, old);
             LIST_REMOVE(old, node); jbd_free(old);
         }
-        if (RB_INSERT(jbd_quarantine_tree, index, q)) __builtin_trap();
         LIST_INSERT_HEAD(&group->quarantine, q, node);
     }
 }
@@ -4077,6 +4101,13 @@ int jbd_accept_edit_state_held(struct jbd_journal *journal, struct jbd_trans *op
 	unsigned credits = operation->reserved_logs + (running ? running->reserved_logs : 0);
 	uint32_t maxlen = jbd_get32(&journal->jbd_fs->sb, maxlen);
 	if (credits >= maxlen - journal->first) __builtin_trap();
+    if (operation->operation.retiring_inode) {
+        struct jbd_quarantine *q;
+        LIST_FOREACH(q, &operation->quarantine, node) {
+            int result = jbd_index_quarantine(journal, q);
+            if (result) return result;
+        }
+    }
     int publication = edit ? publish_inode_edit(running,edit) : jbd_publish_private(operation, running);
     if (publication) return publication;
     ext4_operation_publish_super(&operation->operation);
@@ -4484,30 +4515,20 @@ int jbd_trans_quarantine_range(struct ext4_fs *fs, ext4_fsblk_t first,
 {
     struct jbd_journal *journal = fs->jbd_journal;
     if (!journal || !count) return EOK;
-    JBD_STATE_SCOPE(journal);
-    /* 即时提交同样持有私有 undo 和尚未结束的 checkpoint；这些块不能
-     * 在原操作 abort 或旧版本回写之前进入新所有者的 unwritten 映射。 */
     struct jbd_trans *trans = ext4_current_trans(fs);
     if (!trans || count > UINT64_MAX - first) return EINVAL;
-    bool inode = kind == JBD_QUARANTINE_INODE;
-    struct jbd_quarantine_tree *index = &journal->quarantine_index[inode];
-    struct jbd_quarantine key = {.first = first};
-    struct jbd_quarantine *after = RB_NFIND(jbd_quarantine_tree, index, &key);
-    struct jbd_quarantine *before = after ? RB_PREV(jbd_quarantine_tree, index, after) :
-        RB_MAX(jbd_quarantine_tree, index);
-    /* Reuse is excluded while an interval is indexed. A second free that
-     * intersects it is therefore an actual double-free, not another owner. */
-    if ((after && after->first - first < count) ||
-        (before && first - before->first < before->count)) return EUCLEAN;
     struct jbd_quarantine *q = jbd_alloc(journal, sizeof(*q));
     if (!q) return ENOMEM;
-    q->first = first; q->count = count; q->inode = inode; q->owner = trans;
+    q->first = first; q->count = count; q->owner = trans;
+    q->inode = kind == JBD_QUARANTINE_INODE;
     q->file_data = kind == JBD_QUARANTINE_FILE_DATA;
-    if (RB_INSERT(jbd_quarantine_tree, index, q)) __builtin_trap();
+    q->pending = trans->operation.retiring_inode;
+    if (!q->pending) {
+        JBD_STATE_SCOPE(journal);
+        int result = jbd_index_quarantine(journal, q);
+        if (result) { jbd_free(q); return result; }
+    }
     LIST_INSERT_HEAD(&trans->quarantine, q, node);
-    uint64_t *total = inode ? &journal->quarantined_inodes : &journal->quarantined_blocks;
-    if (*total > UINT64_MAX - count) __builtin_trap();
-    *total += count;
     return EOK;
 }
 
@@ -4567,6 +4588,26 @@ int jbd_journal_find_reusable(struct ext4_fs *fs,const void *bitmap,
     JBD_STATE_READ_SCOPE(journal);
     return jbd_find_reusable_state_held(&journal->quarantine_index[inode],bitmap,
         base,bit,end,maximum,found,length,NULL);
+}
+
+int jbd_reserve_inode_in_group(struct ext4_fs *fs, const void *bitmap,
+    ext4_fsblk_t base, uint32_t end, uint32_t *found)
+{
+    /* The group writer stabilizes the bitmap. Scan the allocated prefix
+     * before borrowing journal state, then check quarantine and reserve
+     * against the same snapshot of the mount's free inode count. */
+    int result = ext4_bmap_bit_find_clr(bitmap, 0, end, found);
+    if (result) return result == ENOSPC ? ENOENT : result;
+    struct jbd_journal *journal = fs->jbd_journal;
+    if (!journal) return EOK;
+    JBD_STATE_SCOPE(journal);
+    if (journal->quarantined_inodes) {
+        uint32_t length;
+        result = jbd_find_reusable_state_held(&journal->quarantine_index[1],
+            bitmap, base, *found, end, 1, found, &length, NULL);
+        if (result) return result == ENOSPC ? ENOENT : result;
+    }
+    return ext4_fs_reserve_inodes(fs, 1);
 }
 
 static bool jbd_find_recycled_range(struct jbd_journal *journal, const void *bitmap,
