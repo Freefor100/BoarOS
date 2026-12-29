@@ -180,6 +180,21 @@ static void completion_reservation_prefix(void)
     destroy(&r);
 }
 
+/* Span two completion batches, then fall back to a descriptor operation.
+ * Submitting CLOSE on the ring itself must leave the ring usable. */
+static void mixed_completion_prefix(void)
+{
+    struct ring r=setup(32);
+    for (unsigned i=0;i<23;i++)
+        push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_NOP,.fd=-1,.user_data=i});
+    push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_CLOSE,.fd=r.fd,.user_data=23});
+    CHECK(enter(&r,24,24,IORING_ENTER_GETEVENTS)==24);
+    for (unsigned i=0;i<23;i++) expect(&r,i,0);
+    expect(&r,23,-EBADF);
+    CHECK(!op(&r,(struct io_uring_sqe){.opcode=IORING_OP_NOP,.fd=-1}));
+    destroy(&r);
+}
+
 static void regular_io(void)
 {
     int fd = open("uring-data", O_CREAT | O_TRUNC | O_RDWR, 0600);
@@ -210,6 +225,23 @@ static void interrupt_wait(int sig)
     (void)sig;
 }
 
+static void wait_until_sleep(pid_t child)
+{
+    char path[64],text[512];
+    snprintf(path,sizeof(path),"/proc/%ld/stat",(long)child);
+    for (;;) {
+        int fd=open(path,O_RDONLY);
+        CHECK(fd>=0);
+        ssize_t n=read(fd,text,sizeof(text)-1);
+        CHECK(n>0 && !close(fd));
+        text[n]=0;
+        char *p=strrchr(text,')');
+        CHECK(p && p[1]==' ' && p[2]!='Z');
+        if (p[2]=='S') return;
+        sched_yield();
+    }
+}
+
 /* Let the waiting processes observe the same tail. Only the parent consumes it. */
 enum wait_condition { COUNT_READY, TIMER_EXPIRED, SIGNAL_RECEIVED };
 static pid_t completion_waiter(struct ring *r, unsigned minimum, enum wait_condition condition)
@@ -230,25 +262,44 @@ static pid_t completion_waiter(struct ring *r, unsigned minimum, enum wait_condi
         }
         _exit(0);
     }
-    char path[64],text[512];
-    snprintf(path,sizeof(path),"/proc/%ld/stat",(long)child);
-    for (;;) {
-        int fd=open(path,O_RDONLY);
-        CHECK(fd>=0);
-        ssize_t n=read(fd,text,sizeof(text)-1);
-        CHECK(n>0 && !close(fd));
-        text[n]=0;
-        char *p=strrchr(text,')');
-        CHECK(p && p[1]==' ' && p[2]!='Z');
-        if (p[2]=='S') return child;
-        sched_yield();
-    }
+    wait_until_sleep(child);
+    return child;
 }
 
 static void joined_waiter(pid_t child)
 {
     int status;
     CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+static int shared_table_waiter(void *opaque)
+{
+    struct ring *r=opaque;
+    alarm(5);
+    CHECK(!enter(r,0,1,IORING_ENTER_GETEVENTS));
+    expect(r,42,POLLIN);
+    return 0;
+}
+
+static void replace_waited_descriptor(void)
+{
+    static _Alignas(16) unsigned char stack[65536];
+    struct ring r=setup(8);
+    int source=eventfd(0,EFD_NONBLOCK);
+    CHECK(source>=0);
+    push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_POLL_ADD,.fd=source,
+        .poll32_events=POLLIN,.user_data=42});
+    CHECK(enter(&r,1,0,0)==1);
+    pid_t child=clone(shared_table_waiter,stack+sizeof(stack),SIGCHLD|CLONE_FILES,&r);
+    CHECK(child>=0);
+    wait_until_sleep(child);
+    /* Replace the shared slot while the child waits on the original ring. */
+    CHECK(dup2(source,r.fd)==r.fd);
+    uint64_t count=1;
+    CHECK(write(r.fd,&count,sizeof(count))==sizeof(count));
+    joined_waiter(child);
+    CHECK(!close(source));
+    destroy(&r);
 }
 
 static void completion_thresholds(void)
@@ -1331,8 +1382,10 @@ int main(void)
     CHECK(syscall(SYS_io_uring_setup, 1, NULL) == -1 && errno == EFAULT);
     nop_and_overflow();
     completion_reservation_prefix();
+    mixed_completion_prefix();
     regular_io();
     completion_thresholds();
+    replace_waited_descriptor();
     resident_read_pair();
     adjacent_io();
     resident_read_vectors();

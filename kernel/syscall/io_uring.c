@@ -213,6 +213,7 @@ struct uring_submission;
 struct kernel_io_uring_call {
     struct kernel_files *files;
     struct kernel_open_file_description *file, *preparing_file;
+    struct kernel_io_uring *ring;
     struct uring_submission *batch;
     struct uring_fixed_buffers *preparing_buffers;
     struct kernel_io_uring *preparing_ring;
@@ -310,7 +311,15 @@ static void publish_locked(struct kernel_io_uring *ring, const struct uring_comp
 {
     size_t offset = sizeof(struct uring_shared) +
         (ring->cq_tail & (ring->cq_entries - 1U)) * ring->cqe_size;
-    memcpy(page_address(ring, 0, offset), cqe, ring->cqe_size);
+    /* Both layouts start at a 16-byte boundary and fit in one page. */
+    struct uring_completion *slot = page_address(ring, 0, offset);
+    slot->data = cqe->data;
+    slot->result = cqe->result;
+    slot->flags = cqe->flags;
+    if (ring->cqe_size == sizeof(*slot)) {
+        slot->extra[0] = cqe->extra[0];
+        slot->extra[1] = cqe->extra[1];
+    }
     ring->cq_tail++;
 }
 static void wake_queue(struct kernel_wait_queue *queue)
@@ -588,8 +597,8 @@ static __attribute__((noinline)) int setup_ring(struct kernel_io_uring_call *cal
     ring->sqe_pages = sqe_pages;
     ring->sq_array = array;
     ring->overflow_tail = &ring->overflow;
-    kernel_mutex_init(&ring->submit_lock, 4, (uintptr_t)ring);
     kernel_raw_lock_init(&ring->cq_lock, KERNEL_RAW_RANK_OBJECT);
+    kernel_mutex_init_shared(&ring->submit_lock, 4, (uintptr_t)ring, &ring->cq_lock);
     const struct kernel_credentials *credentials = kernel_credentials_current();
     if (!kernel_credentials_capable(credentials,KERNEL_CAP_IPC_LOCK)) {
         {
@@ -2762,7 +2771,7 @@ int kernel_io_uring_abort(struct kernel_task *task)
     call->preparing_fd = NULL;
     call->preparing_file = NULL;
     call->preparing_ring = NULL;
-    struct kernel_io_uring *ring = from_file(call->file);
+    struct kernel_io_uring *ring = call->ring;
     release_preparing_batch(ring,call->preparing_batch);
     call->preparing_batch=NULL;
     completion_unstage(ring, call);
@@ -2806,43 +2815,39 @@ static const struct uring_sqe *sqe_at(const struct kernel_io_uring *ring)
     return page_address(ring, ring->ring_pages, index * ring->sqe_size);
 }
 
-/* Plain NOPs have no file, observer, or deferred operation. Commit a short
- * batch with one acquisition of the completion lock and no heap requests. */
-static unsigned submit_nops(struct kernel_io_uring *ring, unsigned count, unsigned *ready)
+/* The submission mutex serializes producers. Its metadata guard also
+ * protects the completion ring, so a bounded immediate prefix can publish
+ * under the same acquisition. Drop the raw guard at least every 16 entries. */
+static unsigned submit_nops(struct kernel_io_uring *ring, unsigned count, unsigned *ready,
+    struct kernel_raw_guard *guard)
 {
     unsigned completed = 0;
     if (ring->restrictions.operations_restricted) return 0;
-    while (completed < count) {
-        const struct uring_sqe *user = sqe_at(ring);
-        if (!user || __atomic_load_n(&user->opcode,__ATOMIC_RELAXED) != URING_OP_NOP) break;
-        unsigned old = completed;
-        {
-            KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
-            if (ring->overflow || ring->drain) return completed;
-            unsigned space = ring->cq_entries - cq_ready(ring) - ring->cq_reserved;
-            if (space > count - completed) space = count - completed;
-            if (space > 16) space = 16;
-            for (unsigned i = 0; i < space; i++) {
-                if (i) user = sqe_at(ring);
-                if (!user) break;
-                if (__atomic_load_n(&user->opcode, __ATOMIC_RELAXED) != URING_OP_NOP ||
-                    __atomic_load_n(&user->flags, __ATOMIC_RELAXED) ||
-                    __atomic_load_n(&user->op_flags, __ATOMIC_RELAXED) ||
-                    __atomic_load_n(&user->ioprio, __ATOMIC_RELAXED) ||
-                    __atomic_load_n(&user->buffer, __ATOMIC_RELAXED) ||
-                    __atomic_load_n(&user->personality, __ATOMIC_RELAXED) ||
-                    __atomic_load_n(&user->file_index, __ATOMIC_RELAXED)) break;
-                struct uring_completion cqe = {.data = __atomic_load_n(&user->data, __ATOMIC_RELAXED)};
-                publish_locked(ring,&cqe);
-                ring->sq_head++;
-                completed++;
-            }
-            if (completed != old) {
-                __atomic_store_n(&ring->shared->cq_tail, ring->cq_tail, __ATOMIC_RELEASE);
-                *ready = cq_ready(ring);
-            }
+    while (completed < count && !ring->overflow && !ring->drain) {
+        unsigned space = ring->cq_entries - cq_ready(ring) - ring->cq_reserved;
+        if (space > count - completed) space = count - completed;
+        if (space > 16) space = 16;
+        unsigned i = 0;
+        for (; i < space; i++) {
+            const struct uring_sqe *user = sqe_at(ring);
+            if (!user || __atomic_load_n(&user->opcode, __ATOMIC_RELAXED) != URING_OP_NOP ||
+                __atomic_load_n(&user->flags, __ATOMIC_RELAXED) ||
+                __atomic_load_n(&user->op_flags, __ATOMIC_RELAXED) ||
+                __atomic_load_n(&user->ioprio, __ATOMIC_RELAXED) ||
+                __atomic_load_n(&user->buffer, __ATOMIC_RELAXED) ||
+                __atomic_load_n(&user->personality, __ATOMIC_RELAXED) ||
+                __atomic_load_n(&user->file_index, __ATOMIC_RELAXED)) break;
+            struct uring_completion cqe = {.data = __atomic_load_n(&user->data, __ATOMIC_RELAXED)};
+            publish_locked(ring,&cqe);
+            ring->sq_head++;
         }
-        if (completed == old) break;
+        if (!i) break;
+        completed += i;
+        __atomic_store_n(&ring->shared->cq_tail, ring->cq_tail, __ATOMIC_RELEASE);
+        *ready = cq_ready(ring);
+        if (i < space || completed == count) break;
+        kernel_raw_lock_release(guard);
+        kernel_raw_lock_acquire(&ring->cq_lock,guard);
     }
     return completed;
 }
@@ -2884,28 +2889,38 @@ static bool capture_ready_readv(struct kernel_mm *mm,const struct uring_sqe *sqe
 #endif
 
 static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
-    struct kernel_mm *mm, unsigned requested, unsigned *ready)
+    struct kernel_mm *mm, unsigned requested, unsigned *ready, struct kernel_io_uring_call *call)
 {
     struct uring_submission inline_batch[1];
     struct uring_submission *batch = inline_batch;
-    struct kernel_io_uring_call *call = kernel_task_current()->io_uring_call;
     unsigned fast = 0, submitted = 0;
     int resource_error = 0;
     {
         KERNEL_LOCK_SCOPE(submission);
+        struct kernel_raw_guard metadata = {0};
+#if BOAROS_COST_DIAGNOSTICS
         kernel_mutex_lock(&ring->submit_lock, &submission);
+        kernel_raw_lock_acquire(&ring->cq_lock, &metadata);
+#else
+        kernel_mutex_lock_metadata(&ring->submit_lock, &submission, &metadata);
+#endif
         uint32_t pending = __atomic_load_n(&ring->shared->sq_tail, __ATOMIC_ACQUIRE) - ring->sq_head;
         if (pending > ring->sq_entries) pending = ring->sq_entries;
         if (pending > requested) pending = requested;
-        fast = submit_nops(ring,pending,ready);
+        fast = submit_nops(ring,pending,ready,&metadata);
         pending -= fast;
         if (pending) *ready = 0;
         if (fast && !pending) {
             __atomic_store_n(&ring->shared->sq_head, ring->sq_head, __ATOMIC_RELEASE);
-            kernel_lock_release(&submission);
+#if !BOAROS_COST_DIAGNOSTICS
+            (void)kernel_mutex_try_release_metadata(&submission, &metadata);
+#endif
+            kernel_raw_lock_release(&metadata);
+            kernel_lock_scope_release(&submission);
             notify_batch(ring, 1, false, true);
             return (int)fast;
         }
+        kernel_raw_lock_release(&metadata);
         bool wide = ring->sqe_size == 128;
         if (pending && (wide || pending > sizeof(inline_batch) / sizeof(inline_batch[0])) &&
             kernel_heap_allocate(ring->heap, pending * (sizeof(*batch) + (wide ? 64 : 0)),
@@ -3626,7 +3641,7 @@ static __attribute__((noinline)) int ring_enter(struct kernel_io_uring *ring, st
     drain_operands(ring,files);
     if ((flags & URING_GETEVENTS) || !(ring->flags & URING_DEFER_TASKRUN)) flush_overflow(ring);
     if (requested) {
-        count = submit(ring, files, mm, requested, &ready);
+        count = submit(ring, files, mm, requested, &ready, caller->io_uring_call);
         if (count != (int)requested) return count;
     }
     if ((flags & URING_GETEVENTS) &&
@@ -3642,22 +3657,48 @@ enum kernel_syscall_status syscall_handle_io_uring(struct kernel_task *caller,
 {
     struct kernel_files *files;
     struct kernel_mm *mm;
-    if (kernel_task_mm_borrow_mutable(caller, &mm) || kernel_task_files_borrow(caller, &files))
-        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     const uint64_t *args = request->arguments;
+    bool enter = request->number == URING_ENTER;
+    /* Enter may install descriptors through e.g. OPENAT and ACCEPT. */
+    const struct kernel_fs_context *fs;
+#if BOAROS_MAX_CPUS > 1
+    if (!caller->arch.user_mode) {
+        if (kernel_task_mm_borrow_mutable(caller, &mm) || kernel_task_files_borrow(caller, &files))
+            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    } else
+#endif
+    if (kernel_task_file_path_borrow(caller, &files, &fs, &mm, true))
+        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     struct kernel_io_uring_call call = {.files=files};
     caller->io_uring_call = &call;
     int result;
     if (request->number == URING_SETUP) result = setup_ring(&call, mm, (unsigned)args[0], args[1]);
     else {
-        result = pin_file(files, (unsigned)args[0], &call.file);
+        unsigned fd = (unsigned)args[0];
+        struct kernel_open_file_description *file;
+        /* An unshared table pins its ring for this entire syscall. CLOSE
+         * submissions cannot remove a ring and workers install only in free
+         * slots. A shared table needs a separate reference across waits. */
+        if (enter && caller->arch.user_mode &&
+            __atomic_load_n(&files->record->references, __ATOMIC_ACQUIRE) == 1) {
+            file = fd < files->record->statistics.capacity ? files->record->slots[fd].description : NULL;
+            result = file ? 0 : -KERNEL_EBADF;
+        } else {
+            result = pin_file(files, fd, &call.file);
+            file = call.file;
+        }
         if (!result) {
-            struct kernel_io_uring *ring = from_file(call.file);
-            result = !ring ? -KERNEL_EOPNOTSUPP : request->number == URING_ENTER ?
-                ring_enter(ring, caller, files, mm, args) : ring_register(ring, files, mm, args);
+            call.ring = from_file(file);
+            result = !call.ring ? -KERNEL_EOPNOTSUPP : enter ?
+                ring_enter(call.ring, caller, files, mm, args) : ring_register(call.ring, files, mm, args);
         }
     }
-    if (kernel_io_uring_abort(caller) && result >= 0) result = -KERNEL_EIO;
+    if (enter) {
+        /* submit() has either completed or transferred every captured
+         * request. Task teardown still aborts an interrupted submission. */
+        if (put_file(files, &call.file) && result >= 0) result = -KERNEL_EIO;
+        caller->io_uring_call = NULL;
+    } else if (kernel_io_uring_abort(caller) && result >= 0) result = -KERNEL_EIO;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     decoded->value = result;
     return KERNEL_SYSCALL_STATUS_OK;
