@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <kernel/hugetlb.h>
+#include <kernel/memory_cgroup.h>
 #include "../../kernel/sched/futex_internal.h"
 #include <kernel/heap.h>
 #include <kernel/sync.h>
@@ -150,6 +151,35 @@ static void check_subpool(struct kernel_hstate *h)
     assert(snapshot(h).reserved==0 && snapshot(h).free==3);
 }
 
+static unsigned returned;
+static struct kernel_cgroup *const charge=(void *)&returned;
+void kernel_cgroup_memory_release(struct kernel_cgroup *owner,uint64_t pages,enum kernel_memory_class type)
+{
+    assert(owner==charge && pages==1 && type==CG_MEM_ANON);
+    returned++;
+}
+
+static void check_compaction_charge(void)
+{
+    uint64_t held[2049],to;
+    unsigned count=(1U<<order)+1,low=0,high=0;
+    /* Span at least two native pageblocks at either base-page size. */
+    for(unsigned i=0;i<count;i++) {
+        assert(!physical_page_allocate(&allocator,&held[i]));
+        if(held[i]<held[low])low=i;
+        if(held[i]>held[high])high=i;
+    }
+    assert(!physical_page_release(&allocator,held[low]));
+    physical_page_set_cgroup_owner(&allocator,held[high],charge,CG_MEM_ANON);
+    struct physical_page_compaction scan;
+    physical_page_compaction_begin(&allocator,&scan,order);
+    assert(physical_page_compaction_target(&allocator,&scan,held[high],&to));
+    assert(to/huge_size<held[high]/huge_size);
+    assert(physical_page_charge_owner(&allocator,to)==charge);
+    for(unsigned i=0;i<count;i++)if(i!=low)assert(!physical_page_release(&allocator,held[i]));
+    assert(!returned && !physical_page_release(&allocator,to) && returned==1);
+}
+
 int main(void)
 {
     mm_test_attach(0);order=BOAROS_PAGE_SHIFT==12?9:11;huge_size=(size_t)BOAROS_PAGE_SIZE<<order;
@@ -161,6 +191,8 @@ int main(void)
     assert(!physical_page_allocator_finalize(&allocator));
     assert(!kernel_heap_init(&heap,&allocator,page_address));
     uint64_t baseline=physical_page_available(&allocator);
+    check_compaction_charge();
+    assert(physical_page_available(&allocator)==baseline && !physical_page_allocator_audit(&allocator));
     struct kernel_hstate *h=NULL,*borrow=NULL;
     assert(kernel_hstate_get(&allocator,&borrow)==KERNEL_HUGETLB_NOT_FOUND && !borrow);
     assert(!kernel_hstate_create(&heap,&allocator,order,&h));

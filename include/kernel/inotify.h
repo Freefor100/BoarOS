@@ -4,6 +4,14 @@
 
 struct kernel_fs_context;
 struct kernel_open_file_description;
+enum kernel_inotify_limit {
+    KERNEL_INOTIFY_MAX_INSTANCES,
+    KERNEL_INOTIFY_MAX_WATCHES,
+    KERNEL_INOTIFY_MAX_EVENTS,
+    KERNEL_INOTIFY_LIMIT_COUNT
+};
+unsigned kernel_inotify_limit_get(enum kernel_inotify_limit);
+void kernel_inotify_limit_set(enum kernel_inotify_limit, unsigned);
 int kernel_inotify_fdinfo(const struct kernel_open_file_description *, struct kernel_heap *,
                          char **buffer, size_t *length);
 enum kernel_files_status kernel_files_inotify(struct kernel_files *,

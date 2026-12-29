@@ -4,6 +4,7 @@
 #include <kernel/uaccess.h>
 #include <kernel/errno.h>
 #include <kernel/namespace.h>
+#include "../../kernel/syscall/private.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -58,5 +59,18 @@ int main(void)
     int64_t result=-1;
     assert(!kernel_clone3_current(NULL,&task,&req,&result));
     assert(result==45 && copies==1 && creates==1);
+    struct kernel_syscall_result decoded={0};
+    struct kernel_syscall_request legacy={.number=220,.arguments={0x8000|17}};
+    syscall_decode_clone(&legacy,&decoded);
+    assert(decoded.action==KERNEL_SYSCALL_ACTION_CLONE);
+    legacy.arguments[0]=0x10000|0x800|0x100|17;
+    syscall_decode_clone(&legacy,&decoded);
+    assert(decoded.action==KERNEL_SYSCALL_ACTION_CLONE);
+    args[4]=17;
+    args[0]=0x8000;
+    assert(!kernel_clone3_current(NULL,&task,&req,&result) && result==-KERNEL_EINVAL);
+    args[0]=0x10000|0x800|0x100;
+    assert(!kernel_clone3_current(NULL,&task,&req,&result) && result==-KERNEL_EINVAL);
+    assert(creates==1);
     puts("clone3 import preserved one immutable array and argument snapshot");
 }

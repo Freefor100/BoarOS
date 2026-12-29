@@ -38,7 +38,7 @@ int kernel_wait_backend_signal(struct kernel_task *t){(void)t;return 0;}
 enum kernel_time_status kernel_time_deadline_from_realtime(uint64_t ns,uint64_t *deadline)
 {*deadline=ns;return 0;}
 enum kernel_uaccess_status kernel_copy_to_user(struct kernel_mm *mm,uint64_t to,const void *from,size_t size,size_t *copied)
-{(void)mm;(void)to;(void)from;(void)size;(void)copied;abort();}
+{(void)mm;assert(!cpu.raw_locks);memcpy((void *)(uintptr_t)to,from,size);*copied=size;return 0;}
 static void *allocate(size_t size)
 {void *p=calloc(1,size);assert(p);__atomic_fetch_add(&allocations,1,__ATOMIC_RELAXED);return p;}
 enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h,size_t size,void **out)
@@ -47,26 +47,33 @@ enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h,size_t size,v
     *out=allocate(size);
     return KERNEL_HEAP_STATUS_OK;
 }
+static int fail_block;
+enum kernel_heap_status kernel_heap_allocate_nosleep(struct kernel_heap *h,size_t size,void **out)
+{
+    assert(!cpu.raw_locks);
+    return fail_block ? KERNEL_HEAP_STATUS_EMPTY : kernel_heap_allocate(h,size,out);
+}
 static struct inotify_group *new_group(void)
 {
     struct inotify_group *g=allocate(sizeof(*g));g->heap=&heap;g->references=1;g->account=&account;
-    account.inotify_groups++;account.references++;
+    g->limit=kernel_inotify_limit_get(KERNEL_INOTIFY_MAX_EVENTS);
+    assert(!reserve_instance(&account));account.references++;
     kernel_wait_queue_init(&g->queue);kernel_wait_queue_init(&g->async_events);return g;
 }
 static int new_mark(struct inotify_group *g,struct kernel_vfs_instance *instance,uint64_t inode,unsigned mask)
 {
     struct inotify_mark *m=allocate(sizeof(*m));memset(m,0xa5,sizeof(*m));m->heap=&heap;
-    unsigned char *ring=g->ring ? NULL : allocate(IN_RING_SIZE);
-    if (ring) memset(ring,0xa5,IN_RING_SIZE);
+    struct event_block *first=g->first ? NULL : allocate(sizeof(*first));
+    if (first) memset(first,0xa5,sizeof(*first));
     KERNEL_RAW_SCOPE(guard,&notify_lock);
-    if (!g->ring) {
-        unsigned char *none=NULL;
+    if (!g->first) {
+        struct event_block *none=NULL;
         unsigned previous=g->next_wd;
         assert(watch_install(g,instance,inode,mask,m,&none)==-KERNEL_ENOMEM);
         assert(!g->marks && !g->mark_count && g->next_wd==previous);
     }
-    int wd=watch_install(g,instance,inode,mask,m,&ring);
-    assert(!ring);
+    int wd=watch_install(g,instance,inode,mask,m,&first);
+    assert(!first);
     assert(wd>0);
     return wd;
 }
@@ -93,6 +100,7 @@ static void accepted_events(void)
     emit(&instance,11,VFS_NOTIFY_ACCESS,0,NULL,0);assert(async_count==1&&poll_count==1);
     emit(&instance,11,VFS_NOTIFY_MODIFY,0,NULL,0);assert(async_count==2&&poll_count==2);
     for(unsigned cookie=1;!g->overflow;cookie++)emit(&instance,11,VFS_NOTIFY_MODIFY,cookie,NULL,0);
+    assert(g->queued==16385 && g->used==16385*sizeof(struct notify_event));
     unsigned count=async_count;
     emit(&instance,11,VFS_NOTIFY_ACCESS,0,NULL,0);assert(async_count==count);
     assert(!kernel_wait_node_remove_sync(&node)&&!kernel_wait_node_remove_sync(&poll));release_group(g);
@@ -105,6 +113,47 @@ static void accepted_events(void)
     assert(async_count==count+2&&poll_count==polls+1&&!g->marks&&!instance.notify_marks);
     assert(!kernel_wait_node_remove_sync(&node)&&!kernel_wait_node_remove_sync(&poll));release_group(g);
     assert(!allocations&&account.references==1&&!account.inotify_groups);
+}
+static void limits_and_dequeue(void)
+{
+    struct kernel_vfs_instance instance={0};
+    kernel_inotify_limit_set(KERNEL_INOTIFY_MAX_EVENTS,300);
+    struct inotify_group *g=new_group();
+    kernel_inotify_limit_set(KERNEL_INOTIFY_MAX_EVENTS,0);
+    kernel_inotify_limit_set(KERNEL_INOTIFY_MAX_INSTANCES,1);
+    assert(reserve_instance(&account)==-KERNEL_EMFILE && account.inotify_groups==1);
+    int wd=new_mark(g,&instance,11,VFS_NOTIFY_ACCESS);
+    kernel_inotify_limit_set(KERNEL_INOTIFY_MAX_WATCHES,0);
+    {
+        KERNEL_RAW_SCOPE(guard,&notify_lock);
+        assert(watch_install(g,&instance,11,VFS_NOTIFY_ACCESS,NULL,NULL)==wd);
+        assert(watch_install(g,&instance,12,VFS_NOTIFY_ACCESS,NULL,NULL)==-KERNEL_ENOSPC);
+    }
+    kernel_inotify_limit_set(KERNEL_INOTIFY_MAX_WATCHES,65536);
+    for (unsigned i=0;i<302;i++) emit(&instance,11,VFS_NOTIFY_ACCESS,i,"file",0);
+    assert(g->queued==301 && g->used==300*32+16 && g->overflow);
+    struct {struct notify_event event;char name[16];} entries[301];
+    struct kernel_uaccess_iovec iov={.base=(uintptr_t)entries,.length=sizeof(entries)};
+    struct kernel_uaccess_iov_cursor cursor={&iov,1,0,0};
+    assert(read_events(g,NULL,&cursor,31,IN_NONBLOCK)==-KERNEL_EINVAL && g->queued==301);
+    assert(read_events(g,NULL,&cursor,sizeof(entries),IN_NONBLOCK)==300*32+16);
+    for(unsigned i=0;i<300;i++)
+        assert(entries[i].event.cookie==i && entries[i].event.len==16 && !strcmp(entries[i].name,"file"));
+    assert(entries[300].event.mask==IN_Q_OVERFLOW && entries[300].event.wd==-1);
+    assert(!g->used && !g->queued && !g->overflow && g->first==g->tail);
+    fail_block=1;
+    for(unsigned i=0;i<300;i++) emit(&instance,11,VFS_NOTIFY_ACCESS,i,NULL,0);
+    assert(g->overflow && g->first==g->tail && g->used==sizeof(g->first->data));
+    fail_block=0;
+    release_group(g);
+    g=new_group();
+    kernel_inotify_limit_set(KERNEL_INOTIFY_MAX_INSTANCES,128);
+    new_mark(g,&instance,11,VFS_NOTIFY_ACCESS);
+    emit(&instance,11,VFS_NOTIFY_ACCESS,0,NULL,0);
+    assert(g->overflow && g->queued==1);
+    release_group(g);
+    kernel_inotify_limit_set(KERNEL_INOTIFY_MAX_EVENTS,16384);
+    assert(!allocations&&!instance.notify_marks&&!account.inotify_marks);
 }
 struct close_args {struct inotify_group *b,*c;struct kernel_wait_node *bn,*cn;};
 static void *close_successors(void *p)
@@ -208,6 +257,6 @@ static void fdinfo_rows(void)
 }
 int main(void)
 {
-    kernel_wait_domain_init();accepted_events();concurrent_retirement();colliding_descriptors();fdinfo_rows();
+    kernel_wait_domain_init();accepted_events();limits_and_dequeue();concurrent_retirement();colliding_descriptors();fdinfo_rows();
     puts("PASS inotify: event cadence, poll dedup, descriptor retirement and fdinfo");
 }

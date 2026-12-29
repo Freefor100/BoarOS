@@ -125,12 +125,13 @@ void abi_main(void *sp)
     CHECK(mounted>0);
     file=SC4(56,-100,"/watched/mnt/a",2,0);
     CHECK(file>=0);
-    for (unsigned i=0;i<2100;i++) {
+    enum { default_max_events=16384 };
+    for (unsigned i=0;i<default_max_events/2+1;i++) {
         CHECK(SC2(52,file,(i&1)?0640:0600)==0);
         CHECK(SC4(68,file,"z",1,0)==1);
     }
     CHECK(SC1(57,file)==0);
-    unsigned overflow=0;
+    unsigned overflow=0,ordinary=0;
     long count;
     while ((count=SC3(63,fd,buf,sizeof(buf)))>0) {
         for (unsigned at=0;at<(unsigned)count;) {
@@ -138,11 +139,14 @@ void abi_main(void *sp)
             CHECK((unsigned)count-at>=sizeof(*record) &&
                   record->len<=(unsigned)count-at-sizeof(*record));
             if (record->mask==OVERFLOW) {CHECK(record->wd==-1 && !record->len);overflow++;}
-            else CHECK(record->wd==mounted && (record->mask==MODIFY || record->mask==ATTRIB));
+            else {
+                CHECK(!overflow && record->wd==mounted && (record->mask==MODIFY || record->mask==ATTRIB));
+                ordinary++;
+            }
             at+=sizeof(*record)+record->len;
         }
     }
-    CHECK(count==-11 && overflow==1 && SC2(39,"/watched/mnt",0)==0);
+    CHECK(count==-11 && ordinary==default_max_events && overflow==1 && SC2(39,"/watched/mnt",0)==0);
     next(fd,mounted,UNMOUNT,0);next(fd,mounted,IGNORED,0);CHECK(used==pos);
     CHECK(SC2(28,fd,mounted)==-22);
     CHECK(SC1(57,fd)==0);

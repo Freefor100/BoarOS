@@ -360,6 +360,9 @@ void kernel_mm_long_pin_release(struct kernel_mm_long_pin *);
 void kernel_mm_pagemap_hold(const struct kernel_mm *, struct kernel_mm_pagemap *);
 void kernel_mm_pagemap_put(struct kernel_mm_pagemap *);
 int kernel_mm_pagemap_live(const struct kernel_mm_pagemap *);
+struct physical_page_compaction;
+uint64_t kernel_mm_compact_private(struct kernel_mm_pagemap *, struct physical_page_compaction *);
+void kernel_memory_compact(struct physical_page_allocator *);
 int kernel_mm_pagemap_read(const struct kernel_mm_pagemap *, uint64_t first_page,
     unsigned, int show_pfn, uint64_t *, unsigned *);
 

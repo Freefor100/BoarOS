@@ -95,6 +95,7 @@
 #define LINUX_CLONE_SIGHAND UINT64_C(0x800)
 #define LINUX_CLONE_CLEAR_SIGHAND UINT64_C(0x100000000)
 #define LINUX_CLONE_VFORK UINT64_C(0x4000)
+#define LINUX_CLONE_PARENT UINT64_C(0x8000)
 #define LINUX_CLONE_SYSVSEM UINT64_C(0x40000)
 #define LINUX_CLONE_THREAD UINT64_C(0x10000)
 #define LINUX_CLONE_SETTLS UINT64_C(0x80000)
@@ -529,6 +530,15 @@ static void child_append_locked(struct kernel_task *parent,
         parent->last_child->next_sibling = child;
     }
     parent->last_child = child;
+}
+
+static void clone_sibling_locked(struct kernel_task *leader, struct kernel_task *child)
+{
+    /* The caller supplies session and process group. Its parent owns wait and exit notification. */
+    process_identity_inherit_groups_locked(child, leader);
+    child->exit_signal = leader->exit_signal;
+    child_creator_change_locked(child, leader->child_creator);
+    child_append_locked(leader->parent, child);
 }
 
 static void child_remove_locked(struct kernel_task *parent,
@@ -1173,7 +1183,7 @@ enum kernel_scheduler_status arch_process_clone_current(
     child->group_leader = child;
     child->group_members = 1U;
     child->fork_no_exec = 1U;
-    child->exit_signal = (uint8_t)(flags & UINT64_C(0xff));
+    child->exit_signal = thread_clone ? 0 : (uint8_t)(flags & UINT64_C(0xff));
     process_group_initialize(child);
     child->publish_completion = 0U;
     child->vfork_child = vfork;
@@ -1279,6 +1289,10 @@ enum kernel_scheduler_status arch_process_clone_current(
         rejected = kernel_reboot_requested_locked() || parent->retirement || parent->terminate_requested ||
                    leader->group_exiting || leader->group_execing;
         if (rejected) { rejected = -KERNEL_EAGAIN; break; }
+        if ((flags & LINUX_CLONE_PARENT) && (leader->signal_unkillable || !leader->parent)) {
+            rejected = -KERNEL_EINVAL;
+            break;
+        }
         /* Namespace shutdown is a recoverable clone rejection, before ptrace,
          * cgroup, pidfd, child links or any published identity is changed. */
         rejected = process_identity_admit_locked(child);
@@ -1339,9 +1353,11 @@ enum kernel_scheduler_status arch_process_clone_current(
 #if BOAROS_USER_SMP
             if (kernel_signal_has_pending(child)) scheduler_signal_request_locked(child);
 #endif
+        } else if (flags & LINUX_CLONE_PARENT) {
+            clone_sibling_locked(leader, child);
         } else {
             child_creator_change_locked(child, process_identity(parent, KERNEL_PID_TID));
-            child_append_locked(parent->group_leader, child);
+            child_append_locked(leader, child);
         }
         if (vfork) {
             parent->vfork_waiting = 1;

@@ -226,6 +226,7 @@
   /* 无标准 C 库包装，直接经 syscall(2) 提交 */
   long ret = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0U, &prog);
   ```
+- **安装过滤器的检查顺序**。`prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0)` 也使用这条路径。内核先读取描述程序的 `struct sock_fprog`，地址不可读时返回 `EFAULT`，指令数为零或超过 4,096 时返回 `EINVAL`。随后检查调用者是否已经通过 `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` 禁止执行新程序时提升权限，或持有 `CAP_SYS_ADMIN` 管理能力。两者都不满足时返回 `EACCES`。只有通过检查后，内核才会读取并验证 `prog.filter` 指向的指令。
 - **支持与不支持范围**：
   - `SECCOMP_SET_MODE_STRICT(0)`：仅允许 `read(63)`、`write(64)`、`exit(93)`、`rt_sigreturn(139)`，其余触发 `SIGKILL`。
   - `SECCOMP_SET_MODE_FILTER(1)`：安装 cBPF 程序（单条 `1..4096` 指令、总路径 `<= 32768`）；`flags` 支持 `TSYNC(1)`、`NEW_LISTENER(8)`、`TSYNC_ESRCH(16)`、`WAIT_KILLABLE_RECV(32)`（**不支持 `FILTER_FLAG_LOG(2)` 与 `SPEC_ALLOW(4)`，返 `-EINVAL`**）。动作支持 `KILL_PROCESS`/`KILL_THREAD`/`TRAP`/`ERRNO(<=4095)`/`USER_NOTIF`（配套 `NOTIF_RECV/SEND/ID_VALID/ADDFD` ioctl）/`TRACE`/`ALLOW`（**不支持 `RET_LOG` 与 `BPF_RET|X`，加载返 `-EOPNOTSUPP`**）。

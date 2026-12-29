@@ -323,6 +323,46 @@ static void reaper_selection(void)
     scheduler.identities.child_reaper = NULL;
 }
 
+static void sibling_identity(void)
+{
+    uint64_t bits[1];
+    struct kernel_pid_allocator numbers={0};
+    struct kernel_pid ids[3]={0};
+    struct kernel_task tasks[3]={0};
+    assert(!kernel_pid_allocator_init(&numbers,bits,64));
+    scheduler.identities=(struct kernel_pid_registry){0};
+    assert(!kernel_pid_registry_init(&scheduler.identities,&numbers,NULL));
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    for(unsigned i=0;i<3;i++) {
+        kernel_pid_t n=i+1;
+        assert(!kernel_pid_reserve_numbers(&scheduler.identities,&ids[i],sizeof(ids[i]),&n,1));
+        tasks[i].group_leader=&tasks[i];
+        kernel_pid_attach(&tasks[i].identities[KERNEL_PID_TID],&ids[i],KERNEL_PID_TID,&tasks[i]);
+        kernel_pid_attach(&tasks[i].identities[KERNEL_PID_TGID],&ids[i],KERNEL_PID_TGID,&tasks[i]);
+        if (i==1) {
+            child_append_locked(&tasks[0],&tasks[1]);
+            child_creator_change_locked(&tasks[1],&ids[0]);
+            tasks[1].exit_signal=17;
+            process_identity_inherit_groups_locked(&tasks[1],NULL); /* own session */
+        }
+        if (i==2) clone_sibling_locked(&tasks[1],&tasks[2]);
+        process_identity_commit_locked(&tasks[i]);
+        kernel_pid_put(&ids[i]);
+    }
+    assert(tasks[0].last_child==&tasks[2] && tasks[1].next_sibling==&tasks[2]);
+    assert(tasks[2].visible_ppid==1 && tasks[2].child_creator==&ids[0] && tasks[2].exit_signal==17);
+    assert(process_identity(&tasks[2],KERNEL_PID_PGID)==&ids[1]);
+    assert(process_identity(&tasks[2],KERNEL_PID_SID)==&ids[1]);
+    child_remove_locked(&tasks[0],&tasks[2]);
+    child_remove_locked(&tasks[0],&tasks[1]);
+    for(unsigned i=0;i<3;i++) process_identity_release_locked(&tasks[i]);
+    unsigned count=0;
+    while(kernel_pid_take_retired(&scheduler.identities)) count++;
+    assert(count==3);
+    kernel_pid_registry_put(&scheduler.identities);
+    scheduler.identities=(struct kernel_pid_registry){0};
+}
+
 static void wait_view_selection(void)
 {
     uint64_t root_bits[1],nested_bits[1];
@@ -400,6 +440,7 @@ int main(void)
     kernel_raw_lock_init(&kernel_wait_domain, KERNEL_RAW_RANK_SCHEDULER);
     orphan_classification();
     reaper_selection();
+    sibling_identity();
     wait_view_selection();
     exact_child_selection();
     blocking_child_selection();

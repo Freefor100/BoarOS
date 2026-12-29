@@ -52,7 +52,7 @@ flowchart LR
   - 若当前池总量未超出目标值（`total <= target`）或空闲页尚未超过预留需求（`free < reserved`），`recycle()` 返回 `1`，物理页分配器维持其块头引用数为 1 而不拆回伙伴系统，大页块直接回流至 `free_head`；
   - 若管理员已调小容量目标，使得该块成为可退回的超额页，`recycle()` 将其从哈希表移除、把元数据描述符挂入 `retired` 延迟释放链表（在锁外由 `reap()` 归还内核堆），并返回 `0` 让伙伴分配器正常回收合并。
 - **容量控制与可观测性**：
-  - 用户通过写入 `/proc/sys/vm/nr_hugepages` 调用 `kernel_hstate_resize()` 调整持久容量目标 `target`（默认初始为 `0`）。扩容按可分配的连续物理页尽力增长并即时反映部分进展；缩容仅立即释放未预留的空闲块，仍在使用中的超额块（`surplus = total - min(total, target)`）会在后续释放时自动退出大页池。
+  - 管理员向 `/proc/sys/vm/nr_hugepages` 写入希望保留的大页数量，初始值为 `0`。扩容时，如果空闲基页足够而分配器找不到连续块，内核会先做一次[内存规整](physical-pages.md#32-规整碎片腾出连续物理内存)再重试。一次扩容最多触发一次规整。读回该文件可以查看实际达到的容量。缩容时，内核先释放未预留的空闲块，其余超额块在使用者释放后退出大页池。
   - `kernel_hstate_snapshot()` 向 `/proc/meminfo` 输出大页总量（`HugePages_Total`）、空闲数（`HugePages_Free`）、预留数（`HugePages_Rsvd`）、超额数（`HugePages_Surp`）与单页尺寸（`Hugepagesize`）。
 
 ---
@@ -75,7 +75,15 @@ flowchart LR
    - 通过安全的借用游标（`mapping_borrow` / `mapping_put`，对并发摘除节点沿 `retired_next` 续链）遍历所有同 `lineage` 的 `CHILD` 映射登记，在无锁状态下回调每个子 MM 的 `revoke` 钩子：撤除子进程对应大页 PTE、排空用户固定借用、完成跨核 TLB 同步，并将子映射该槽标为 `SLOT_REVOKED`（此后子进程再次访问即触发 `SIGBUS`）；
    - 所有子引用退出后，原物理大页的引用计数回落至 1，父进程重新获取 MM 锁、校验 `cookie` 后直接**原地升级**恢复写权限，无需额外物理页即可保住预留承诺。
 
-### 4.2 两阶段 `MADV_DONTNEED` 语义
+### 4.2 固定地址替换与预读
+
+设大页池仅剩三页，一个进程已为三页私有匿名映射取得全部额度。进程调用 `mmap(addr, 2 * huge_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_FIXED, -1, 0)`，希望从原来的起始地址重新建立两页可读写的私有匿名映射。`huge_size` 表示该架构的一张原生大页的大小，`MAP_FIXED` 要求替换指定范围。第三页仍属于原映射，前两页则需要获得新的内容。
+
+如果先预留新映射所需的两页，内核就会把同一段地址的需求计算两次。BoarOS 在持有地址空间写锁期间先撤销重叠部分，归还旧映射在该范围内的预留额度，再为新映射申请额度。只有引用已经全部归还的物理页才能重新分配。进程使用 `MAP_FIXED_NOREPLACE` 时，只要范围有重叠，内核就拒绝请求并保留原映射。
+
+`madvise(addr, length, MADV_WILLNEED)` 告知内核应用即将访问指定范围。原生大页不从交换区或磁盘文件预读，因此这条建议成功返回，原有预留额度留待真正访问时使用。
+
+### 4.3 两阶段 `MADV_DONTNEED` 语义
 
 对于私有大页，`madvise(MADV_DONTNEED)` 既要撤销当前页表项，又要恢复该槽原本享有的预留配额，使进程后续重访该地址时依然能分配到空白零页：
 
@@ -114,6 +122,7 @@ flowchart LR
 ### 定向验证入口
 
 - **宿主大页池、预留配额与双基页模型**：`make test-hugetlb-host`、`make test-mm-huge-host`
+- **内存规整与地址替换**。`sh tests/host/mm-hugetlb.sh` 构造空闲总量充足但找不到连续物理块的情形，验证固定页阻止迁移，解除固定后大页池可以扩容，旧物理块被覆盖后进程仍能读回原数据。它还检查额度已用完时替换部分映射与替换完整映射的结果。
 - **双架构硬件大页测试**：`make test-huge-riscv`、`tests/loongarch/mmu.c`
 - **用户态端到端对照（RV64 / LA64）**：`tests/userland/hugetlb.py`（覆盖私有/共享匿名大页、缺页、CoW、边界拒绝、管道页借用、SysV 附加与 `SIGBUS`）
 - **文件后备、搬移与透明大页**。`tests/userland/api8.py --program huge_files` 验证挂载额度、固定地址搬移、封印、截短、打洞、延迟卸载，以及透明大页的建立、复制与局部修改。`tests/host/mm-hugetlb.sh` 注入目标页表或高阶物理分配失败，核对源映射和基本页回退。

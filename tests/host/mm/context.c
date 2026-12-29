@@ -5,6 +5,8 @@
 #include <assert.h>
 #include <sched.h>
 #include <pthread.h>
+__attribute__((weak)) void kernel_memory_compact(struct physical_page_allocator *allocator)
+{ (void)allocator; assert(!"Task enumeration is outside this fixture"); }
 /* These fixtures supply tmpfs/disk objects. A real procfs implementation, when
  * linked, overrides classification; selecting IPC without it is a fixture bug. */
 __attribute__((weak)) struct kernel_pid_registry *kernel_proc_view_acquire(void)

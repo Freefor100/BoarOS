@@ -10,6 +10,7 @@
 #include <kernel/tick.h>
 #include <kernel/swap.h>
 #include <kernel/memory_cgroup.h>
+#include <arch/mmu.h>
 
 static struct kernel_cgroup *membership(const struct kernel_task *task)
 { return task->cgroup ? task->cgroup : kernel_cgroup_root(); }
@@ -443,6 +444,38 @@ int kernel_cgroup_swap_restore(struct kernel_cgroup *owner,struct physical_page_
 /* Borrow only the record page across the scheduler lock boundary. A
  * concurrent exit can release the MM, so the scanner rechecks it under
  * the operation writer before touching any address-space resources. */
+static struct kernel_task *next_memory_task(struct kernel_task *cursor,
+    struct kernel_mm_record *exclude,struct kernel_mm_pagemap *view)
+{
+    struct kernel_task *next;
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        next=cursor?cursor->all_next:scheduler.all_tasks;
+        if(next)scheduler_task_get_locked(next);
+        if(cursor) {
+            struct kernel_task *t=representative(cursor,0);
+            if(t && t->mm.record!=exclude && !t->group_leader->group_exiting && t->mm.state==KERNEL_MM_LIVE)
+                kernel_mm_pagemap_hold(&t->mm,view);
+        }
+    }
+    if(cursor)scheduler_task_put(cursor);
+    return next;
+}
+
+void kernel_memory_compact(struct physical_page_allocator *allocator)
+{
+    struct physical_page_compaction scan;
+    physical_page_compaction_begin(allocator,&scan,ARCH_MMU_HUGE_ORDER);
+    SCHEDULER_TASK_BORROW(cursor,next_memory_task(NULL,NULL,NULL));
+    while(cursor) {
+        struct kernel_mm_pagemap view={0};
+        cursor=next_memory_task(cursor,NULL,&view);
+        if(!view.record)continue;
+        if(view.allocator==allocator)kernel_mm_compact_private(&view,&scan);
+        kernel_mm_pagemap_put(&view);
+    }
+}
+
 static uint64_t swap_scan_tasks(struct kernel_cgroup *scope,uint64_t target,int fallback)
 {
     struct kernel_memory_scan scan={.root=scope,.target=target,.fallback=fallback,.type=CG_MEM_ANON};
@@ -468,24 +501,10 @@ static uint64_t swap_scan_tasks(struct kernel_cgroup *scope,uint64_t target,int 
         kernel_mm_pagemap_put(&local);
         if(freed>=target)return freed;
     }
-    {
-        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-        cursor=scheduler.all_tasks;
-        if(cursor)scheduler_task_get_locked(cursor);
-    }
+    cursor=next_memory_task(NULL,NULL,NULL);
     while(cursor && freed<target) {
         struct kernel_mm_pagemap view={0};
-        struct kernel_task *next;
-        {
-            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-            next=cursor->all_next;
-            if(next)scheduler_task_get_locked(next);
-            struct kernel_task *t=representative(cursor,0);
-            if(t && t->mm.record!=current->mm.record && !t->group_leader->group_exiting && t->mm.state==KERNEL_MM_LIVE)
-                kernel_mm_pagemap_hold(&t->mm,&view);
-        }
-        scheduler_task_put(cursor);
-        cursor=next;
+        cursor=next_memory_task(cursor,current->mm.record,&view);
         if(view.record) {
             freed+=kernel_swap_scan(&view,&scan,target-freed);
             kernel_mm_pagemap_put(&view);

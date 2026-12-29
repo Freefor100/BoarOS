@@ -318,7 +318,10 @@
   /* LA64:           */ long pid = syscall(SYS_clone, flags, stack, parent_tid, child_tid, tls);
   /* 对照标准 C 库回调式封装：int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...); */
   ```
-- **调用层与支持范围**：标准 C 库 `clone()` 的第 1 参数是子任务入口函数 `fn`，由 C 库在子任务切换新栈后调用 `fn(arg)`；直接经 `syscall(SYS_clone, ...)` 陷入内核时，父任务得到子任务 PID、子任务从同一位置继续执行并得到 `0`。支持线程模式（`VM | SIGHAND | THREAD`）、`FORK`/`VFORK` 进程模式、可选 `FS`/`FILES`/`PIDFD`/`SETTLS`/`PARENT_SETTID`/`CHILD_SETTID`/`CHILD_CLEARTID`/`CLEAR_SIGHAND` 和命名空间标志（含 `CLONE_NEWUSER`、`CLONE_NEWCGROUP`）。`CLONE_PARENT` 和 `CLONE_NEWTIME` 尚待接入；禁止同设 `PARENT_SETTID | PIDFD`。
+- **返回位置**。标准 C 库的 `clone()` 包装函数让新任务在新栈上执行 `fn(arg)`。使用原始系统调用时，两个任务从同一条陷入指令之后继续运行。调用者得到新任务的编号，新任务得到 `0`。
+- **谁负责回收**。假设进程甲创建了乙，乙再调用 `syscall(SYS_clone, CLONE_PARENT | SIGCHLD, 0, 0, 0, 0)` 创建丙。甲可以等待乙和丙，乙无法用 `waitpid()` 回收丙。丙从乙继承进程组、会话和退出通知信号。进程标识符（Process Identifier，PID）命名空间中的初始进程不能用 `CLONE_PARENT` 创建同级进程，内核返回 `EINVAL`。
+- **线程与退出信号**。调用者使用 `CLONE_VM | CLONE_SIGHAND | CLONE_THREAD` 创建同一进程内的线程。即便传统 `clone()` 在标志低八位指定了 `SIGCHLD`，单个线程退出时也不会向父进程发送该信号。使用 `CLONE_CHILD_CLEARTID` 时，内核在线程退出时将 `child_tid` 指向的整数清零并唤醒等待该地址的线程。
+- **其他标志**。支持 `CLONE_VFORK`、`CLONE_FS`、`CLONE_FILES`、`CLONE_PIDFD`、`CLONE_SETTLS`、`CLONE_PARENT_SETTID`、`CLONE_CHILD_SETTID` 和命名空间标志（含 `CLONE_NEWUSER`、`CLONE_NEWCGROUP`）。传统 `clone()` 的 `CLONE_PIDFD` 与 `CLONE_PARENT_SETTID` 都要使用第三个参数写回结果，不能同时设置。
 
 ## `execve`
 
@@ -404,7 +407,8 @@
   struct clone_args args = { .flags = CLONE_PIDFD, .pidfd = (uintptr_t)&pidfd, .exit_signal = SIGCHLD };
   long pid = syscall(SYS_clone3, &args, sizeof(args));
   ```
-- **支持与不支持**：支持 `size` 在 `[64, PAGE_SIZE]` 并检查尾部全零，另支持 `CLONE_CLEAR_SIGHAND`、`CLONE_INTO_CGROUP`（`size >= 88`）与 `set_tid` 多层 PID 注入；`CLONE_NEWCGROUP` 与 `CLONE_INTO_CGROUP` 同时使用时，以目标控制组为新命名空间根。`CLONE_PARENT` 和 `CLONE_NEWTIME` 尚待接入。退出信号使用 `exit_signal` 字段，`flags` 中的 `CLONE_DETACHED` 返回 `EINVAL`。
+- **参数范围**。`size` 取值为 `[64, PAGE_SIZE]`，超出内核已知结构的尾部必须全为零。支持 `CLONE_CLEAR_SIGHAND`、`CLONE_INTO_CGROUP`（`size >= 88`）与 `set_tid` 多层 PID 指定。`CLONE_NEWCGROUP` 与 `CLONE_INTO_CGROUP` 同时使用时，以目标控制组为新命名空间根。`CLONE_NEWTIME` 尚待接入。
+- **退出信号**。`clone3()` 使用独立的 `exit_signal` 字段。`CLONE_PARENT` 沿用调用者所在进程的退出信号，`CLONE_THREAD` 创建的线程没有独立退出信号。因此只要指定这两个标志之一，`exit_signal` 就必须为零。传入非零值或设置 `CLONE_DETACHED` 都会得到 `EINVAL`。
 
 ## `pidfd_getfd`
 

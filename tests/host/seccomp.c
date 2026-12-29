@@ -74,6 +74,9 @@ int main(void)
     assert(kernel_seccomp_validate(bad,4,&env)==-KERNEL_EINVAL);
     struct kernel_bpf_classic_insn ret[]={I(0x06,0,0,0x7fff0000)};
     struct kernel_task *parent=calloc(1,sizeof(*parent)),*child=calloc(1,sizeof(*child));
+    assert(kernel_seccomp_set(parent,2,0,1)==-KERNEL_EFAULT);
+    assert(attach(parent,ret,0)==-KERNEL_EINVAL);
+    assert(attach(parent,NULL,1)==-KERNEL_EACCES);
     assert(attach(parent,ret,1)==-KERNEL_EACCES);parent->no_new_privs=1;
     for(int i=0;i<2;i++){fail_after=i;assert(attach(parent,ret,1)==-KERNEL_ENOMEM);assert(!parent->seccomp_filter&&!parent->seccomp_mode&&!live);}
     fail_after=-1;assert(!attach(parent,ret,1));kernel_seccomp_clone(child,parent);child->no_new_privs=1;assert(live==1);

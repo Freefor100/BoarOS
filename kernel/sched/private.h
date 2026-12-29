@@ -207,6 +207,7 @@ void scheduler_task_cursor_end(struct scheduler_task_cursor *);
 void kernel_task_namespaces_initial(struct kernel_task *);
 void kernel_task_namespaces_release(struct kernel_task *);
 void process_identity_commit_locked(struct kernel_task *);
+void process_identity_inherit_groups_locked(struct kernel_task *, const struct kernel_task *);
 void process_identity_sync_locked(struct kernel_task *);
 void process_identity_release_locked(struct kernel_task *);
 

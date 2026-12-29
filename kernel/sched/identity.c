@@ -375,6 +375,15 @@ enum kernel_pid_status process_identity_create(struct kernel_task *task,
     struct kernel_task *parent, int thread_clone)
 { return process_identity_create_numbers(task, parent, thread_clone, NULL, 0, 0); }
 
+void process_identity_inherit_groups_locked(struct kernel_task *task, const struct kernel_task *source)
+{
+    struct kernel_pid *id = task->identities[KERNEL_PID_TID].identity;
+    kernel_pid_attach(&task->identities[KERNEL_PID_PGID],
+        source ? process_identity(source,KERNEL_PID_PGID) : id,KERNEL_PID_PGID,task);
+    kernel_pid_attach(&task->identities[KERNEL_PID_SID],
+        source ? process_identity(source,KERNEL_PID_SID) : id,KERNEL_PID_SID,task);
+}
+
 void process_identity_commit_locked(struct kernel_task *task)
 {
     identity_domain_owned();
@@ -383,10 +392,8 @@ void process_identity_commit_locked(struct kernel_task *task)
     if (task->group_leader == task) {
         struct kernel_task *parent = task->parent;
         task->visible_ppid = kernel_pid_number_in(process_identity(parent,KERNEL_PID_TGID), id->registry);
-        kernel_pid_attach(&task->identities[KERNEL_PID_PGID],
-            parent ? process_identity(parent,KERNEL_PID_PGID) : id,KERNEL_PID_PGID,task);
-        kernel_pid_attach(&task->identities[KERNEL_PID_SID],
-            parent ? process_identity(parent,KERNEL_PID_SID) : id,KERNEL_PID_SID,task);
+        if (!task->identities[KERNEL_PID_PGID].identity)
+            process_identity_inherit_groups_locked(task, parent);
     }
     /* Clone admission and every effect below run in one identity-lock scope.
      * Boot task creation targets the initial registry before shutdown exists. */

@@ -324,7 +324,7 @@ static void swap_discard(struct kernel_mm_record *r,uint64_t start,uint64_t end)
     }
 }
 
-static int swap_eligible(const struct kernel_vma *v)
+static int movable_private_vma(const struct kernel_vma *v)
 {
     if(v->kind!=KERNEL_VMA_KIND_ANONYMOUS ||
        (v->role!=KERNEL_VMA_ROLE_MMAP && v->role!=KERNEL_VMA_ROLE_HEAP && v->role!=KERNEL_VMA_ROLE_STACK) ||
@@ -579,26 +579,32 @@ static uint64_t swap_range(struct kernel_mm_record *r,uint64_t record_page,
     return freed;
 }
 
-static uint64_t scan_private(struct kernel_mm_pagemap *view,struct kernel_memory_scan *scan,uint64_t target)
+/* Swap and compaction both change the physical identity of mapped pages.
+ * A busy address space or a pinned buffer can be revisited on a later sweep. */
+static int try_relocate_private(struct kernel_mm_pagemap *view,struct mm_operation *op)
 {
     struct kernel_mm_record *r=view->record;
-    struct mm_operation op __attribute__((cleanup(mm_operation_end)))={.record=r};
-    if(!kernel_rwlock_try_write(&r->operations,&op.guard))return 0;
+    if(!kernel_rwlock_try_write(&r->operations,&op->guard))return 0;
     if(!kernel_mm_pagemap_live(view) || r->stage!=KERNEL_MM_RECORD_LIVE || !r->vmas) {
-        kernel_lock_release(&op.guard);
+        kernel_lock_release(&op->guard);
         return 0;
     }
     {
         KERNEL_RAW_WRITE_SCOPE(guard,&r->metadata);
         if(!pin_state_read(&r->access_pins) && !pin_admission_closed(r)) {
             pin_admission_close(r,0);
-            op.pins_closed=1;
+            op->pins_closed=1;
         }
     }
-    if(!op.pins_closed) {
-        mm_gate_release(r,&op.guard);
-        return 0;
-    }
+    if(!op->pins_closed)mm_gate_release(r,&op->guard);
+    return op->pins_closed;
+}
+
+static uint64_t scan_private(struct kernel_mm_pagemap *view,struct kernel_memory_scan *scan,uint64_t target)
+{
+    struct kernel_mm_record *r=view->record;
+    struct mm_operation op __attribute__((cleanup(mm_operation_end)))={.record=r};
+    if(!try_relocate_private(view,&op))return 0;
     /* Continue past the last victim so that a fault does not immediately
      * evict its predecessor. Wrap at most once per scan. */
     uint64_t cursor=r->swap_cursor,freed=0;
@@ -608,7 +614,7 @@ static uint64_t scan_private(struct kernel_mm_pagemap *view,struct kernel_memory
         while(va<limit && freed<target && (!kernel_vma_set_lookup(r->vmas,va,&v) ||
               !kernel_vma_set_next(r->vmas,va,&v))) {
             if(v.start>=limit)break;
-            if(swap_eligible(&v))freed+=swap_range(r,view->record_page,&v,
+            if(movable_private_vma(&v))freed+=swap_range(r,view->record_page,&v,
                 va>v.start?va:v.start,v.end<limit?v.end:limit,scan,target-freed);
             va=v.end;
         }

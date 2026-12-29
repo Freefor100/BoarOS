@@ -137,12 +137,12 @@ int64_t kernel_seccomp_set(struct kernel_task *task,uint32_t mode,uint32_t flags
         if (address) return -KERNEL_EINVAL;
         return kernel_seccomp_install(task,0,0);
     }
-    if (!__atomic_load_n(&task->no_new_privs,__ATOMIC_RELAXED) &&
-        !kernel_credentials_capable(task->credentials,KERNEL_CAP_SYS_ADMIN)) return -KERNEL_EACCES;
     struct { uint16_t count; uint16_t pad[3]; uint64_t instructions; } program;
     int error=copy_in(task,&program,address,sizeof(program));
     if (error) return error;
     if (!program.count || program.count>KERNEL_BPF_CLASSIC_MAX_INSNS) return -KERNEL_EINVAL;
+    if (!__atomic_load_n(&task->no_new_privs,__ATOMIC_RELAXED) &&
+        !kernel_credentials_capable(task->credentials,KERNEL_CAP_SYS_ADMIN)) return -KERNEL_EACCES;
     struct kernel_heap *heap=task->files.heap;
     struct kernel_seccomp_filter *filter=allocate(heap,sizeof(*filter)+program.count*sizeof(filter->instructions[0]));
     if (!filter) return -KERNEL_ENOMEM;

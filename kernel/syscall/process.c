@@ -41,6 +41,7 @@ static void lookup_end(struct kernel_task **task)
 #define LINUX_CLONE_CLEAR_SIGHAND UINT64_C(0x100000000)
 #define LINUX_CLONE_PTRACE UINT64_C(0x2000)
 #define LINUX_CLONE_VFORK UINT64_C(0x4000)
+#define LINUX_CLONE_PARENT UINT64_C(0x8000)
 #define LINUX_CLONE_UNTRACED UINT64_C(0x800000)
 #define LINUX_CLONE_NEWNS UINT64_C(0x20000)
 #define LINUX_CLONE_CHILD_CLEARTID UINT64_C(0x200000)
@@ -397,6 +398,7 @@ void syscall_decode_clone(const struct kernel_syscall_request *request,
     uint64_t flags = request->arguments[0];
     const uint64_t thread_required = UINT64_C(0x100) | UINT64_C(0x800) | UINT64_C(0x10000);
     const uint64_t thread_optional = LINUX_CLONE_PTRACE | LINUX_CLONE_UNTRACED |
+        LINUX_CLONE_PARENT | LINUX_CLONE_SIGNAL_MASK |
         LINUX_CLONE_FS | LINUX_CLONE_FILES | UINT64_C(0x80001000) |
         UINT64_C(0x40000) | UINT64_C(0x80000) |
         UINT64_C(0x100000) | UINT64_C(0x200000) | UINT64_C(0x400000) |
@@ -404,7 +406,8 @@ void syscall_decode_clone(const struct kernel_syscall_request *request,
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     if ((flags & ~LINUX_CLONE_KNOWN_FLAGS) != 0U ||
-        ((flags & KERNEL_NS_USER) && (flags & (LINUX_CLONE_FS | LINUX_CLONE_THREAD | UINT64_C(0x8000)))) ||
+        (flags & LINUX_CLONE_SIGNAL_MASK) > 64U ||
+        ((flags & KERNEL_NS_USER) && (flags & (LINUX_CLONE_FS | LINUX_CLONE_THREAD))) ||
         ((flags & KERNEL_NS_PID) && (flags & LINUX_CLONE_THREAD)) ||
         ((flags & LINUX_CLONE_NEWNS) && (flags & (LINUX_CLONE_FS | UINT64_C(0x10000)))) ||
         ((flags & UINT64_C(0x401000)) == UINT64_C(0x401000)) ||
@@ -420,13 +423,10 @@ void syscall_decode_clone(const struct kernel_syscall_request *request,
         decoded->value = 0;
         return;
     }
-    if ((flags & LINUX_CLONE_SIGNAL_MASK) > 64U) {
-        decoded->value = -KERNEL_EINVAL;
-        return;
-    }
     /* A fork child owns its private child-TID store and exit clear. */
     uint64_t process_flags = flags & ~(LINUX_CLONE_PTRACE | LINUX_CLONE_UNTRACED |
-        LINUX_CLONE_SIGNAL_MASK | LINUX_CLONE_FS | LINUX_CLONE_FILES | LINUX_CLONE_CLEAR_SIGHAND | KERNEL_NS_ALL | UINT64_C(0x80001000) |
+        LINUX_CLONE_PARENT | LINUX_CLONE_SIGNAL_MASK | LINUX_CLONE_FS | LINUX_CLONE_FILES |
+        LINUX_CLONE_CLEAR_SIGHAND | KERNEL_NS_ALL | UINT64_C(0x80001000) |
         UINT64_C(0x40000) | UINT64_C(0x80000) | UINT64_C(0x100000) |
         LINUX_CLONE_CHILD_SETTID | LINUX_CLONE_CHILD_CLEARTID);
     if (process_flags != 0 && process_flags != LINUX_CLONE_VM &&
@@ -538,7 +538,7 @@ static enum kernel_syscall_status import_clone3(struct kernel_task *caller,
         }
     }
     if ((args->flags & UINT64_C(0xff)) || (args->flags & UINT64_C(0x400000)) ||
-        ((args->flags & UINT64_C(0x18000)) && args->exit_signal) ||
+        ((args->flags & (LINUX_CLONE_PARENT | LINUX_CLONE_THREAD)) && args->exit_signal) ||
         ((args->flags & UINT64_C(0x100000800)) == UINT64_C(0x100000800)) ||
         ((args->stack == 0) != (args->stack_size == 0)) ||
         (args->stack && kernel_user_range_check(args->stack,args->stack_size) != KERNEL_UACCESS_STATUS_OK)) {

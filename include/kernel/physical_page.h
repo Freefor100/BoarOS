@@ -231,6 +231,16 @@ unsigned physical_page_allocate_batch(struct physical_page_allocator *,
  * per-CPU reserve can refill with one buddy operation. No reclaim. */
 int physical_page_try_base(struct physical_page_allocator *, uint64_t *address);
 void physical_page_drain_base_spares(struct physical_page_allocator *);
+/* One increasing destination cursor per compaction sweep. The MM writer
+ * owns the source exclusively and must install the successful replacement. */
+struct physical_page_compaction {
+    uint64_t cursor, minimum_source;
+    unsigned order;
+};
+void physical_page_compaction_begin(struct physical_page_allocator *,
+    struct physical_page_compaction *, unsigned order);
+int physical_page_compaction_target(struct physical_page_allocator *,
+    struct physical_page_compaction *, uint64_t source, uint64_t *destination);
 void physical_page_release_batch(struct physical_page_allocator *allocator,
     const uint64_t *addresses, unsigned count);
 

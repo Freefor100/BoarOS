@@ -6060,11 +6060,72 @@ static enum kernel_mm_status protect_vma_pages(struct kernel_mm_record *record,
     return KERNEL_MM_STATUS_OK;
 }
 
+#include "swap.inc"
+
+/* One withdrawal and one publication for each contiguous run. A write
+ * through the old translation must finish before the copy starts. */
+static unsigned compact_private_run(struct kernel_mm_record *r,const struct kernel_vma *v,
+    uint64_t start,struct physical_page_compaction *scan)
+{
+    struct physical_page_allocator *a=r->space.allocator;
+    uint64_t old[PHYSICAL_PAGE_REFERENCE_BATCH_MAX],replacement[PHYSICAL_PAGE_REFERENCE_BATCH_MAX];
+    unsigned n=0;
+    for(uint64_t va=start;va<v->end && n<PHYSICAL_PAGE_REFERENCE_BATCH_MAX;va+=BOAROS_PAGE_SIZE) {
+        struct kernel_mm_leaf leaf;
+        if(arch_mmu_user_leaf_snapshot(&r->space,va,&leaf) || leaf.order || leaf.file_backed ||
+           !leaf.permissions || leaf.physical_address==r->anonymous_zero_page || lazy_find(r,va) ||
+           !physical_page_compaction_target(a,scan,leaf.physical_address,&replacement[n]))break;
+        old[n++]=leaf.physical_address;
+    }
+    if(!n)return 0;
+    struct kernel_vma_edit edit={.start=start,.end=start+(uint64_t)n*BOAROS_PAGE_SIZE};
+    if(protect_vma_pages(r,&edit))__builtin_trap();
+    for(unsigned i=0;i<n;i++) {
+        void *from,*to;
+        if(physical_page_map_owned(a,old[i],&from) ||
+           physical_page_map_owned(a,replacement[i],&to))__builtin_trap();
+        memcpy(to,from,BOAROS_PAGE_SIZE);
+        if(v->permissions&KERNEL_MM_EXECUTE)arch_mmu_clean_user_code_alias(to,BOAROS_PAGE_SIZE);
+    }
+    {
+        KERNEL_RAW_WRITE_SCOPE(guard,&r->metadata);
+        for(unsigned i=0;i<n;i++) {
+            uint64_t *slot,va=start+(uint64_t)i*BOAROS_PAGE_SIZE;
+            struct kernel_mm_leaf leaf;
+            if(arch_mmu_user_leaf_probe_slot(&r->space,va,&leaf,NULL,&slot) || !slot ||
+               leaf.physical_address!=old[i])__builtin_trap();
+            __atomic_store_n(slot,arch_mmu_user_thp_base_entry(replacement[i],&leaf),__ATOMIC_RELEASE);
+        }
+    }
+    edit.permissions=v->permissions;
+    if(protect_vma_pages(r,&edit))__builtin_trap();
+    physical_page_release_batch(a,old,n);
+    return n;
+}
+
+uint64_t kernel_mm_compact_private(struct kernel_mm_pagemap *view,struct physical_page_compaction *scan)
+{
+    struct kernel_mm_record *r=view->record;
+    struct mm_operation op __attribute__((cleanup(mm_operation_end)))={.record=r};
+    if(!try_relocate_private(view,&op))return 0;
+    uint64_t next=0,moved=0;
+    struct kernel_vma v;
+    while(!kernel_vma_set_next(r->vmas,next,&v)) {
+        next=v.end;
+        if(!movable_private_vma(&v))continue;
+        uint64_t cursor=v.start,va;
+        while(!arch_mmu_user_next_owned(&r->space,&cursor,v.end,&va)) {
+            unsigned n=compact_private_run(r,&v,va,scan);
+            moved+=n;
+            if(n)cursor=va+(uint64_t)n*BOAROS_PAGE_SIZE;
+        }
+    }
+    return moved;
+}
+
 /* A large translation must first become inaccessible on every CPU. After
  * that, an exclusive allocation can change ownership shape without copying.
  * A fork alias or a pipe reference retains the old compound allocation. */
-#include "swap.inc"
-
 static enum kernel_mm_status split_thp_leaf(struct kernel_mm_record *record,
     const struct kernel_mm_leaf *leaf)
 {
@@ -7002,13 +7063,14 @@ static enum kernel_mm_status mmap_hugetlb(struct kernel_mm *mm,
     struct kernel_mm_record *record=operation.record;
     if (!record->vmas || !record->vma_heap) return KERNEL_MM_STATUS_STATE;
     uint64_t start=0;
+    int replace=0;
     if (flags&(KERNEL_MM_MAP_FIXED|KERNEL_MM_MAP_FIXED_NOREPLACE)) {
         if ((hint&mask) || hint<ARCH_MMU_HUGE_SIZE || length>ARCH_MMU_USER_LIMIT-hint || hint>=ARCH_MMU_USER_LIMIT)
             return KERNEL_MM_STATUS_INVALID_ARGUMENT;
         start=hint;
-        int overlaps;
-        if ((flags&KERNEL_MM_MAP_FIXED_NOREPLACE) &&
-            (kernel_vma_set_overlaps(record->vmas,start,start+length,&overlaps) || overlaps))
+        if (kernel_vma_set_overlaps(record->vmas,start,start+length,&replace))
+            return KERNEL_MM_STATUS_INVALID_ARGUMENT;
+        if ((flags&KERNEL_MM_MAP_FIXED_NOREPLACE) && replace)
             return KERNEL_MM_STATUS_CONFLICT;
     } else {
         hint&=~mask;
@@ -7111,6 +7173,22 @@ static enum kernel_mm_status mmap_hugetlb(struct kernel_mm *mm,
                 length/ARCH_MMU_HUGE_SIZE,noreserve,&entry->map);
         } else {
             struct kernel_hstate *h = 0;
+            /* A fixed anonymous replacement charges the pool only after
+             * retiring the overlapping translations and reservations. The
+             * MM writer excludes faults throughout both operations. */
+            if (replace && !noreserve && record->huge_maps) {
+                struct mm_huge_map *prior=record->retired_huge_maps;
+                status=mm_munmap_impl(mm,start,length);
+                /* Partial mappings were pruned during unmap. Entirely
+                 * removed maps still await deferred registration drain. */
+                for (struct mm_huge_map *old=record->retired_huge_maps;!status && old!=prior;old=old->next)
+                    status=huge_status(kernel_hugetlb_map_unmap(old->map,0,old->pages));
+                if (status) {
+                    kernel_heap_release(record->vma_heap,entry);
+                    goto fail_file;
+                }
+                replace=0;
+            }
             hs=kernel_hstate_get_or_create(record->vma_heap,mm->allocator,ARCH_MMU_HUGE_ORDER,&h);
             if (!hs) hs=kernel_hugetlb_map_create(h,length/ARCH_MMU_HUGE_SIZE,
                 shared?KERNEL_HUGETLB_SHARED:KERNEL_HUGETLB_PRIVATE,noreserve,&entry->map);
@@ -7134,7 +7212,7 @@ static enum kernel_mm_status mmap_hugetlb(struct kernel_mm *mm,
         .backing_owner=file?(void *)source:attachment,.fault_policy=KERNEL_VMA_FAULT_HUGETLB,
         .backing=entry->map,.backing_offset=file_offset,.shared_mapping_bytes=mapping_bytes,
         .flags=mapping_lock_flags(record,flags)};
-    if (flags&KERNEL_MM_MAP_FIXED) {
+    if (replace) {
         struct kernel_vma_edit edit;
         status=status_from_vma(kernel_vma_set_prepare_replace(record->vmas,start,end,&v,&edit));
         if (!status) status=unmap_vma_space_range(record,start,end);
@@ -7159,11 +7237,12 @@ static enum kernel_mm_status mmap_hugetlb(struct kernel_mm *mm,
         }
         kernel_lock_release(&inode);
         finish_file_mapping(record,&file,prepared,1);
-    } else {
-        drain_shared_anon(record,1);
     }
-    (void)drain_file_sources(record,1);
-    (void)drain_elf_sources(record,1);
+    if (replace) {
+        drain_shared_anon(record,1);
+        (void)drain_file_sources(record,1);
+        (void)drain_elf_sources(record,1);
+    }
     *address=start;
     uint32_t policy=v.flags & KERNEL_VMA_LOCK_MASK;
     mm_operation_end(&operation);
@@ -11791,7 +11870,9 @@ static int advise_file(struct mm_operation *operation, const struct kernel_vma *
     struct kernel_open_file_description *file = 0;
     _Atomic uint32_t *borrow = 0;
     uint64_t offset = vma->backing_offset + address - vma->start;
-    if (vma->kind == KERNEL_VMA_KIND_ANONYMOUS) return 0;
+    /* Huge mappings have neither swap slots nor disk pages to prefetch.
+     * Keep their reservation intact until an actual fault consumes it. */
+    if (vma->kind == KERNEL_VMA_KIND_ANONYMOUS || huge_vma(vma)) return 0;
     if (vma->kind == KERNEL_VMA_KIND_ANON_SHARED || vma->kind == KERNEL_VMA_KIND_SYSV_SHM ||
         vma->kind == KERNEL_VMA_KIND_OBJECT_SHARED)
         return 0; /* shmem has no swap-in work in this kernel. */
@@ -12163,14 +12244,14 @@ int kernel_mm_madvise(struct kernel_mm *mm, uint64_t address, uint64_t length, i
         if (status) __builtin_trap();
         uint64_t finish = vma.end < end ? vma.end : end;
         int error = 0;
-        if (huge_vma(&vma) &&
+        if (huge_vma(&vma) && advice!=KERNEL_MM_ADVICE_WILLNEED &&
             !(advice==KERNEL_MM_ADVICE_REMOVE && vma.role==KERNEL_VMA_ROLE_HUGETLB_FILE)) {
             if (address&(ARCH_MMU_HUGE_SIZE-1)) return -KERNEL_EINVAL;
             if (advice!=KERNEL_MM_ADVICE_DONTNEED && (finish&(ARCH_MMU_HUGE_SIZE-1))) return -KERNEL_EINVAL;
         }
         if (advice==KERNEL_MM_ADVICE_PAGEOUT) {
             if((vma.flags&KERNEL_VMA_LOCK_MASK) || huge_vma(&vma))return -KERNEL_EINVAL;
-            if(kernel_swap_active() && swap_eligible(&vma) && !current_pins(mm)) {
+            if(kernel_swap_active() && movable_private_vma(&vma) && !current_pins(mm)) {
                 if(!operation.pins_closed)close_pins(&operation,0);
                 swap_range(record,mm->record_page_address,&vma,address,finish,NULL,UINT64_MAX);
             } else if(kernel_swap_active() && !current_pins(mm) &&

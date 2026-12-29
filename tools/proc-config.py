@@ -14,6 +14,7 @@ BUILTINS = {
     'EVENTFD': 'fs/event_fd.c',
     'SWAP': 'mm/mm.c',
     'HUGETLBFS': 'mm/hugetlb.c',
+    'COMPACTION': 'mm/mm.c',
     'NET_NS': 'net/net_namespace.c',
     'PID_NS': 'kernel/namespace.c',
     'PROC_FS': 'fs/procfs.c',

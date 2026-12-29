@@ -2,6 +2,7 @@
 #include <arch/mmu.h>
 #include <kernel/avl.h>
 #include <kernel/physical_page.h>
+#include <kernel/mm.h>
 #include <kernel/heap.h>
 #include <kernel/page.h>
 #include <kernel/sync.h>
@@ -255,12 +256,22 @@ enum kernel_hugetlb_status kernel_hstate_resize(struct kernel_hstate *h,uint64_t
 enum kernel_hugetlb_status kernel_hstate_grow(struct kernel_hstate *h,uint64_t count)
 {
     if (!h) return KERNEL_HUGETLB_INVALID;
+    int compacted=0;
     /* Partial progress is deliberately visible, as with a fragmented hugepage
      * pool resize. snapshot reports actual capacity; reservations see only it. */
     while (count--) {
         struct huge_block *b;
         if (kernel_heap_allocate_zeroed(h->heap,1,sizeof(*b),(void **)&b)) return KERNEL_HUGETLB_NO_MEMORY;
-        if (physical_page_allocate_order(h->allocator,h->order,&b->address)) {
+        enum physical_page_status status=physical_page_allocate_order(h->allocator,h->order,&b->address);
+        /* Only a fragmented pool with enough free frames can benefit.
+         * One sweep per growth request, outside the allocator lock. */
+        if (status==PHYSICAL_PAGE_STATUS_EMPTY && !compacted &&
+            physical_page_available(h->allocator)>=(UINT64_C(1)<<h->order)) {
+            compacted=1;
+            kernel_memory_compact(h->allocator);
+            status=physical_page_allocate_order_nosleep(h->allocator,h->order,&b->address);
+        }
+        if (status) {
             kernel_heap_release(h->heap,b);return KERNEL_HUGETLB_NO_MEMORY;
         }
         KERNEL_RAW_SCOPE(guard,&h->allocator->lock);

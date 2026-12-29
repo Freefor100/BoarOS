@@ -128,6 +128,7 @@ static void contiguous_transfers(struct kernel_vfs_mount *mount)
     assert(!kernel_vfs_create(mount,"/batch.bin",0600,&file));
     struct kernel_vfs_statfs layout;
     assert(!kernel_vfs_mount_statfs(mount,&layout));
+    assert(layout.name_length==255U*6U);
     unsigned allocation_writes=writes;
     assert(!kernel_vfs_pwrite(&file,0,data,sizeof(data),&done) && done==sizeof(data));
     /* This device has no zero offload. The payload may still need one

@@ -45,6 +45,9 @@ int kernel_userns_control(struct kernel_namespace *ns,enum kernel_userns_control
 int kernel_proc_timerslack(kernel_pid_t p, uint64_t i, uint64_t *v, int w)
 { (void)p; (void)i; (void)v; (void)w; abort(); }
 unsigned kernel_keys_quota_get(enum kernel_key_quota q) { (void)q; abort(); }
+static unsigned limits[KERNEL_INOTIFY_LIMIT_COUNT];
+unsigned kernel_inotify_limit_get(enum kernel_inotify_limit q) {return limits[q];}
+void kernel_inotify_limit_set(enum kernel_inotify_limit q,unsigned v) {limits[q]=v;}
 int kernel_keys_quota_set(enum kernel_key_quota q, unsigned v) { (void)q; (void)v; abort(); }
 size_t kernel_keys_user_stats_from(uint64_t first, struct kernel_key_user_stats *rows, size_t count)
 { (void)first; (void)rows; (void)count; abort(); }
@@ -54,6 +57,14 @@ unsigned kernel_vfs_cache_pressure(void) { abort(); }
 void kernel_vfs_set_cache_pressure(unsigned value) { (void)value; abort(); }
 void kernel_vfs_drop_caches(struct physical_page_allocator *allocator, unsigned mask)
 { (void)allocator; (void)mask; abort(); }
+static unsigned compactions;
+void kernel_memory_compact(struct physical_page_allocator *allocator)
+{ assert(allocator==heap.page_allocator);compactions++; }
+uint64_t physical_page_total(const struct physical_page_allocator *a) { (void)a;abort(); }
+int kernel_credentials_in_group(const struct kernel_credentials *cred,uint32_t gid)
+{ (void)cred;(void)gid;abort(); }
+int kernel_proc_may_inspect(kernel_pid_t pid,uint64_t id,int thread)
+{ (void)pid;(void)id;(void)thread;abort(); }
 int kernel_vfs_lease_break_time(void) { abort(); }
 void kernel_vfs_set_lease_break_time(int seconds) { (void)seconds; abort(); }
 uint32_t kernel_pipe_max_size(void) { abort(); }
@@ -85,9 +96,28 @@ int kernel_vfs_dac_permission(uint32_t m,uint32_t u,uint32_t g,unsigned a,const 
 int main(void)
 {
     uint64_t inode;uint32_t mode;
-    assert(!proc_lookup(0,PROC_SYS_INODE,"vm",2,&inode,&mode) && inode==PROC_VM_INODE);
-    assert(!proc_lookup(0,PROC_VM_INODE,"nr_hugepages",12,&inode,&mode) && inode==PROC_NR_HUGEPAGES_INODE && mode==(KERNEL_VFS_S_IFREG|0644));
-    struct kernel_vfs_instance instance={.heap=&heap};
+    struct procfs_mount proc={0};
+    struct kernel_vfs_instance instance={.heap=&heap,.backend_data=&proc};
+    assert(!proc_lookup(&instance,PROC_FS_INODE,"inotify",7,&inode,&mode));
+    assert(inode==PROC_INOTIFY_INODE && mode==(KERNEL_VFS_S_IFDIR|0555));
+    for (unsigned i=0;i<KERNEL_INOTIFY_LIMIT_COUNT;i++) {
+        const char *name=proc_inotify_limit_names[i];
+        assert(!proc_lookup(&instance,PROC_INOTIFY_INODE,name,strlen(name),&inode,&mode));
+        assert(mode==(KERNEL_VFS_S_IFREG|0644));
+        struct kernel_vfs_node control={.inode=inode,.instance=&instance};
+        struct kernel_credentials user={.euid=123};
+        assert(proc_permission(&control,&user,2)==-KERNEL_EACCES);
+        char text[]="528\n";
+        uint64_t off=0;size_t n=0;
+        assert(!proc_control(&control,NULL,1,&off,text,4,&n) && n==4 && limits[i]==528);
+        off=0;text[0]=0;
+        assert(!proc_control(&control,NULL,0,&off,text,4,&n) && n==4 && !memcmp(text,"528\n",4));
+        off=0;
+        assert(proc_control(&control,NULL,1,&off,"-1",2,&n)==-KERNEL_EINVAL && limits[i]==528);
+        assert(!proc_control(&control,NULL,1,&off,"0",1,&n) && !limits[i]);
+    }
+    assert(!proc_lookup(&instance,PROC_SYS_INODE,"vm",2,&inode,&mode) && inode==PROC_VM_INODE);
+    assert(!proc_lookup(&instance,PROC_VM_INODE,"nr_hugepages",12,&inode,&mode) && inode==PROC_NR_HUGEPAGES_INODE && mode==(KERNEL_VFS_S_IFREG|0644));
     struct kernel_vfs_node node={.inode=inode,.instance=&instance};
     struct kernel_credentials cred={.euid=123,.effective=UINT64_MAX};
     assert(proc_permission(&node,&cred,2)==-KERNEL_EACCES);
@@ -103,7 +133,16 @@ int main(void)
     offset=0;memcpy(data,"0x2\n",4);assert(!proc_control(&node,NULL,1,&offset,data,4,&count) && huge_model.total==2);
     offset=4;memcpy(data,"4\n",2);assert(!proc_control(&node,NULL,1,&offset,data,2,&count) && huge_model.total==2);
     assert(writes==2);
-    assert(!proc_lookup(0,PROC_KERNEL_INODE,"tainted",7,&inode,&mode) && inode==PROC_TAINTED_INODE);
+    assert(!proc_lookup(&instance,PROC_VM_INODE,"compact_memory",14,&inode,&mode) &&
+        inode==PROC_COMPACT_MEMORY_INODE && mode==(KERNEL_VFS_S_IFREG|0200));
+    node.inode=inode;
+    assert(!proc_permission(&node,&cred,2) && proc_permission(&node,&cred,4)==-KERNEL_EACCES);
+    cred.euid=123;assert(proc_permission(&node,&cred,2)==-KERNEL_EACCES);cred.euid=0;
+    offset=0;memcpy(data,"0\n",2);
+    assert(proc_control(&node,NULL,1,&offset,data,2,&count)==-KERNEL_EINVAL && !compactions);
+    memcpy(data,"1\n",2);
+    assert(!proc_control(&node,NULL,1,&offset,data,2,&count) && count==2 && compactions==1);
+    assert(!proc_lookup(&instance,PROC_KERNEL_INODE,"tainted",7,&inode,&mode) && inode==PROC_TAINTED_INODE);
     node.inode=inode;
     offset=0;memcpy(data,"64\n",3);
     assert(proc_control(&node,NULL,1,&offset,data,3,&count)==-KERNEL_EPERM);

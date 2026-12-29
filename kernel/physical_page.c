@@ -1430,27 +1430,12 @@ static uint32_t find_free_order(struct physical_page_allocator *a,uint32_t order
     return order;
 }
 
-static enum physical_page_status allocate_order_locked(struct physical_page_allocator *a,
-    uint32_t order,uint64_t *address,struct buddy_owner *allocated,struct page_work *work,
-    int drain_reserves)
+static inline __attribute__((always_inline)) void allocate_free_head(
+    struct physical_page_allocator *a,struct buddy_owner owner,
+    uint32_t order,uint64_t *address,struct buddy_owner *allocated,struct page_work *work)
 {
-    uint32_t found=find_free_order(a,order,work);
-    if (found>PHYSICAL_PAGE_MAX_ORDER) {
-        if (!drain_reserves) return PHYSICAL_PAGE_STATUS_EMPTY;
-        unsigned reclaimed = reclaim_pipe_spares_locked(a, work);
-#if PHYSICAL_PAGE_PIPE_CACHES
-        reclaimed += reclaim_pipe_caches_locked(a, work);
-#endif
-        reclaimed += drain_base_spares_locked(a, work);
-        if (!reclaimed) return PHYSICAL_PAGE_STATUS_EMPTY;
-        found=find_free_order(a,order,work);
-        if (found>PHYSICAL_PAGE_MAX_ORDER) return PHYSICAL_PAGE_STATUS_EMPTY;
-    }
-    uint32_t page = a->free_heads[found];
-    struct buddy_owner owner;
-    if (!free_owner_at_order(a, page, found, &owner, work) ||
-        !free_head_valid(a, &owner, work))
-        __builtin_trap();
+    uint32_t page=owner.first,found=owner.order;
+    if (!free_head_valid(a, &owner, work)) __builtin_trap();
     uint64_t pa = owner_address(&owner);
     if (order_page_count(order) > a->available_pages ||
         a->available_pages > a->total_pages)
@@ -1479,7 +1464,96 @@ static enum physical_page_status allocate_order_locked(struct physical_page_allo
     if (allocated) {
         owner.order=order;owner.state=BUDDY_ALLOCATED;*allocated=owner;
     }
+}
+
+static unsigned drain_spares_locked(struct physical_page_allocator *a,struct page_work *work)
+{
+    unsigned reclaimed=reclaim_pipe_spares_locked(a,work);
+#if PHYSICAL_PAGE_PIPE_CACHES
+    reclaimed+=reclaim_pipe_caches_locked(a,work);
+#endif
+    return reclaimed+drain_base_spares_locked(a,work);
+}
+
+static enum physical_page_status allocate_order_locked(struct physical_page_allocator *a,
+    uint32_t order,uint64_t *address,struct buddy_owner *allocated,struct page_work *work,
+    int drain_reserves)
+{
+    uint32_t found=find_free_order(a,order,work);
+    if (found>PHYSICAL_PAGE_MAX_ORDER) {
+        if (!drain_reserves || !drain_spares_locked(a,work)) return PHYSICAL_PAGE_STATUS_EMPTY;
+        found=find_free_order(a,order,work);
+        if (found>PHYSICAL_PAGE_MAX_ORDER) return PHYSICAL_PAGE_STATUS_EMPTY;
+    }
+    struct buddy_owner owner;
+    if (!free_owner_at_order(a,a->free_heads[found],found,&owner,work)) __builtin_trap();
+    allocate_free_head(a,owner,order,address,allocated,work);
     return PHYSICAL_PAGE_STATUS_OK;
+}
+
+void physical_page_compaction_begin(struct physical_page_allocator *a,
+    struct physical_page_compaction *scan,unsigned order)
+{
+    *scan=(struct physical_page_compaction){.order=order};
+    PAGE_METADATA_SCOPE(work,a);
+    drain_spares_locked(a,&work);
+}
+
+/* Fill holes below the source pageblock. Never split an intact high-order
+ * extent or put the destination back into the block being evacuated. */
+int physical_page_compaction_target(struct physical_page_allocator *a,
+    struct physical_page_compaction *scan,uint64_t source,uint64_t *destination)
+{
+    if(source<scan->minimum_source)return 0;
+    uint32_t index;
+    if(!page_lookup(a,source,NULL,&index))__builtin_trap();
+    const uint64_t block=order_page_count(scan->order)<<BOAROS_PAGE_SHIFT;
+    const uint64_t limit=source&~(block-1);
+    while(scan->cursor<index) {
+        PAGE_METADATA_SCOPE(work,a);
+        struct physical_page_metadata *old=&a->metadata[index];
+        if(old->state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || old->order ||
+           old->reference_count!=1 || (old->cache_state&PAGE_STATE_MTE_MASK))return 0;
+        /* Rewalk once on lock entry: coalescence may have made cursor an
+         * interior page. Each subsequent step lands on a live head. */
+        for(unsigned n=0;n<64 && scan->cursor<index;n++) {
+            struct buddy_owner hole;
+            if(!n) {
+                if(!owner_find(a,scan->cursor,&hole,&work))__builtin_trap();
+                if(hole.state!=BUDDY_FREE || hole.order>=scan->order || hole.first<scan->cursor) {
+                    scan->cursor=hole.first+order_page_count(hole.order);
+                    continue;
+                }
+            } else {
+                const struct physical_page_metadata *head=&a->metadata[scan->cursor];
+                page_checked(&work);
+                if(head->state!=PHYSICAL_PAGE_STATE_FREE_HEAD || head->order>=scan->order) {
+                    scan->cursor+=order_page_count(head->order);
+                    continue;
+                }
+                if(!free_owner_at_order(a,scan->cursor,head->order,&hole,&work))__builtin_trap();
+            }
+            uint64_t address=owner_address(&hole);
+            if(address>=limit) {
+                scan->minimum_source=(address&~(block-1))+block;
+                return 0;
+            }
+            allocate_free_head(a,hole,0,destination,NULL,&work);
+            scan->cursor++;
+            /* Transfer the existing charge and owner reference. The two
+             * frames coexist only until the MM finishes the translation. */
+            struct kernel_cgroup *owner=page_cgroup_owner(old);
+            if(owner) {
+                struct physical_page_metadata *replacement=&a->metadata[hole.first];
+                set_cgroup_owner(replacement,owner);
+                replacement->cache_state|=old->cache_state&PAGE_CHARGE_MASK;
+                old->cache_state&=~(PAGE_STATE_CGROUP|PAGE_CHARGE_MASK);
+                old->next=old->previous=PHYSICAL_PAGE_INDEX_NONE;
+            }
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void capture_allocation_hooks(struct physical_page_allocator *a,

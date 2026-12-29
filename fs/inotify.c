@@ -28,14 +28,27 @@
 #define IN_EVENTS 0xfffU
 #define IN_ALLOWED (IN_EVENTS|VFS_NOTIFY_UNMOUNT|IN_Q_OVERFLOW|IN_IGNORED|VFS_NOTIFY_ISDIR| \
     IN_ONLYDIR|IN_DONT_FOLLOW|IN_EXCL_UNLINK|IN_MASK_CREATE|IN_MASK_ADD|IN_ONESHOT)
-#define IN_RING_SIZE 65536U
-#define IN_MAX_GROUPS 128U
-#define IN_MAX_MARKS 65536U
 #define IN_BUCKETS 256U
 #define IN_WD_BUCKETS 256U
 #define IN_WD_MAX_CHAIN 16U
 
 struct notify_event { int32_t wd; uint32_t mask, cookie, len; };
+struct event_block {
+    struct event_block *next;
+    unsigned head, end;
+    unsigned char data[4080];
+};
+
+static unsigned inotify_limits[KERNEL_INOTIFY_LIMIT_COUNT]={
+    [KERNEL_INOTIFY_MAX_INSTANCES]=128,
+    [KERNEL_INOTIFY_MAX_WATCHES]=65536,
+    [KERNEL_INOTIFY_MAX_EVENTS]=16384
+};
+unsigned kernel_inotify_limit_get(enum kernel_inotify_limit which)
+{ return __atomic_load_n(&inotify_limits[which],__ATOMIC_RELAXED); }
+void kernel_inotify_limit_set(enum kernel_inotify_limit which,unsigned value)
+{ __atomic_store_n(&inotify_limits[which],value,__ATOMIC_RELAXED); }
+
 struct inotify_group;
 RB_HEAD(inotify_descriptors,inotify_mark);
 struct inotify_mark {
@@ -69,13 +82,14 @@ struct inotify_group {
     struct inotify_mark *marks;
     struct inotify_fdinfo_cursor *fdinfo;
     unsigned mark_count;
-    unsigned references, head, used, last, next_wd, overflow, pending_wake;
+    unsigned references, queued, limit, last, next_wd, overflow, pending_wake;
+    size_t used;
     /* The descriptor index and the inode and group lists are published together
      * under notify_lock. Cap hash chains even when active descriptors are sparse. */
     struct inotify_mark *descriptors[IN_WD_BUCKETS];
     uint8_t descriptor_counts[IN_WD_BUCKETS];
     struct inotify_descriptors overflow_descriptors;
-    unsigned char *ring;
+    struct event_block *first,*tail;
 };
 static struct kernel_raw_lock notify_lock = {
     .rank=KERNEL_RAW_RANK_OBJECT, .initialized=KERNEL_RAW_INITIALIZED
@@ -131,19 +145,19 @@ static void descriptor_remove(struct inotify_mark *mark)
     group->descriptor_counts[descriptor_slot(mark->wd)]--;
 }
 
-static void ring_read(const struct inotify_group *group,unsigned pos,void *out,unsigned n)
+/* A pinned mark or open file owns the group. Allocate only at a block
+ * boundary and recheck mark membership after reacquiring notify_lock. */
+static struct event_block *prepare_events(struct inotify_group *group,
+    struct kernel_raw_guard *guard,unsigned bytes)
 {
-    unsigned first=IN_RING_SIZE-pos;
-    if (first>n) first=n;
-    memcpy(out,group->ring+pos,first);
-    if (n>first) memcpy((char *)out+first,group->ring,n-first);
-}
-static void ring_write(struct inotify_group *group,unsigned pos,const void *in,unsigned n)
-{
-    unsigned first=IN_RING_SIZE-pos;
-    if (first>n) first=n;
-    memcpy(group->ring+pos,in,first);
-    if (n>first) memcpy(group->ring,(const char *)in+first,n-first);
+    struct event_block *block=NULL;
+    if (group->queued<group->limit &&
+        sizeof(group->tail->data)-group->tail->end<bytes+sizeof(struct notify_event)) {
+        kernel_raw_lock_release(guard);
+        (void)kernel_heap_allocate_nosleep(group->heap,sizeof(*block),(void **)&block);
+        kernel_raw_lock_acquire(&notify_lock,guard);
+    }
+    return block;
 }
 static void group_put(struct inotify_group *group)
 {
@@ -158,7 +172,11 @@ static void group_put(struct inotify_group *group)
         if (kernel_wait_queue_destroy(&group->queue)) __builtin_trap();
         if (kernel_wait_queue_destroy(&group->async_events)) __builtin_trap();
         kernel_uid_account_put(group->account);
-        if (group->ring) kernel_heap_release(group->heap,group->ring);
+        while (group->first) {
+            struct event_block *block=group->first;
+            group->first=block->next;
+            kernel_heap_release(group->heap,block);
+        }
         kernel_heap_release(group->heap,group);
     }
 }
@@ -194,38 +212,39 @@ static void drain_notifications(void)
 }
 
 static int enqueue(struct inotify_group *group,int wd,uint32_t mask,uint32_t cookie,
-    const char *name,struct kernel_wait_cursor *async)
+    const char *name,unsigned length,struct kernel_wait_cursor *async,struct event_block **spare)
 {
-    struct notify_event event={wd,mask,cookie,0};
-    unsigned length=name?(unsigned)strlen(name)+1:0;
-    if (length>256) __builtin_trap();
-    if (length) event.len=(length+15)&~15U;
-    if (group->used) {
+    struct notify_event event={wd,mask,cookie,(length+15U)&~15U};
+    struct event_block *tail=group->tail;
+    if (group->queued && group->queued<group->limit) {
         struct notify_event last;
-        ring_read(group,group->last,&last,sizeof(last));
-        if (last.wd==wd && last.mask==mask && last.cookie==cookie && last.len==event.len) {
-            if (!length) return 0;
-            char old[256];
-            ring_read(group,(group->last+sizeof(last))&(IN_RING_SIZE-1),old,length);
-            if (!memcmp(old,name,length)) return 0;
-        }
+        memcpy(&last,tail->data+group->last,sizeof(last));
+        if (last.wd==wd && last.mask==mask && last.cookie==cookie && last.len==event.len &&
+            (!length || !memcmp(tail->data+group->last+sizeof(last),name,length))) return 0;
     }
-    if (group->used+sizeof(event)+event.len > IN_RING_SIZE-sizeof(event)) {
+    /* One header remains available even when the next allocation fails. */
+    int full=tail->end+2*sizeof(event)+event.len>sizeof(tail->data);
+    if (group->queued>=group->limit || (full && !*spare)) {
         if (group->overflow) return 0;
         event=(struct notify_event){-1,IN_Q_OVERFLOW,0,0};
         length=0;
         group->overflow=1;
+    } else if (full) {
+        group->tail=tail->next=*spare;
+        tail=*spare;
+        *spare=NULL;
+        tail->next=NULL;
+        tail->head=tail->end=0;
     }
-    unsigned pos=(group->head+group->used)&(IN_RING_SIZE-1);
-    group->last=pos;
-    ring_write(group,pos,&event,sizeof(event));
-    pos=(pos+sizeof(event))&(IN_RING_SIZE-1);
+    group->last=tail->end;
+    memcpy(tail->data+tail->end,&event,sizeof(event));
+    tail->end+=sizeof(event);
     if (length) {
-        static const char zeros[16];
-        ring_write(group,pos,name,length);
-        if (event.len>length)
-            ring_write(group,(pos+length)&(IN_RING_SIZE-1),zeros,event.len-length);
+        memcpy(tail->data+tail->end,name,length);
+        memset(tail->data+tail->end+length,0,event.len-length);
+        tail->end+=event.len;
     }
+    group->queued++;
     group->used+=sizeof(event)+event.len;
     notify_readers(group);
     if (async && kernel_wait_cursor_prepare_event(&group->async_events,async,KERNEL_ASYNC_POLL_IN,NULL))
@@ -239,10 +258,10 @@ static void mark_get_locked(struct inotify_mark *mark)
         __builtin_trap();
     mark->references++;mark->group->references++;
 }
-static void remove_mark(struct inotify_mark *mark,struct inotify_mark **retired,int ignored,
-    struct kernel_wait_cursor *async)
+static void remove_mark(struct inotify_mark *mark,struct inotify_mark **retired,
+    struct kernel_wait_cursor *async,struct event_block **spare)
 {
-    if (ignored) enqueue(mark->group,mark->wd,IN_IGNORED,0,NULL,async);
+    if (async) enqueue(mark->group,mark->wd,IN_IGNORED,0,NULL,0,async,spare);
     /* A borrowed removed mark retains its traversal successor. The dispose
      * chain is separate, so concurrent removals never overwrite a walker. */
     mark->retired_next=NULL;
@@ -302,22 +321,32 @@ static void emit(struct kernel_vfs_instance *instance,uint64_t inode,uint32_t ma
 {
     struct inotify_mark *m;
     {KERNEL_RAW_SCOPE(guard,&notify_lock);m=*bucket(instance,inode);if (m) mark_get_locked(m);}
+    if (!m) return;
+    unsigned length=name?(unsigned)strlen(name)+1:0;
+    if (length>256) __builtin_trap();
+    unsigned bytes=sizeof(struct notify_event)+((length+15U)&~15U);
     while (m) {
         struct inotify_mark *next,*retired=NULL;
         struct inotify_group *group=m->group;
         struct kernel_wait_cursor async[2]={{0},{0}};
+        struct event_block *spare=NULL;
         {
             KERNEL_RAW_SCOPE(guard,&notify_lock);
+            if (m->previous && m->instance==instance && m->inode==inode &&
+                ((m->mask&mask&IN_EVENTS) || (mask&VFS_NOTIFY_DELETE_SELF)))
+                spare=prepare_events(group,&guard,bytes+
+                    ((m->mask&IN_ONESHOT || mask&VFS_NOTIFY_DELETE_SELF)?sizeof(struct notify_event):0));
             next=m->previous?m->next:m->retired_next;
             if (next) mark_get_locked(next);
             if (m->previous && m->instance==instance && m->inode==inode) {
                 if ((m->mask&mask&IN_EVENTS) && !(detached && (m->mask&IN_EXCL_UNLINK))) {
-                    enqueue(group,m->wd,mask,cookie,name,&async[0]);
-                    if (m->mask&IN_ONESHOT) remove_mark(m,&retired,1,&async[1]);
+                    enqueue(group,m->wd,mask,cookie,name,length,&async[0],&spare);
+                    if (m->mask&IN_ONESHOT) remove_mark(m,&retired,&async[1],&spare);
                 }
-                if (m->previous && (mask&VFS_NOTIFY_DELETE_SELF)) remove_mark(m,&retired,1,&async[1]);
+                if (m->previous && (mask&VFS_NOTIFY_DELETE_SELF)) remove_mark(m,&retired,&async[1],&spare);
             }
         }
+        if (spare) kernel_heap_release(group->heap,spare);
         deliver_async(group,&async[0]);deliver_async(group,&async[1]);
         dispose_marks(retired);mark_put(m);m=next;
     }
@@ -334,15 +363,19 @@ static void unmount(struct kernel_vfs_instance *instance)
             struct inotify_mark *next,*retired=NULL;
             struct inotify_group *group=m->group;
             struct kernel_wait_cursor async[2]={{0},{0}};
+            struct event_block *spare=NULL;
             {
                 KERNEL_RAW_SCOPE(guard,&notify_lock);
+                if (m->previous && m->instance==instance)
+                    spare=prepare_events(group,&guard,2*sizeof(struct notify_event));
                 next=m->previous?m->next:m->retired_next;
                 if (next)mark_get_locked(next);
                 if (m->previous && m->instance==instance) {
-                    enqueue(group,m->wd,VFS_NOTIFY_UNMOUNT,0,NULL,&async[0]);
-                    remove_mark(m,&retired,1,&async[1]);
+                    enqueue(group,m->wd,VFS_NOTIFY_UNMOUNT,0,NULL,0,&async[0],&spare);
+                    remove_mark(m,&retired,&async[1],&spare);
                 }
             }
+            if (spare) kernel_heap_release(group->heap,spare);
             deliver_async(group,&async[0]);deliver_async(group,&async[1]);
             dispose_marks(retired);mark_put(m);m=next;
         }
@@ -360,7 +393,7 @@ static void release_group(void *object)
             KERNEL_RAW_SCOPE(guard,&notify_lock);
             if (!group->marks) break;
             for (unsigned i=0;i<32 && group->marks;i++)
-                remove_mark(group->marks,&retired,0,NULL);
+                remove_mark(group->marks,&retired,NULL,NULL);
         }
         dispose_marks(retired);
     }
@@ -377,15 +410,24 @@ static int64_t read_events(struct inotify_group *group,struct kernel_mm *mm,
         struct kernel_wait_token token;
         unsigned char record[sizeof(struct notify_event)+256];
         unsigned size=0;
+        struct event_block *retired=NULL;
         {
             KERNEL_RAW_SCOPE(guard,&notify_lock);
             if (group->used) {
+                struct event_block *block=group->first;
                 struct notify_event event;
-                ring_read(group,group->head,&event,sizeof(event));
+                memcpy(&event,block->data+block->head,sizeof(event));
                 size=sizeof(event)+event.len;
                 if (size>count-done) return done?(int64_t)done:-KERNEL_EINVAL;
-                ring_read(group,group->head,record,size);
-                group->head=(group->head+size)&(IN_RING_SIZE-1);
+                memcpy(record,block->data+block->head,size);
+                block->head+=size;
+                if (block->head==block->end) {
+                    if (block->next) {
+                        group->first=block->next;
+                        retired=block;
+                    } else block->head=block->end=0;
+                }
+                group->queued--;
                 group->used-=size;
                 if (event.mask==IN_Q_OVERFLOW) group->overflow=0;
             } else if (done || (flags&IN_NONBLOCK)) {
@@ -394,6 +436,7 @@ static int64_t read_events(struct inotify_group *group,struct kernel_mm *mm,
                 return -KERNEL_EIO;
             }
         }
+        if (retired) kernel_heap_release(group->heap,retired);
         if (size) {
             size_t copied=0;
             if (kernel_copy_to_user_iov(mm,cursor,record,size,&copied) || copied!=size)
@@ -545,10 +588,19 @@ int kernel_inotify_fdinfo(const struct kernel_open_file_description *file,
     return 0;
 }
 
+static int reserve_instance(struct kernel_uid_account *account)
+{
+    KERNEL_RAW_SCOPE(guard,&notify_lock);
+    if (account->inotify_groups>=kernel_inotify_limit_get(KERNEL_INOTIFY_MAX_INSTANCES))
+        return -KERNEL_EMFILE;
+    account->inotify_groups++;
+    return 0;
+}
+
 static enum kernel_files_status create(struct kernel_files *files,uint32_t flags,int64_t *result)
 {
     if (flags&~(IN_CLOEXEC|IN_NONBLOCK)) {*result=-KERNEL_EINVAL;return 0;}
-    unsigned fd;int error;
+    unsigned fd;int error=0;
     enum kernel_files_status status=kernel_files_find_free_fd(files,&fd,&error);
     if (status || error) {*result=error;return status;}
     KERNEL_FILES_RESERVATION_SCOPE(reservation);
@@ -556,17 +608,11 @@ static enum kernel_files_status create(struct kernel_files *files,uint32_t flags
     struct inotify_group *group=NULL;
     struct kernel_open_file_description *file=NULL;
     const struct kernel_credentials *cred=kernel_credentials_current();
-    struct kernel_uid_account *account=kernel_uid_account_get(files->heap,cred->uid);
+    struct kernel_uid_account *account=kernel_uid_account_get(files->heap,cred->euid);
     if (!account) {*result=-KERNEL_ENOMEM;return 0;}
-    int charged=0;
-    {
-        KERNEL_RAW_SCOPE(guard,&notify_lock);
-        if (account->inotify_groups<IN_MAX_GROUPS) {
-            account->inotify_groups++;charged=1;
-        }
-    }
-    if (!charged) {
-        kernel_uid_account_put(account);*result=-KERNEL_EMFILE;return 0;
+    error=reserve_instance(account);
+    if (error) {
+        kernel_uid_account_put(account);*result=error;return 0;
     }
     if (kernel_heap_allocate_zeroed(files->heap,1,sizeof(*group),(void **)&group) ||
         kernel_heap_allocate_zeroed(files->heap,1,sizeof(*file),(void **)&file)) {
@@ -576,6 +622,7 @@ static enum kernel_files_status create(struct kernel_files *files,uint32_t flags
         *result=-KERNEL_ENOMEM;return 0;
     }
     group->heap=files->heap;group->references=1;group->account=account;
+    group->limit=kernel_inotify_limit_get(KERNEL_INOTIFY_MAX_EVENTS);
     kernel_wait_queue_init(&group->queue);
     kernel_wait_queue_init(&group->async_events);
     file->heap=files->heap;file->references=1;file->kind=KERNEL_OPEN_FILE_KIND_INOTIFY;
@@ -592,7 +639,7 @@ static enum kernel_files_status create(struct kernel_files *files,uint32_t flags
 }
 
 static int watch_install(struct inotify_group *group,struct kernel_vfs_instance *instance,
-    uint64_t inode,uint32_t mask,struct inotify_mark *candidate,unsigned char **ring)
+    uint64_t inode,uint32_t mask,struct inotify_mark *candidate,struct event_block **first)
 {
     struct inotify_mark **head=bucket(instance,inode);
     for (struct inotify_mark *m=*head;m;m=m->next) {
@@ -602,14 +649,17 @@ static int watch_install(struct inotify_group *group,struct kernel_vfs_instance 
         m->mask=(mask&IN_MASK_ADD)?m->mask|bits:bits;
         return m->wd;
     }
+    if (group->account->inotify_marks>=kernel_inotify_limit_get(KERNEL_INOTIFY_MAX_WATCHES) ||
+        group->next_wd==INT32_MAX) return -KERNEL_ENOSPC;
     if (!candidate) return -KERNEL_ENOMEM;
-    if (group->account->inotify_marks==IN_MAX_MARKS || group->next_wd==INT32_MAX) return -KERNEL_ENOSPC;
     /* Publish the first mark and its event storage together. Each producer
      * writes the header, name and padding before increasing used. */
-    if (!group->ring) {
-        if (!*ring) return -KERNEL_ENOMEM;
-        group->ring=*ring;
-        *ring=NULL;
+    if (!group->first) {
+        if (!*first) return -KERNEL_ENOMEM;
+        group->first=group->tail=*first;
+        group->first->next=NULL;
+        group->first->head=group->first->end=0;
+        *first=NULL;
     }
     candidate->group=group;candidate->instance=instance;candidate->inode=inode;
     candidate->mask=mask&(IN_EVENTS|IN_ONESHOT|IN_EXCL_UNLINK);
@@ -652,27 +702,26 @@ static int watch_add(struct inotify_group *group,const struct kernel_fs_context 
         error=-KERNEL_ENOTDIR;
     else error=kernel_vfs_path_permission(path,KERNEL_VFS_MAY_READ);
     if (!error) {
-        bool need_ring;
+        bool need_block;
         {
             KERNEL_RAW_SCOPE(guard,&notify_lock);
-            need_ring=!group->ring;
-            error=need_ring ? -KERNEL_ENOMEM :
-                watch_install(group,node->instance,node->inode,mask,NULL,NULL);
+            need_block=!group->first;
+            error=watch_install(group,node->instance,node->inode,mask,NULL,NULL);
         }
         if (error==-KERNEL_ENOMEM) {
             struct inotify_mark *candidate=NULL;
             if (!kernel_heap_allocate(group->heap,sizeof(*candidate),(void **)&candidate)) {
-                unsigned char *ring=NULL;
-                if (need_ring) (void)kernel_heap_allocate(group->heap,IN_RING_SIZE,(void **)&ring);
+                struct event_block *first=NULL;
+                if (need_block) (void)kernel_heap_allocate(group->heap,sizeof(*first),(void **)&first);
                 candidate->heap=group->heap;
                 const struct kernel_vfs_export_ops *export = node->instance->ops->export;
                 candidate->generation = export ? export->generation(node) : 0;
                 {
                     KERNEL_RAW_SCOPE(guard,&notify_lock);
-                    error=watch_install(group,node->instance,node->inode,mask,candidate,&ring);
+                    error=watch_install(group,node->instance,node->inode,mask,candidate,&first);
                     if (candidate==group->marks) candidate=NULL;
                 }
-                if (ring) kernel_heap_release(group->heap,ring);
+                if (first) kernel_heap_release(group->heap,first);
                 if (candidate) kernel_heap_release(group->heap,candidate);
             }
         }
@@ -685,9 +734,11 @@ static int watch_remove(struct inotify_group *group,int wd)
 {
     struct inotify_mark *retired=NULL;
     struct kernel_wait_cursor async={0};
+    struct event_block *spare=NULL;
     int result=-KERNEL_EINVAL;
     {
         KERNEL_RAW_SCOPE(guard,&notify_lock);
+        if (group->first) spare=prepare_events(group,&guard,sizeof(struct notify_event));
         struct inotify_mark *m=group->descriptors[descriptor_slot(wd)];
         while (m && m->wd!=wd) m=m->wd_next;
         if (!m && !RB_EMPTY(&group->overflow_descriptors)) {
@@ -695,10 +746,11 @@ static int watch_remove(struct inotify_group *group,int wd)
             m=RB_FIND(inotify_descriptors,&group->overflow_descriptors,&key);
         }
         if (m) {
-            remove_mark(m,&retired,1,&async);
+            remove_mark(m,&retired,&async,&spare);
             result=0;
         }
     }
+    if (spare) kernel_heap_release(group->heap,spare);
     deliver_async(group,&async);dispose_marks(retired);drain_notifications();
     return result;
 }

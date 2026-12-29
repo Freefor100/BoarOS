@@ -96,8 +96,9 @@
   ```c
   int inotify_init1(int flags);
   ```
-- **创建实例**。传入 `0` 时，无事件可读的 `read()` 会等待。设置 `IN_NONBLOCK` 后，空队列上的读取返回 `EAGAIN`（当前无数据）。`IN_CLOEXEC` 使描述符在成功执行新程序时关闭。每个真实用户最多创建 128 个实例，达到上限时返回 `EMFILE`。
-- **事件存储**。首次成功添加监视项时，内核为实例分配 64 KiB 的环形缓冲区。若分配失败，`inotify_add_watch()` 返回 `ENOMEM`（内存不足），调用者可以用原描述符重试。移除最后一个监视项后仍可读出已入队的事件。队列溢出时，应用可以读到 `IN_Q_OVERFLOW` 事件。
+- **创建实例**。传入 `0` 时，无事件可读的 `read()` 会等待。设置 `IN_NONBLOCK` 后，空队列上的读取返回 `EAGAIN`（当前无数据）。`IN_CLOEXEC` 使描述符在成功执行新程序时关闭。
+- **资源限额**。管理员可在 `/proc/sys/fs/inotify/` 下调整三个限额。内核按创建实例时的有效用户身份计费。默认每个用户可以持有 128 个实例（`max_user_instances`），所有实例合计可以登记 65,536 个监视项（`max_user_watches`）。下调限额不会撤销已有的监视。达到上限后，新建实例返回 `EMFILE`，新增监视项返回 `ENOSPC`。
+- **事件丢失**。实例在创建时读取 `max_queued_events`，默认允许积压 16,384 条事件。后续修改只影响新实例。队列满或无法继续分配存储时，内核丢弃新事件，保留一条监视编号为 `-1` 的 `IN_Q_OVERFLOW` 通知。依赖事件维护目录副本的程序读到这条通知后，需要重新扫描目录以找回遗漏的变更。
 
 ## `inotify_add_watch`
 
@@ -105,7 +106,7 @@
   ```c
   int inotify_add_watch(int fd, const char *pathname, uint32_t mask);
   ```
-- **支持范围与限制**：支持标准全部 `IN_*` 文件事件（`ACCESS`、`MODIFY`、`ATTRIB`、`CLOSE_*`、`OPEN`、`MOVED_*`、`CREATE`、`DELETE`、`DELETE_SELF`、`MOVE_SELF`）及修饰标志 `ONLYDIR`、`DONT_FOLLOW`、`EXCL_UNLINK`、`MASK_CREATE`（互斥 `MASK_ADD`）、`ONESHOT`。每 UID 最多 `65536` 个 watch；支持 `ioctl(fd, FIONREAD, &bytes)` 查询待读字节数。
+- **监视范围**。支持标准 `IN_*` 文件事件（`ACCESS`、`MODIFY`、`ATTRIB`、`CLOSE_*`、`OPEN`、`MOVED_*`、`CREATE`、`DELETE`、`DELETE_SELF`、`MOVE_SELF`）及修饰标志 `ONLYDIR`、`DONT_FOLLOW`、`EXCL_UNLINK`、`MASK_CREATE`（互斥 `MASK_ADD`）、`ONESHOT`。更新同一实例已有监视项的掩码不消耗新名额。`ioctl(fd, FIONREAD, &bytes)` 可以查询待读字节数。
 
 ## `inotify_rm_watch`
 

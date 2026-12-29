@@ -1360,7 +1360,8 @@ static int statfs(struct kernel_vfs_mount *mount, struct kernel_vfs_statfs *stat
     KERNEL_LOCK_SCOPE(g); kernel_mutex_lock(&m->metadata, &g);
     *stat = (struct kernel_vfs_statfs){.type = 0x4d44, .block_size = m->cluster_size,
         .blocks = m->cluster_count, .free_blocks = m->free_clusters, .available_blocks = m->free_clusters,
-        .fsid = mount->id, .name_length = 255, .flags = m->instance.read_only ? 1 : 0};
+        /* VFAT statfs reports FAT_LFN_LEN times Linux's worst-case charset width. */
+        .fsid = mount->id, .name_length = 255U * 6U, .flags = m->instance.read_only ? 1 : 0};
     return fat_error(&m->instance);
 }
 static int time_not_after(struct kernel_vfs_timespec a, struct kernel_vfs_timespec b)
