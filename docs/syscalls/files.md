@@ -173,11 +173,12 @@ long ret = syscall(SYS_setxattrat, dirfd, "report", 0,
   ```
 - **支持命令范围**：
   - `F_DUPFD(0)` 和 `F_DUPFD_CLOEXEC(1030)` 复制描述符。`fcntl(fd, F_DUPFD_QUERY, other)`（命令号 1027）判断两个描述符是否引用同一个打开文件描述。由 `dup(fd)` 得到的副本返回 1，两次独立打开同一个文件返回 0，任一描述符无效时返回 `EBADF`。
+  - `fcntl(fd, F_CREATED_QUERY)`（命令号 1028）查询这次打开是否新建了有名文件。两个进程先后调用 `open("log", O_RDWR | O_CREAT, 0600)`，如果文件原来不存在，创建者查询得到 1，打开已有文件的一方得到 0。复制创建者的描述符后，副本仍指向同一份打开文件描述，查询也得到 1。用 `O_TMPFILE` 创建匿名文件时得到 0。
   - `F_GETFD(1)` 和 `F_SETFD(2)` 操作单个描述符的标志。`F_GETFL(3)` 和 `F_SETFL(4)` 操作共享的文件状态标志，管道写端可以通过后者切换分包模式。
   - 锁：`F_GETLK(5)` / `F_SETLK(6)` / `F_SETLKW(7)` 及 `F_OFD_GETLK(36)` / `F_OFD_SETLK(37)` / `F_OFD_SETLKW(38)`（OFD 要求 `l_pid == 0`，死锁检测链长上限 `10`）。
   - 异步与租约：`F_SETOWN(8)`、`GETOWN(9)`、`SETSIG(10)`、`GETSIG(11)`、`SETOWN_EX(15)`、`GETOWN_EX(16)`、`F_SETLEASE(1024)`、`GETLEASE(1025)`。
   - 密封与管道：`F_ADD_SEALS(1033)`/`GET_SEALS(1034)`（仅 `tmpfs`/`hugetlbfs` 可写 `MFD_ALLOW_SEALING` 文件）及 `F_SETPIPE_SZ(1031)`/`GETPIPE_SZ(1032)`（非特权封顶 `1 MiB`）。
-  - **限制**：`O_PATH` 仅允许 `GETFD`/`SETFD`/`GETFL`/`DUPFD*`（其余 `-EBADF`）；其它未列 `cmd` 返 `-EINVAL`。
+  - **限制**：`O_PATH` 仅允许 `GETFD`/`SETFD`/`GETFL`/`DUPFD*` 和 `F_CREATED_QUERY`（其余 `-EBADF`）；其它未列 `cmd` 返 `-EINVAL`。
 
 ## `ioctl`
 

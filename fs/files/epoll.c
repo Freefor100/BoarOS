@@ -439,6 +439,40 @@ static struct kernel_epoll_item *epoll_find_item(
     return 0;
 }
 
+/* A watched descriptor can be closed and its number reused while a dup
+ * still owns the original target. The index orders equal numbers by file.
+ * Return only an identity, never a dereferenceable loan across unlock. */
+int kernel_epoll_target_identity(struct kernel_open_file_description *file,
+    int fd, uint32_t offset, uintptr_t *identity)
+{
+    if (file->kind != KERNEL_OPEN_FILE_KIND_EPOLL) return -KERNEL_EINVAL;
+    EPOLL_STATE(guard);
+    struct kernel_epoll_item *item = NULL;
+    for (struct kernel_epoll_item *p = file->epoll->items_root; p;) {
+        if (p->target_fd < fd) p = p->index_right;
+        else {
+            if (p->target_fd == fd) item = p;
+            p = p->index_left;
+        }
+    }
+    while (item && item->target_fd == fd) {
+        if (!offset) {
+            *identity = (uintptr_t)item->target_file;
+            return 0;
+        }
+        --offset;
+        if (item->index_right) {
+            item = item->index_right;
+            while (item->index_left) item = item->index_left;
+        } else {
+            while (item->index_parent && item == item->index_parent->index_right)
+                item = item->index_parent;
+            item = item->index_parent;
+        }
+    }
+    return -KERNEL_ENOENT;
+}
+
 struct epoll_down_frame {
     struct kernel_epoll_item *item;
     int depth;

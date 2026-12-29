@@ -10,17 +10,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/sem.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifndef SYS_kcmp
 #define SYS_kcmp 272
+#endif
+#ifndef F_CREATED_QUERY
+#define F_CREATED_QUERY 1028
 #endif
 #define FILE_OBJECT 0
 #define VM_OBJECT 1
@@ -33,7 +36,6 @@
 #define CHECK(x) do {if(!(x)){dprintf(2,"KCMP FAIL line=%d errno=%d %s\n",__LINE__,errno,#x);_exit(1);}}while(0)
 #define ERROR(x,e) do {errno=0;CHECK((x)==-1&&errno==(e));}while(0)
 static unsigned cases;
-static int boaros;
 static long compare(pid_t a,pid_t b,int type,unsigned long x,unsigned long y)
 {return syscall(SYS_kcmp,a,b,type,x,y);}
 static void pass(const char *name){printf("KCMP CASE %s PASS\n",name);cases++;}
@@ -57,11 +59,50 @@ static void self_abi(int fd)
     ERROR(compare(me,me,FILE_OBJECT,fd,UINT32_MAX),EBADF);
     CHECK(!compare(me,me,FILE_OBJECT,((unsigned long)1<<32)|(unsigned)fd,fd));
     CHECK(!compare(me,me,FILE_OBJECT,fd,((unsigned long)1<<32)|(unsigned)fd));
-    if(boaros)ERROR(compare(me,me,EPOLL_OBJECT,0,UINT64_MAX),EOPNOTSUPP);
+    ERROR(compare(me,me,EPOLL_OBJECT,0,UINT64_MAX),EFAULT);
     pass("abi-lookup-type-fd-width");
+}
+static void watched_number(void)
+{
+    int a[2],b[2],ep=epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep>=0&&!pipe(a)&&!pipe(b));
+    int held=dup(a[0]);CHECK(held>=0);
+    struct epoll_event ev={.events=EPOLLIN};
+    struct {uint32_t efd,tfd,toff;} slot={ep,a[0],0};
+    pid_t me=getpid();
+    ERROR(compare(me,me,EPOLL_OBJECT,held,(uintptr_t)&slot),ENOENT);
+    CHECK(!epoll_ctl(ep,EPOLL_CTL_ADD,a[0],&ev));
+    CHECK(dup2(b[0],a[0])==a[0]&&!compare(me,me,EPOLL_OBJECT,held,(uintptr_t)&slot));
+    CHECK(!epoll_ctl(ep,EPOLL_CTL_ADD,a[0],&ev));
+    long first=compare(me,me,EPOLL_OBJECT,held,(uintptr_t)&slot);
+    slot.toff=1;
+    long second=compare(me,me,EPOLL_OBJECT,held,(uintptr_t)&slot);
+    CHECK((!first)!=(!second) && (first|second)==compare(me,me,FILE_OBJECT,held,b[0]));
+    slot.toff=2;
+    ERROR(compare(me,me,EPOLL_OBJECT,held,(uintptr_t)&slot),ENOENT);
+    CHECK(!close(held));
+    slot.toff=0;
+    CHECK(!compare(me,me,EPOLL_OBJECT,b[0],(uintptr_t)&slot));
+    ERROR(compare(me,me,EPOLL_OBJECT,held,(uintptr_t)&slot),EBADF);
+    slot.efd=b[1];
+    ERROR(compare(me,me,EPOLL_OBJECT,b[0],(uintptr_t)&slot),EINVAL);
+    slot.efd=UINT32_MAX;
+    ERROR(compare(me,me,EPOLL_OBJECT,b[0],(uintptr_t)&slot),EBADF);
+    CHECK(!close(a[0])&&!close(a[1])&&!close(b[0])&&!close(b[1])&&!close(ep));
+    pass("epoll-duplicate-watch-number");
 }
 static void ofd(int fd)
 {
+    int made=open("/kcmp-new",O_CREAT|O_EXCL|O_RDWR,0600);
+    int alias=dup(made),existing=open("/kcmp-new",O_CREAT|O_RDWR,0600);
+    int path=open("/kcmp-new",O_PATH);
+    CHECK(made>=0 && alias>=0 && existing>=0 && path>=0);
+    CHECK(syscall(SYS_fcntl,made,F_CREATED_QUERY,0)==1 && !close(made));
+    CHECK(syscall(SYS_fcntl,alias,F_CREATED_QUERY,0)==1);
+    CHECK(syscall(SYS_fcntl,existing,F_CREATED_QUERY,0)==0);
+    CHECK(syscall(SYS_fcntl,path,F_CREATED_QUERY,0)==0);
+    ERROR(syscall(SYS_fcntl,made,F_CREATED_QUERY,0),EBADF);
+    CHECK(!unlink("/kcmp-new") && !close(alias) && !close(existing) && !close(path));
     int copy=dup(fd),again=open("/kcmp-data",O_RDWR),third=open("/kcmp-data",O_RDWR);
     CHECK(copy>=0&&again>=0&&third>=0&&!compare(getpid(),getpid(),FILE_OBJECT,fd,copy));
     CHECK(lseek(copy,3,SEEK_SET)==3&&lseek(fd,0,SEEK_CUR)==3);
@@ -217,9 +258,8 @@ int main(int argc,char **argv)
     setvbuf(stdout,0,_IONBF,0);
     if(argc==4&&!strcmp(argv[1],"--exec")){token(atoi(argv[2]),'e');expect(atoi(argv[3]),'x');return 0;}
     if(getpid()==1){CHECK(!mkdir("/proc",0555)||errno==EEXIST);CHECK(!mount("proc","/proc","proc",0,0));}
-    struct utsname name;CHECK(!uname(&name));boaros=strstr(name.release,"boaros")!=NULL;
     int fd=open("/kcmp-data",O_CREAT|O_RDWR|O_TRUNC,0600);CHECK(fd>=0&&write(fd,"same-ofd",8)==8);
-    self_abi(fd);ofd(fd);fork_lazy(fd);vfork_query(fd);shared_fs();thread_objects(fd);semaphore_undo();permissions(fd);nonleader_exec(fd);zombie_resources(fd);
+    self_abi(fd);watched_number();ofd(fd);fork_lazy(fd);vfork_query(fd);shared_fs();thread_objects(fd);semaphore_undo();permissions(fd);nonleader_exec(fd);zombie_resources(fd);
     CHECK(!close(fd)&&!unlink("/kcmp-data"));printf("KCMP END %u\n",cases);
     if(getpid()==1){sync();reboot(RB_POWER_OFF);}return 0;
 }

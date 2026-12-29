@@ -376,6 +376,7 @@ static enum kernel_files_status finish_open(struct kernel_files *files,
     }
 
 Finish_open:
+    description->created_name = created && (flags & LINUX_O_CREAT);
     /* Linux treats the internal __O_SYNC bit as implying O_DSYNC. */
     if ((flags & (LINUX_O_SYNC & ~LINUX_O_DSYNC)) != 0U)
         flags |= LINUX_O_DSYNC;

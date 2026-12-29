@@ -53,8 +53,41 @@ void scheduler_task_put(struct kernel_task *task)
 {assert(!cpu.raw_locks&&task->storage_borrows);__atomic_fetch_sub(&task->storage_borrows,1,__ATOMIC_RELAXED);__atomic_fetch_sub(&borrows,1,__ATOMIC_RELAXED);}
 int kernel_credentials_may_access_locked(const struct kernel_task *from,const struct kernel_task *to,int fs)
 {assert(from==running&&(to==&tasks[0]||to==&tasks[1])&&!fs&&cpu.raw_locks);return !(denied&&to==&tasks[1]);}
+const struct kernel_credentials *kernel_credentials_task_locked(const struct kernel_task *task)
+{assert(cpu.raw_locks);return task->credentials;}
+void kernel_cgroup_task_depart_locked(struct kernel_cgroup *group)
+{(void)group;assert(!"unexpected cgroup in kcmp fixture");}
 int kernel_files_is_live(const struct kernel_files *files)
 {return files->state==KERNEL_FILES_LIVE&&files->record;}
+static uint32_t slot[3];
+static unsigned pins;
+enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *mm,void *to,
+    uint64_t from,size_t size,size_t *copied)
+{
+    assert(!cpu.raw_locks && mm==&running->mm && size==sizeof(slot));
+    if(from!=(uintptr_t)slot)return KERNEL_UACCESS_STATUS_FAULT;
+    memcpy(to,slot,size);*copied=size;return KERNEL_UACCESS_STATUS_OK;
+}
+struct kernel_open_file_description *kernel_files_hold_fd(struct kernel_files *files,
+    int64_t fd, struct kernel_files_pin_guard *guard)
+{
+    KERNEL_FILES_SCOPE(scope,files);
+    if(fd<0 || fd>=4 || !files->record->slots[fd].description)return NULL;
+    guard->files=files;guard->description=files->record->slots[fd].description;
+    pins++;return guard->description;
+}
+void kernel_files_pin_guard_release(struct kernel_files_pin_guard *guard)
+{
+    assert(!cpu.raw_locks);
+    if(guard->description){assert(guard->files==&running->files && pins);pins--;}
+}
+int kernel_epoll_target_identity(struct kernel_open_file_description *file,int fd,
+    uint32_t off,uintptr_t *out)
+{
+    assert(!cpu.raw_locks && pins==2 && file==&descriptions[1]);
+    if(fd!=13 || off)return -KERNEL_ENOENT;
+    *out=(uintptr_t)&descriptions[0];return 0;
+}
 enum kernel_random_status kernel_random_fill(void *out,size_t size)
 {assert(!cpu.raw_locks);for(size_t i=0;i<size;i++)((unsigned char *)out)[i]=(unsigned char)(i*71+11);return 0;}
 void clear_page(void *page){memset(page,0,BOAROS_PAGE_SIZE);}
@@ -121,7 +154,16 @@ static void semantics(void)
     assert(query(10,11,KCMP_SYSVSEM,0,0)==0);
     assert(query(10,11,KCMP_FILE,4,0)==-KERNEL_EBADF);
     assert(query(10,11,KCMP_IO,0,0)==0);
-    assert(query(10,11,KCMP_EPOLL_TFD,0,UINT64_MAX)==-KERNEL_EOPNOTSUPP);
+    assert(query(10,11,KCMP_EPOLL_TFD,0,UINT64_MAX)==-KERNEL_EFAULT);
+    slot[0]=1;slot[1]=13;
+    assert(query(10,11,KCMP_EPOLL_TFD,0,(uintptr_t)slot)==0 && !pins);
+    slot[2]=1;
+    assert(query(10,11,KCMP_EPOLL_TFD,0,(uintptr_t)slot)==-KERNEL_ENOENT && !pins);
+    slot[0]=4;
+    assert(query(10,11,KCMP_EPOLL_TFD,0,(uintptr_t)slot)==-KERNEL_EBADF && !pins);
+    slot[0]=1; change_security=1;
+    assert(query(10,11,KCMP_EPOLL_TFD,0,(uintptr_t)slot)==-KERNEL_EPERM && !pins);
+    assert(query(10,11,KCMP_EPOLL_TFD,0,UINT64_MAX)==-KERNEL_EPERM);denied=0;
     assert(query(-1,11,999,0,0)==-KERNEL_ESRCH);
     denied=1;assert(query(10,11,999,0,0)==-KERNEL_EPERM);denied=0;
     assert(query(10,11,999,0,0)==-KERNEL_EINVAL);

@@ -106,8 +106,7 @@ enum kernel_syscall_status syscall_handle_rt_sigaction(
     enum kernel_signal_status status;
 
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    if (request->arguments[3] != LINUX_SIGSET_SIZE || sig == 0U ||
-        sig > KERNEL_SIGNAL_COUNT || sig == 9U || sig == 19U) {
+    if (request->arguments[3] != LINUX_SIGSET_SIZE) {
         decoded->value = -KERNEL_EINVAL;
         return KERNEL_SYSCALL_STATUS_OK;
     }
@@ -122,20 +121,30 @@ enum kernel_syscall_status syscall_handle_rt_sigaction(
         if (copy_status != KERNEL_UACCESS_STATUS_OK) {
             return signal_copy_error(copy_status, decoded);
         }
+        const uint64_t supported = LINUX_SA_NOCLDSTOP | LINUX_SA_NOCLDWAIT | LINUX_SA_SIGINFO |
+            LINUX_SA_EXPOSE_TAGBITS | LINUX_SA_ONSTACK | LINUX_SA_RESTART |
 #if defined(BOAROS_ARCH_AARCH64)
-        action.flags &= LINUX_SA_NOCLDSTOP | LINUX_SA_NOCLDWAIT | LINUX_SA_SIGINFO |
-            LINUX_SA_EXPOSE_TAGBITS | LINUX_SA_RESTORER | LINUX_SA_ONSTACK | LINUX_SA_RESTART |
-            LINUX_SA_NODEFER | LINUX_SA_RESETHAND;
+            LINUX_SA_RESTORER |
 #endif
+            LINUX_SA_NODEFER | LINUX_SA_RESETHAND;
+        action.flags &= supported;
+    }
+    /* Linux imports act before checking the signal. SIGKILL and SIGSTOP
+     * have a readable disposition, but cannot be caught or ignored. */
+    if (!sig || sig > KERNEL_SIGNAL_COUNT || (input && (sig == 9U || sig == 19U))) {
+        decoded->value = -KERNEL_EINVAL;
+        return KERNEL_SYSCALL_STATUS_OK;
     }
     if (input != 0U) {
-        if (kernel_signal_try_set_private_action(caller, sig, &action, &old_action)) {
+        struct kernel_linux_sigaction *previous = output ? &old_action : NULL;
+        if (kernel_signal_try_set_private_action(caller, sig, &action, previous)) {
             status = KERNEL_SIGNAL_STATUS_OK;
         } else {
             KERNEL_SERVICE_SCOPE(service);
-            status = kernel_signal_set_action(caller, sig, &action, &old_action);
+            status = kernel_signal_set_action(caller, sig, &action, previous);
         }
-    } else status = kernel_signal_get_action(caller, sig, &old_action);
+    } else if (output) status = kernel_signal_get_action(caller, sig, &old_action);
+    else return signal_result(KERNEL_SIGNAL_STATUS_OK, decoded);
     if (status != KERNEL_SIGNAL_STATUS_OK) return signal_result(status, decoded);
     if (output != 0U) {
         copy_status = signal_copy_to_user(mm, output, &old_action,

@@ -103,6 +103,8 @@ struct kernel_epoll_wait_request {
 };
 
 enum kernel_files_status kernel_epoll_destroy(struct kernel_epoll *epoll);
+int kernel_epoll_target_identity(struct kernel_open_file_description *file,
+    int fd, uint32_t offset, uintptr_t *identity);
 
 void kernel_epoll_notify_file_release(
     struct kernel_open_file_description *file);

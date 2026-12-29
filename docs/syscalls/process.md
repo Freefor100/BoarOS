@@ -359,7 +359,16 @@
   ```c
   long cmp = syscall(SYS_kcmp, pid1, pid2, KCMP_FILE, fd1, fd2);
   ```
-- **支持与不支持**：支持比较 `KCMP_FILE(0)`、`VM(1)`、`FILES(2)`、`FS(3)`、`SIGHAND(4)`、`IO(5)` 与 `SYSVSEM(6)`（相等返 `0`，指针顺序返 `1`/`2`）；**不支持 `KCMP_EPOLL_TFD(7)`（返 `-EOPNOTSUPP`）**。
+内核先核实调用者是否有权检查这两个进程。两个描述符指向同一份打开文件描述时，`KCMP_FILE` 返回 0。返回 1 或 2 说明对象不同，交换两侧参数后顺序相反。还可比较地址空间（`KCMP_VM`）、描述符表（`KCMP_FILES`）、文件系统上下文（`KCMP_FS`）、信号处理表（`KCMP_SIGHAND`）、输入输出上下文（`KCMP_IO`）和信号量撤销记录（`KCMP_SYSVSEM`）。
+
+`KCMP_EPOLL_TFD` 用于判断第一个进程的文件是否正由第二个进程的 `epoll` 实例监听。例如，第二个进程以描述符 5 登记管道读端，保留它的副本后关闭 5。即使随后另一个套接字也拿到 5 并登记到同一实例，旧管道的监听仍然有效。
+
+```c
+struct kcmp_epoll_slot slot = { .efd = epfd, .tfd = 5, .toff = 0 };
+long cmp = syscall(SYS_kcmp, pid1, pid2, KCMP_EPOLL_TFD, fd1, &slot);
+```
+
+`efd` 是第二个进程的监听实例描述符，`tfd` 是登记时使用的号码，`toff` 是相同号码下从零开始的序号。遍历这些登记项时，比较结果为 0 的那一项指向 `fd1` 所引用的对象。没有该序号时返回 `ENOENT`，实例描述符指向普通文件时返回 `EINVAL`，任一待查询的描述符无效时返回 `EBADF`。
 
 ## `sched_setattr`
 

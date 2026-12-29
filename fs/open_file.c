@@ -710,6 +710,7 @@ void kernel_open_file_init_cached(struct kernel_open_file_description *file,
         file->vfs_closed = 0;
         file->notify_opened = 0;
         file->read_advice = 0;
+        file->created_name = false;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
         file->read_end = 0;
         file->readahead_cookie = 0;

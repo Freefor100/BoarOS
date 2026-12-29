@@ -88,14 +88,17 @@ BoarOS 仅使用标准 Linux `64` 位信号位图（`sigset_t` 固定占用 `8` 
     - `SA_NOCLDSTOP(0x1)`：子进程被停止/继续时不向父进程发送 `SIGCHLD`。
     - `SA_NOCLDWAIT(0x2)`：子进程退出后直接收割不留僵尸进程（等待调用返回 `-ECHILD`）。
     - `SA_SIGINFO(0x4)`：表明处理器期望三参数 `(sig, siginfo_t *, ucontext_t *)` 签名。
-    - `SA_EXPOSE_TAGBITS(0x800)`（AArch64）：缺页或异常信号交付时在 `siginfo.si_addr` 中保留带标签指针的最高字节标签。
+    - `SA_EXPOSE_TAGBITS(0x800)` 允许保留故障地址中的架构标签位。三种架构均接受该标志，AArch64 上带标签的指针会影响信号处理函数看到的故障地址。
     - `SA_RESTORER(0x04000000)`（AArch64）：指示用户传入自定义 `sa_restorer` 返回跳板（否则由内核使用 vDSO 跳板）。
     - `SA_ONSTACK(0x08000000)`：若已启用则切换至 `sigaltstack` 执行处理器。
     - `SA_RESTART(0x10000000)`：对可重启系统调用返回 `-ERESTARTSYS` 时自动重启。
     - `SA_NODEFER(0x40000000)`：执行处理器期间不自动把当前信号加入阻塞掩码。
     - `SA_RESETHAND(0x80000000)`：触发一次后将处理器复位为 `SIG_DFL`（并忽略当前次 `SA_NODEFER` 外掩码保留规则）。
 - **BoarOS 支持范围与限制**：
-  - 在 RV64 与 LA64 原生 ABI 下，**内核固定采用内部 vDSO（虚拟动态共享对象，Virtual Dynamic Shared Object）内的 `sigreturn` 跳板作为返回地址，不接收 `sa_restorer` 字段**；AArch64 接受 32 字节布局中的 `sa_restorer` 并按需回退 vDSO 跳板。投递信号时无论是否显式携带 `SA_SIGINFO` 均完整填充三参数用户信号帧（[arch/riscv/signal.c](../../arch/riscv/signal.c)、[arch/loongarch/signal.c](../../arch/loongarch/signal.c)、[arch/aarch64/signal.c](../../arch/aarch64/signal.c)）。未知 `sa_flags` 位会被原样保存并返回，不予报错拒绝。试图安装 `SIGKILL`/`SIGSTOP` 处理器或 `sigsetsize != 8` 返回 `-EINVAL`。
+  - 在 RV64 与 LA64 原生 ABI 下，**内核固定采用内部 vDSO（虚拟动态共享对象，Virtual Dynamic Shared Object）内的 `sigreturn` 跳板作为返回地址，不接收 `sa_restorer` 字段**；AArch64 接受 32 字节布局中的 `sa_restorer` 并按需回退 vDSO 跳板。投递信号时无论是否显式携带 `SA_SIGINFO` 均完整填充三参数用户信号帧（[arch/riscv/signal.c](../../arch/riscv/signal.c)、[arch/loongarch/signal.c](../../arch/loongarch/signal.c)、[arch/aarch64/signal.c](../../arch/aarch64/signal.c)）。
+  - 只想查询时可调用 `syscall(SYS_rt_sigaction, SIGKILL, NULL, &koldact, 8UL)`。内核返回默认处理方式。把第三个参数换成有效的新处理方式指针，就会收到 `EINVAL`，因为应用不能改变 `SIGKILL` 的处理方式。`SIGSTOP` 也遵守这一规则。
+  - 应用探测新标志时，可以在安装处理函数时同时设置 `SA_UNSUPPORTED`（0x400）和待探测的标志，再查询刚安装的处理方式。内核在保存时清除 `SA_UNSUPPORTED` 和不认识的位，读回的掩码中只保留该架构支持的标志。
+  - 内核先检查信号集长度是否为 8 字节，再读取新处理方式，随后校验信号编号。新处理方式的地址不可读时返回 `EFAULT`。如果只是最后写回旧处理方式时发生地址故障，新设置已经生效。
 
 ## `rt_sigprocmask`
 

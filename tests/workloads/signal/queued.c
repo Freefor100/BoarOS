@@ -104,6 +104,28 @@ static void send_limits(void)
     int status;CHECK(waitpid(child,&status,0)==child && !status);
     CHECK(!sigprocmask(SIG_SETMASK,&old,0));
 }
+static void raw_disposition(void)
+{
+    struct action {
+        uint64_t handler,flags;
+#if defined(__aarch64__)
+        uint64_t restorer;
+#endif
+        uint64_t mask;
+    } old,got,action={.handler=(uintptr_t)SIG_IGN,
+        .flags=SA_RESTART|0x400U|0x800U|(UINT64_C(1)<<59)};
+    for (int sig=SIGKILL;;sig=SIGSTOP) {
+        CHECK(!syscall(SYS_rt_sigaction,sig,NULL,&got,8UL));
+        CHECK(got.handler==(uintptr_t)SIG_DFL);
+        CHECK(error(syscall(SYS_rt_sigaction,sig,&action,NULL,8UL),EINVAL));
+        CHECK(error(syscall(SYS_rt_sigaction,sig,(void *)-1,NULL,8UL),EFAULT));
+        if (sig==SIGSTOP) break;
+    }
+    CHECK(!syscall(SYS_rt_sigaction,SIGUSR2,&action,&old,8UL));
+    CHECK(!syscall(SYS_rt_sigaction,SIGUSR2,NULL,&got,8UL));
+    CHECK(got.flags==(SA_RESTART|0x800U));
+    CHECK(!syscall(SYS_rt_sigaction,SIGUSR2,&old,NULL,8UL));
+}
 static void reserved_numbers(void)
 {
     uint64_t mask=(UINT64_C(1)<<31)|(UINT64_C(1)<<63),old;
@@ -170,6 +192,7 @@ int main(int argc,char **argv)
     FILE *selection=fopen("/queued-select","r");if(selection){char name[16]={0};fscanf(selection,"%15s",name);fclose(selection);
         if(!strcmp(name,"fatal"))queued_fatal();else if(!strcmp(name,"times"))queued_child_times();else if(!strcmp(name,"life"))queued_lifecycle();else CHECK(0);
         printf("QUEUED END failures=%u\n",failures);return failures?1:0;}
+    raw_disposition();
     if(getpid()==1)init_signal_policy();
     queued_observe();pending();payload();import_bounds();send_limits();reserved_numbers();signal_fd_cases();queued_threads();queued_lifecycle();queued_child_times();queued_fatal();queued_competition();queued_control_cases();queued_observe_finish();
     if(getpid()==1 && !failures){

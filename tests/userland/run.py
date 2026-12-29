@@ -451,7 +451,7 @@ def madvise_output(raw):
     lines=[line for line in raw.replace('\r','').splitlines() if line.startswith('MADVISE ')]
     return lines==[*(f'MADVISE CASE {name} PASS' for name in MADVISE_CASES),'MADVISE END 29']
 
-KCMP_CASES=('abi-lookup-type-fd-width','real-ofd-dup-offset-stable-order',
+KCMP_CASES=('abi-lookup-type-fd-width','epoll-duplicate-watch-number','real-ofd-dup-offset-stable-order',
     'fork-empty-sighand-lazy-identity','vfork-shared-vm-independent-tables','clone-fs-shared-object',
     'pthread-shared-resources-tid-retirement','sysvsem-empty-shared-last-owner-undo',
     'both-target-realcreds-before-type-fd','nonleader-exec-identity-ofd-cloexec',
@@ -473,7 +473,7 @@ def vdso_dontneed_output(raw):
 
 def kcmp_output(raw):
     lines=[line for line in raw.replace('\r','').splitlines() if line.startswith('KCMP ')]
-    return lines==[*(f'KCMP CASE {name} PASS' for name in KCMP_CASES),'KCMP END 10']
+    return lines==[*(f'KCMP CASE {name} PASS' for name in KCMP_CASES),f'KCMP END {len(KCMP_CASES)}']
 
 PIDFD_CASES=('abi-self-stat-fdinfo','getfd-shared-ofd-nonblock-wait-exit-reap',
     'open-zombie-and-retained-detached-identity','thread-target-and-last-thread-process-readiness',

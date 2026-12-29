@@ -3,7 +3,9 @@
 #include <kernel/errno.h>
 #include <kernel/kcmp.h>
 #include <kernel/random.h>
+#include <kernel/uaccess.h>
 #include "../../fs/files/private.h"
+#include "../../fs/files/epoll_internal.h"
 #include "../../fs/vfs_internal.h"
 
 enum { KCMP_FILE, KCMP_VM, KCMP_FILES, KCMP_FS, KCMP_SIGHAND,
@@ -56,6 +58,45 @@ static uint64_t file_locked(const struct kernel_files_record *record, uint32_t f
     return fd<record->statistics.capacity ? (uintptr_t)record->slots[fd].description : 0;
 }
 
+static int compare_epoll(struct kernel_task *caller, struct kernel_task *a,
+    struct kernel_task *b, int32_t pid1, int32_t pid2, uint32_t fd, uint64_t address)
+{
+    struct { uint32_t efd, tfd, toff; } slot;
+    size_t copied;
+    if (kernel_copy_from_user(&caller->mm, &slot, address, sizeof(slot), &copied) ||
+        copied != sizeof(slot)) return -KERNEL_EFAULT;
+
+    KERNEL_FILES_PIN_SCOPE(first);
+    KERNEL_FILES_PIN_SCOPE(epoll);
+    {
+        struct kernel_task *low = (uintptr_t)a < (uintptr_t)b ? a : b;
+        struct kernel_task *high = low == a ? b : a;
+        KERNEL_RAW_SCOPE(access1, &low->files_access);
+        struct kernel_raw_guard access2 __attribute__((cleanup(kernel_raw_scope_release))) = {0};
+        if (low != high) kernel_raw_lock_acquire(&high->files_access, &access2);
+        {
+            KERNEL_RAW_SCOPE(domain, &kernel_wait_domain);
+            int error = access_locked(caller, a, b, pid1, pid2);
+            if (error) return error;
+            if (a->proc_exiting || b->proc_exiting || !kernel_files_is_live(&a->files) ||
+                !kernel_files_is_live(&b->files)) return -KERNEL_EBADF;
+        }
+        if (!kernel_files_hold_fd(&a->files, fd, &first)) return -KERNEL_EBADF;
+        first.files = &caller->files;
+        if (!kernel_files_hold_fd(&b->files, slot.efd, &epoll)) return -KERNEL_EBADF;
+        epoll.files = &caller->files;
+        /* Permission may have changed during slot lookup. Keep the pins
+         * through comparison, but don't nest the epoll and file table locks. */
+        KERNEL_RAW_SCOPE(domain, &kernel_wait_domain);
+        int error = access_locked(caller, a, b, pid1, pid2);
+        if (error) return error;
+        if (a->proc_exiting || b->proc_exiting) return -KERNEL_EBADF;
+    }
+    uintptr_t target;
+    int error = kernel_epoll_target_identity(epoll.description, (int32_t)slot.tfd, slot.toff, &target);
+    return error ? error : compare((uintptr_t)first.description, target, KCMP_FILE);
+}
+
 int64_t kernel_kcmp(struct kernel_task *caller, int32_t pid1, int32_t pid2,
     int32_t type, uint64_t idx1, uint64_t idx2)
 {
@@ -71,7 +112,12 @@ int64_t kernel_kcmp(struct kernel_task *caller, int32_t pid1, int32_t pid2,
             if (!second) return -KERNEL_ESRCH;
         }
         a=first;b=second?second:first;
+        if (type==KCMP_EPOLL_TFD) {
+            int error=access_locked(caller,a,b,pid1,pid2);
+            if (error) return error;
+        }
     }
+    if (type==KCMP_EPOLL_TFD) return compare_epoll(caller,a,b,pid1,pid2,(uint32_t)idx1,idx2);
     /* Task borrows retain containers, while these short accesses prevent exit
      * from consuming the actual wrappers. Both pairs use raw address order. */
     struct kernel_task *low=(uintptr_t)a<(uintptr_t)b?a:b,*high=low==a?b:a;
@@ -84,7 +130,6 @@ int64_t kernel_kcmp(struct kernel_task *caller, int32_t pid1, int32_t pid2,
         int error=access_locked(caller,a,b,pid1,pid2);
         if (error) return error;
         if (type<0 || type>=KCMP_TYPES) return -KERNEL_EINVAL;
-        if (type==KCMP_EPOLL_TFD) return -KERNEL_EOPNOTSUPP;
         if (type==KCMP_FILE) {
             if (a->proc_exiting || b->proc_exiting) return -KERNEL_EBADF;
             files1=kernel_files_is_live(&a->files)?a->files.record:0;

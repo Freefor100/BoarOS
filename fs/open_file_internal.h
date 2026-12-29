@@ -98,6 +98,7 @@ struct kernel_open_file_description {
     struct kernel_flock_owner flock_owner;
     struct kernel_flock_identity flock_identity; /* Pathless private inode. */
     uint32_t read_advice; /* Shared by dup/fork/SCM_RIGHTS, independently of status flags. */
+    bool created_name; /* This open added a named file. Immutable through dup and fork. */
     struct kernel_vfs_mount *mount_tree; /* Borrowed through file.path; one detached tree owner. */
     struct kernel_vfs_path *notify_backing; /* Backing path opened by this stacked file. */
     struct kernel_vfs_path *mapping_path; /* Visible name of an internal backing description. */

@@ -1691,6 +1691,10 @@ enum kernel_files_status kernel_files_fcntl(
     KERNEL_FILES_SCOPE(guard, files);
     struct kernel_open_file_description *source=lookup_locked(files, fd);
     if (!source) { *result=-KERNEL_EBADF; return KERNEL_FILES_STATUS_OK; }
+    if (command==KERNEL_FILES_F_CREATED_QUERY) {
+        *result=source->created_name;
+        return KERNEL_FILES_STATUS_OK;
+    }
     if (command==KERNEL_FILES_F_DUPFD_QUERY) {
         struct kernel_open_file_description *other=lookup_locked(files,(int32_t)argument);
         *result=other ? source==other : -KERNEL_EBADF;

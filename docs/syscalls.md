@@ -17,9 +17,9 @@
 
 | 目标架构 | 已接入 | 部分支持 | BoarOS 旧入口 | 合计 | 公共集合以外的编号 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| RISC-V 64（RV64） | 231 | 64 | 1 | **296** | `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)`、`riscv_flush_icache(259)` |
-| LoongArch 64（LA64） | 229 | 62 | 1 | **292** | 资源限额通过公共入口 `prlimit64(261)` 访问 |
-| AArch64（ARM64） | 233 | 62 | 0 | **295** | `getrlimit(163)`、`setrlimit(164)`、`map_shadow_stack(453)` |
+| RISC-V 64（RV64） | 232 | 63 | 1 | **296** | `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)`、`riscv_flush_icache(259)` |
+| LoongArch 64（LA64） | 230 | 61 | 1 | **292** | 资源限额通过公共入口 `prlimit64(261)` 访问 |
+| AArch64（ARM64） | 234 | 61 | 0 | **295** | `getrlimit(163)`、`setrlimit(164)`、`map_shadow_stack(453)` |
 
 `renameat(38)` 在 AArch64 上属于原生入口，在 RISC-V 和 LoongArch 上属于 BoarOS 保留的旧入口。统计时每个架构只计算一次。三种架构的陷入指令分别见[系统调用分派](modules/kernel-syscall.md)。
 
@@ -88,7 +88,7 @@
 | [`getcwd`](syscalls/files.md#getcwd) | 17，已接入 | 17，已接入 | 17，已接入 | 读取当前工作目录绝对路径到 `buf`（含 NUL 字节数，最大 `4096`）；处于 `chroot`/`pivot_root` 外部时前缀为 `(unreachable)`。 |
 | [`dup`](syscalls/files.md#dup) | 23，已接入 | 23，已接入 | 23，已接入 | 为 `oldfd` 分配最小可用空闲描述符，共享同一个打开文件描述，新描述符清除 `FD_CLOEXEC`。 |
 | [`dup3`](syscalls/files.md#dup3) | 24，已接入 | 24，已接入 | 24，已接入 | 将 `oldfd` 原子复制到指定 `newfd`（必要时先关闭原 `newfd`）；`flags` 仅允许 `0` 或 `O_CLOEXEC`，`oldfd == newfd` 返回 `-EINVAL`。 |
-| [`fcntl`](syscalls/files.md#fcntl) | 25，部分支持 | 25，部分支持 | 25，部分支持 | 支持描述符与文件状态控制（`F_DUPFD*`、`F_DUPFD_QUERY`、`F_GET/SETFD`、`F_GET/SETFL`）、记录锁与 OFD 锁（`F_GETLK/SETLK*`、`F_OFD_*`）、异步属主与信号（`F_SETOWN*`、`F_SETSIG`）、文件租约（`F_GET/SETLEASE`）、tmpfs/hugetlbfs 密封（`F_ADD/GET_SEALS`）及管道容量（`F_SETPIPE_SZ/GETPIPE_SZ`）；`O_PATH` 仅允许 `GETFD/SETFD/GETFL/DUPFD*`。 |
+| [`fcntl`](syscalls/files.md#fcntl) | 25，部分支持 | 25，部分支持 | 25，部分支持 | 支持描述符与文件状态控制（`F_DUPFD*`、`F_DUPFD_QUERY`、`F_CREATED_QUERY`、`F_GET/SETFD`、`F_GET/SETFL`）、记录锁与 OFD 锁（`F_GETLK/SETLK*`、`F_OFD_*`）、异步属主与信号（`F_SETOWN*`、`F_SETSIG`）、文件租约（`F_GET/SETLEASE`）、tmpfs/hugetlbfs 密封（`F_ADD/GET_SEALS`）及管道容量（`F_SETPIPE_SZ/GETPIPE_SZ`）；`O_PATH` 仅允许 `GETFD/SETFD/GETFL/DUPFD*` 和 `F_CREATED_QUERY`。 |
 | [`ioctl`](syscalls/files.md#ioctl) | 29，部分支持 | 29，部分支持 | 29，部分支持 | 按对象分派控制命令：覆盖 `FIONBIO`/`FIOASYNC`/`FIONREAD`/`FIOSETOWN`/`FS_IOC_*`、网络接口与默认路由（`SIOC*`）、命名空间查询（`NS_GET_*`）、块设备（`BLK*`）、回环（`LOOP_*`）、TTY/PTY（`TC*`/`TIOC*`）、随机数池（`RND*`）、RTC（`RTC_*`）、`seccomp` 通知与 `perf_event` 控制；不支持命令返回 `-ENOTTY` / `-ENOTSUP`。 |
 | [`flock`](syscalls/files.md#flock) | 32，已接入 | 32，已接入 | 32，已接入 | 对打开文件描述施加或释放协作锁：支持 `LOCK_SH`（共享锁）、`LOCK_EX`（排他锁）、`LOCK_UN`（解锁）与 `LOCK_NB`（非阻塞）；过时 `LOCK_MAND` 作为空操作返回 `0`。 |
 | [`mknodat`](syscalls/files.md#mknodat) | 33，已接入 | 33，已接入 | 33，已接入 | 在 `dirfd` 目录下创建特殊/普通文件节点：支持 `S_IFREG`、`S_IFCHR`、`S_IFBLK`（后两者需 `CAP_MKNOD`）、`S_IFIFO`、`S_IFSOCK`；禁止 `S_IFDIR`（`-EPERM`）。 |
@@ -264,7 +264,7 @@
 | [`execve`](syscalls/process.md#execve) | 221，已接入 | 221，已接入 | 221，已接入 | 加载 ELF64 可执行文件或 `#!` 解释器脚本（含动态链接器 `PT_INTERP`），处理 setuid/setgid、文件能力、`no_new_privs` 与参数栈上限 `RLIMIT_STACK`。 |
 | [`wait4`](syscalls/process.md#wait4) | 260，已接入 | 260，已接入 | 260，已接入 | 等待任意、同组、指定组或指定子进程结束/停止/恢复，返回状态字与可选 `struct rusage`；支持 `WNOHANG`/`WUNTRACED`/`WCONTINUED`/`__WNOTHREAD`/`__WALL`/`__WCLONE`。 |
 | [`prlimit64`](syscalls/process.md#prlimit64) | 261，已接入 | 261，已接入 | 261，已接入 | 三架构通用原子读取/修改任意权限允许进程的 64 位资源限额（支持资源 `0..15`，`NOFILE` 上限 `8192`）。 |
-| [`kcmp`](syscalls/process.md#kcmp) | 272，部分支持 | 272，部分支持 | 272，部分支持 | 比较两个进程的内核资源引用关系（返回 `0`/`1`/`2`）：支持 `KCMP_FILE`、`VM`、`FILES`、`FS`、`SIGHAND`、`IO`、`SYSVSEM`；`KCMP_EPOLL_TFD(7)` 返回 `-EOPNOTSUPP`。 |
+| [`kcmp`](syscalls/process.md#kcmp) | 272，已接入 | 272，已接入 | 272，已接入 | 比较两个进程的内核资源引用关系（返回 `0`/`1`/`2`）：支持 `KCMP_FILE`、`VM`、`FILES`、`FS`、`SIGHAND`、`IO`、`SYSVSEM` 和 `KCMP_EPOLL_TFD`（比较文件与事件监听目标）。 |
 | [`sched_setattr`](syscalls/process.md#sched_setattr) | 274，部分支持 | 274，部分支持 | 274，部分支持 | 通过 `struct sched_attr` 设置调度策略与参数（完整支持 `SCHED_DEADLINE` EDF 准入控制与公平类请求时间片）；`RECLAIM`/`DL_OVERRUN`/`UTIL_CLAMP_*` 与 `SCHED_EXT` 返回 `-ENOTSUP`。 |
 | [`sched_getattr`](syscalls/process.md#sched_getattr) | 275，已接入 | 275，已接入 | 275，已接入 | 读取目标线程的 `56` 字节 `struct sched_attr`（包含 `deadline` 运行时/截止期/周期参数）。 |
 | [`execveat`](syscalls/process.md#execveat) | 281，已接入 | 281，已接入 | 281，已接入 | 按 `dirfd` 相对路径或 `fd` 本身执行新映像，支持 `AT_EMPTY_PATH` 与 `AT_SYMLINK_NOFOLLOW`；继承 `O_CLOEXEC` 或路径模式检查规则。 |
@@ -284,7 +284,7 @@
 | [`tgkill`](syscalls/signals.md#tgkill) | 131，已接入 | 131，已接入 | 131，已接入 | 按 `(tgid, tid)` 联合校验线程组与线程归属后定向投递信号，消除 PID 回绕误投。 |
 | [`sigaltstack`](syscalls/signals.md#sigaltstack) | 132，已接入 | 132，已接入 | 132，已接入 | 设置或查询备用信号栈（支持 `SS_ONSTACK`、`SS_DISABLE` 与 `SS_AUTODISARM`；最小栈约束 RV64 为 `2048` 字节，LA64 为 `4096` 字节，AArch64 为 `5120` 字节）。 |
 | [`rt_sigsuspend`](syscalls/signals.md#rt_sigsuspend) | 133，已接入 | 133，已接入 | 133，已接入 | 原子替换信号阻塞掩码并挂起等待信号，待处理器返回或终止后恢复原掩码，固定返回 `-EINTR`。 |
-| [`rt_sigaction`](syscalls/signals.md#rt_sigaction) | 134，已接入 | 134，已接入 | 134，已接入 | 查询或安装信号处理动作；RV64 / LA64 内核 ABI 为 `24` 字节（跳板统一用 vDSO `sigreturn`，不收 `sa_restorer`），AArch64 为 `32` 字节（含 `sa_restorer` 并接受 `SA_RESTORER` 与 `SA_EXPOSE_TAGBITS`）；均支持 `SA_NOCLDSTOP/NOCLDWAIT/SIGINFO/ONSTACK/RESTART/NODEFER/RESETHAND`。 |
+| [`rt_sigaction`](syscalls/signals.md#rt_sigaction) | 134，已接入 | 134，已接入 | 134，已接入 | 可以查询所有有效信号的处理方式，禁止修改 `SIGKILL` 和 `SIGSTOP` 的处理方式。RV64 / LA64 内核 ABI 为 `24` 字节（跳板统一用 vDSO `sigreturn`，不收 `sa_restorer`），AArch64 为 `32` 字节（含 `sa_restorer` 并接受 `SA_RESTORER` 与 `SA_EXPOSE_TAGBITS`）；均支持 `SA_NOCLDSTOP/NOCLDWAIT/SIGINFO/ONSTACK/RESTART/NODEFER/RESETHAND`。 |
 | [`rt_sigprocmask`](syscalls/signals.md#rt_sigprocmask) | 135，已接入 | 135，已接入 | 135，已接入 | 读取旧阻塞集，并按 `how`（`SIG_BLOCK=0`、`SIG_UNBLOCK=1`、`SIG_SETMASK=2`）阻塞、解除或替换调用线程掩码（静默剔除 `SIGKILL`/`SIGSTOP`）。 |
 | [`rt_sigpending`](syscalls/signals.md#rt_sigpending) | 136，已接入 | 136，已接入 | 136，已接入 | 读取本线程私有与线程组共享的已挂起且当前被阻塞信号集，写入 8 字节掩码输出。 |
 | [`rt_sigtimedwait`](syscalls/signals.md#rt_sigtimedwait) | 137，已接入 | 137，已接入 | 137，已接入 | 同步等待并消费 `uthese` 中的挂起信号（可选写入 `128` 字节 `siginfo_t`）；支持 `NULL` 无限阻塞、零超时轮询或相对单调超时（超时返回 `-EAGAIN`）。 |
