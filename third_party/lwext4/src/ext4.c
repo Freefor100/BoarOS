@@ -1278,28 +1278,6 @@ static int ext4_unlink_update_links(struct ext4_mountpoint *mp,
 	return result;
 }
 
-static int ext4_unlink(struct ext4_mountpoint *mp,
-		       struct ext4_inode_ref *parent,
-		       struct ext4_inode_ref *child, const char *name,
-		       uint32_t name_len)
-{
-	bool has_children;
-	int rc = ext4_has_children(&has_children, child);
-	if (rc != EOK)
-		return rc;
-
-	/* Cannot unlink non-empty node */
-	if (has_children)
-		return ENOTEMPTY;
-
-	/* Remove entry from parent directory */
-	rc = ext4_dir_remove_entry(parent, name, name_len);
-	if (rc != EOK)
-		return rc;
-
-	return ext4_unlink_update_links(mp, parent, child, false);
-}
-
 /****************************************************************************/
 
 static int ext4_mount_format(const char *dev_name, const char *mount_point,
@@ -3121,39 +3099,6 @@ int ext4_orphan_recover(const char *mount_point)
 	int result = ext4_orphan_recover_locked(mount_point);
 	EXT4_MP_UNLOCK(mp);
 	return result;
-}
-
-static int ext4_trunc_dir(struct ext4_mountpoint *mp,
-			  struct ext4_inode_ref *parent,
-			  struct ext4_inode_ref *dir)
-{
-	int r = EOK;
-	bool is_dir = ext4_inode_is_type(ext4_fs_super(&mp->fs), dir->inode,
-			EXT4_INODE_MODE_DIRECTORY);
-	uint32_t block_size = ext4_sb_get_block_size(ext4_fs_super(&mp->fs));
-	if (!is_dir)
-		return EINVAL;
-
-#if CONFIG_DIR_INDEX_ENABLE
-	/* Initialize directory index if supported */
-	if (ext4_inode_has_flag(dir->inode, EXT4_INODE_FLAG_INDEX)) {
-		r = ext4_dir_dx_init(dir, parent);
-		if (r != EOK)
-			return r;
-
-		r = ext4_trunc_inode(mp, dir->index,
-				     EXT4_DIR_DX_INIT_BCNT * block_size);
-		if (r != EOK)
-			return r;
-	} else
-#endif
-	{
-		r = ext4_trunc_inode(mp, dir->index, block_size);
-		if (r != EOK)
-			return r;
-	}
-
-	return ext4_fs_truncate_inode(dir, 0);
 }
 
 static int ext4_alloc_linked_child(struct ext4_mountpoint *mp,
@@ -8939,6 +8884,32 @@ int ext4_file_listxattr(ext4_file *file,char *output,size_t capacity,size_t *siz
 
 /*********************************DIRECTORY OPERATION************************/
 
+/* The traversal has already proved that a directory is empty. Keep its
+ * inode loan through truncation: an inode lookup here would validate the
+ * new link count against the checksum from before this edit. */
+static int ext4_remove_leaf(struct ext4_mountpoint *mp,
+                            struct ext4_inode_ref *parent, struct ext4_inode_ref *child,
+                            const char *name, uint32_t length)
+{
+    struct ext4_fs *fs = &mp->fs;
+    bool directory = ext4_inode_is_type(&fs->sb,child->inode,EXT4_INODE_MODE_DIRECTORY);
+    if (ext4_inode_has_flag(child->inode,EXT4_INODE_FLAG_APPEND|EXT4_INODE_FLAG_IMMUTABLE))
+        return EPERM;
+    struct ext4_dir_search_result found = {0};
+    int r = ext4_dir_find_entry(&found,parent,name,length,true);
+    if (!r && ext4_dir_en_get_inode(found.dentry) != child->index) r = EUCLEAN;
+    if (!r) r = ext4_dir_remove_found(parent,&found);
+    r = ext4_result(r,ext4_dir_destroy_result(parent,&found));
+    /* A direct-write mount must stop exposing the name before its blocks
+     * can return to the allocator. Journaled removals share one transaction. */
+    if (!r && !fs->jbd_journal)
+        r = ext4_bcache_scope_flush(&mp->bc,&ext4_current_operation(fs)->scope);
+    if (!r) r = ext4_unlink_update_links(mp,parent,child,false);
+    if (r) return r;
+    if (directory) ext4_inode_set_links_cnt(child->inode,0);
+    return ext4_inode_get_links_cnt(child->inode) ? EOK : ext4_free_unlinked_inode(child);
+}
+
 int ext4_dir_rm(const char *path)
 {
 	int r;
@@ -8958,6 +8929,7 @@ int ext4_dir_rm(const char *path)
 	bool has_children;
 	bool is_goal;
 	bool dir_end;
+	bool published;
 
 	if (!mp)
 		return ENOENT;
@@ -8971,18 +8943,20 @@ int ext4_dir_rm(const char *path)
 
 	struct ext4_fs *const fs = &mp->fs;
 
-	/*Check if exist.*/
 	r = ext4_generic_open(&f, path, "r", false, &inode_up, &name_off);
-	if (r != EOK) {
-		r = ext4_trans_finish(mp, r);
-		EXT4_MP_UNLOCK(mp);
-		return r;
-	}
+	if (r != EOK) goto Finish;
 
+	if (f.inode == EXT4_INODE_ROOT_INDEX) {
+		r = EBUSY;
+		goto Finish;
+	}
 	path += name_off;
 	len = ext4_path_check(path, &is_goal);
+	if (!ext4_rename_name_valid(path, len)) {
+		r = EINVAL;
+		goto Finish;
+	}
 	inode_current = f.inode;
-
 
 	do {
 
@@ -8998,7 +8972,11 @@ int ext4_dir_rm(const char *path)
 				break;
 			}
 
-			/*Initialize iterator.*/
+			if (!act_curr_pos && ext4_inode_has_flag(act.inode,
+			    EXT4_INODE_FLAG_APPEND | EXT4_INODE_FLAG_IMMUTABLE)) {
+				r = ext4_result(EPERM, ext4_fs_put_inode_ref(&act));
+				break;
+			}
 			r = ext4_dir_iterator_init(&it, &act, act_curr_pos);
 			if (r != EOK) {
 				r = ext4_result(r, ext4_fs_put_inode_ref(&act));
@@ -9017,19 +8995,12 @@ int ext4_dir_rm(const char *path)
 				inode_up = ext4_dir_en_get_inode(it.curr);
 			}
 
-			/*If directory or file entry,  but not "." ".." entry*/
-			if (!ext4_is_dots(it.curr->name, it.curr->name_len)) {
-
-				/*Get child inode reference do unlink
-				 * directory/file.*/
-				uint32_t cinode;
-				uint32_t inode_type;
-				cinode = ext4_dir_en_get_inode(it.curr);
+			uint32_t cinode = ext4_dir_en_get_inode(it.curr);
+			if (cinode && !ext4_is_dots(it.curr->name, it.curr->name_len)) {
 				r = ext4_fs_get_inode_ref(fs, cinode, &child);
 				if (r != EOK)
 					goto End;
 
-				/*If directory with no leaf children*/
 				r = ext4_has_children(&has_children, &child);
 				if (r != EOK) {
 					r = ext4_result(r, ext4_fs_put_inode_ref(&child));
@@ -9037,49 +9008,15 @@ int ext4_dir_rm(const char *path)
 				}
 
 				if (has_children) {
-					/*Has directory children. Go into this
-					 * directory.*/
 					inode_up = inode_current;
 					inode_current = cinode;
 					depth++;
 					r = ext4_result(r, ext4_fs_put_inode_ref(&child));
 					goto End;
 				}
-				inode_type = ext4_inode_type(ext4_fs_super(&mp->fs),
-						child.inode);
-
-				/* Truncate */
-				if (inode_type != EXT4_INODE_MODE_DIRECTORY)
-					r = ext4_trunc_inode(mp, child.index, 0);
-				else
-					r = ext4_trunc_dir(mp, &act, &child);
-
-				if (r != EOK) {
-					r = ext4_result(r, ext4_fs_put_inode_ref(&child));
-					goto End;
-				}
-
-				/*No children in child directory or file. Just
-				 * unlink.*/
-				r = ext4_unlink(f.mp, &act, &child,
-						(char *)it.curr->name,
-						it.curr->name_len);
-				if (r != EOK) {
-					r = ext4_result(r, ext4_fs_put_inode_ref(&child));
-					goto End;
-				}
-
-				ext4_inode_set_del_time(child.inode, -1L);
-				ext4_inode_set_links_cnt(child.inode, 0);
-				child.dirty = true;
-
-				r = ext4_fs_free_inode(&child);
-				if (r != EOK) {
-					r = ext4_result(r, ext4_fs_put_inode_ref(&child));
-					goto End;
-				}
-
-				r = ext4_fs_put_inode_ref(&child);
+				r = ext4_remove_leaf(mp, &act, &child, (char *)it.curr->name,
+						ext4_dir_en_get_name_len(&fs->sb, it.curr));
+				r = ext4_result(r, ext4_fs_put_inode_ref(&child));
 				if (r != EOK)
 					goto End;
 
@@ -9092,10 +9029,7 @@ int ext4_dir_rm(const char *path)
 			act_curr_pos = it.curr_off;
 End:
 			r = ext4_result(r, ext4_dir_iterator_fini(&it));
-			if (r == EOK)
-				r = ext4_fs_put_inode_ref(&act);
-			else
-				r = ext4_result(r, ext4_fs_put_inode_ref(&act));
+			r = ext4_result(r, ext4_fs_put_inode_ref(&act));
 
 		}
 
@@ -9127,45 +9061,15 @@ End:
 			goto Finish;
 		}
 
-
-		/* In this place all directories should be
-		 * unlinked.
-		 * Last unlink from root of current directory*/
-		r = ext4_unlink(f.mp, &parent, &act,
-				(char *)path, len);
-		if (r != EOK) {
-			r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
-			r = ext4_result(r, ext4_fs_put_inode_ref(&act));
-			goto Finish;
-		}
-
-		if (ext4_inode_get_links_cnt(act.inode) == 2) {
-			ext4_inode_set_del_time(act.inode, -1L);
-			ext4_inode_set_links_cnt(act.inode, 0);
-			act.dirty = true;
-			/*Truncate*/
-			r = ext4_trunc_dir(mp, &parent, &act);
-			if (r != EOK) {
-				r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
-				r = ext4_result(r, ext4_fs_put_inode_ref(&act));
-				goto Finish;
-			}
-
-			r = ext4_fs_free_inode(&act);
-			if (r != EOK) {
-				r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
-				r = ext4_result(r, ext4_fs_put_inode_ref(&act));
-				goto Finish;
-			}
-		}
-
-		r = ext4_fs_put_inode_ref(&parent);
+		r = ext4_remove_leaf(mp, &parent, &act, path, len);
+		r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
 		r = ext4_result(r, ext4_fs_put_inode_ref(&act));
 	}
 
 Finish:
-
+	published = !fs->jbd_journal && ext4_current_operation(fs)->scope.modified;
 	r = ext4_trans_finish(mp, r);
+	if (r && published) ext4_latch_nojournal_error(fs, r);
 	EXT4_MP_UNLOCK(mp);
 
 	return r;

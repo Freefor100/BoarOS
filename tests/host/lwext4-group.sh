@@ -29,6 +29,15 @@ for block in 1024 4096; do
     "$work/probe" "$work/disk.img" seed
     "$work/probe" "$work/disk.img" operation-context
     cp "$work/disk.img" "$work/base.img"
+    if [ -z "${GROUP_TEST_CASE:-}" ] || [ "$GROUP_TEST_CASE" = recursive-rm ]; then
+        for cut in 0 1 2; do
+            cp "$work/base.img" "$work/tree.img"
+            "$work/probe" "$work/tree.img" group-recursive-rm "$cut"
+            "$work/probe" "$work/tree.img" group-recursive-replay "$cut"
+            e2fsck -fn "$work/tree.img" > "$work/fsck.log" 2>&1 || { cat "$work/fsck.log" >&2; exit 1; }
+        done
+    fi
+    if [ "${GROUP_TEST_CASE:-}" = recursive-rm ]; then continue; fi
     if [ -z "${GROUP_TEST_CASE:-}" ] || [ "$GROUP_TEST_CASE" = unlink-batch ]; then
         for cut in 0 1 2; do
             cp "$work/base.img" "$work/unlink.img"

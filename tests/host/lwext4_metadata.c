@@ -2482,6 +2482,68 @@ static void check_unlink_leaf(struct ext4_fs *fs)
     puts("PASS unlink leaf: adjacent and sparse records, retained reader and checksum");
 }
 
+static void check_recursive_removal(bool removed)
+{
+    ext4_file file;
+    struct ext4_inode inode;
+    size_t bytes;
+    char value;
+    CHECK(ext4_fopen(&file,"/outside","r")==EOK);
+    CHECK(ext4_fraw_inode_fill(&file,&inode)==EOK);
+    CHECK(ext4_inode_get_links_cnt(&inode)==(removed ? 1 : 2));
+    CHECK(ext4_fread(&file,&value,1,&bytes)==EOK && bytes==1 && value=='x');
+    CHECK(ext4_fclose(&file)==EOK);
+    ext4_dir dir;
+    CHECK(ext4_dir_open(&dir,"/tree")== (removed ? ENOENT : EOK));
+    if (removed) return;
+    CHECK(ext4_dir_close(&dir)==EOK);
+    CHECK(ext4_fopen(&file,"/tree/first","r")==EOK && ext4_fclose(&file)==EOK);
+    CHECK(ext4_fopen(&file,"/tree/sub/last","r")==EOK && ext4_fclose(&file)==EOK);
+}
+
+static void group_recursive_removal(struct ext4_fs *fs, unsigned cut)
+{
+    struct ext4_journal_runtime runtime={.now_ns=group_clock};
+    CHECK(ext4_journal_group_enable("/",&runtime,4*1024*1024)==EOK);
+    CHECK(ext4_mount_setup_clock("/",cost_clock)==EOK);
+    ext4_file file;
+    size_t bytes;
+    CHECK(ext4_fopen(&file,"/outside","w+")==EOK);
+    CHECK(ext4_fwrite(&file,"x",1,&bytes)==EOK && bytes==1 && ext4_fclose(&file)==EOK);
+    CHECK(ext4_journal_group_drain("/")==EOK);
+    uint64_t blocks=ext4_sb_get_free_blocks_cnt(&fs->sb);
+    uint32_t inodes=ext4_get32(&fs->sb,free_inodes_count);
+    CHECK(ext4_dir_mk("/tree")==EOK);
+    CHECK(ext4_fopen(&file,"/tree/first","w+")==EOK);
+    CHECK(ext4_fwrite(&file,"a",1,&bytes)==EOK && bytes==1 && ext4_fclose(&file)==EOK);
+    CHECK(ext4_dir_mk("/tree/sub")==EOK);
+    CHECK(ext4_flink("/outside","/tree/sub/alias")==EOK);
+    CHECK(ext4_fopen(&file,"/tree/sub/last","w+")==EOK);
+    struct ext4_timestamp ctime;
+    bool published;
+    uint32_t immutable=EXT4_INODE_FLAG_IMMUTABLE;
+    CHECK(ext4_file_set_flags(&file,immutable,immutable,&ctime,&published)==EOK && published);
+    CHECK(ext4_journal_group_drain("/")==EOK);
+    CHECK(ext4_dir_rm("/")==EBUSY);
+    CHECK(ext4_dir_rm("/tree")==EPERM);
+    check_recursive_removal(false);
+    CHECK(ext4_file_set_flags(&file,immutable,0,&ctime,&published)==EOK && published);
+    CHECK(ext4_fclose(&file)==EOK && ext4_journal_group_drain("/")==EOK);
+    CHECK(ext4_dir_rm("/tree")==EOK);
+    check_recursive_removal(true);
+    CHECK(ext4_sb_get_free_blocks_cnt(&fs->sb)==blocks);
+    CHECK(ext4_get32(&fs->sb,free_inodes_count)==inodes);
+    struct jbd_journal *journal=fs->jbd_journal;
+    if (!cut) {
+        CHECK(jbd_journal_freeze(journal)==EOK && jbd_journal_select(journal));
+        disk.fail_write=disk.writes+1;
+        CHECK(jbd_journal_submit(journal)==EIO && jbd_journal_retire(journal,EIO)==EIO);
+    } else CHECK(ext4_journal_group_commit("/",true)==EOK);
+    if (cut<2) CHECK(fault_block_crash(&disk)==0);
+    else CHECK(ext4_journal_group_drain("/")==EOK);
+    printf("PASS recursive removal: rollback, external hard link and cut=%u\n",cut);
+}
+
 static void group_unlink_batch(struct ext4_fs *fs, unsigned cut)
 {
     static const struct ext4_lock locks={
@@ -4302,6 +4364,16 @@ int main(int argc,char **argv)
         group_recycled_placement(dev.fs,crash);if(crash)return 0;
     }
     else if(!strcmp(argv[2],"group-recycled-placement-recover"))group_recycled_placement_recover(dev.fs);
+    else if(!strcmp(argv[2],"group-recursive-rm")) {
+        CHECK(argc==4);
+        unsigned cut=strtoul(argv[3],NULL,10);
+        group_recursive_removal(dev.fs,cut);
+        if (cut<2) return 0;
+    }
+    else if(!strcmp(argv[2],"group-recursive-replay")) {
+        CHECK(argc==4);
+        check_recursive_removal(atoi(argv[3])!=0);
+    }
     else if(!strcmp(argv[2],"group-unlink-batch")) {
         CHECK(argc==4);
         unsigned cut=strtoul(argv[3],NULL,10);
