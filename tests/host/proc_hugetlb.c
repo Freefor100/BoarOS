@@ -19,6 +19,8 @@ int kernel_hstate_set_default_pool(struct kernel_heap *h,uint64_t count)
     huge_model.total=huge_model.free=huge_model.persistent=count>4?4:count;
     return 0;
 }
+int kernel_hstate_set_overcommit(struct kernel_heap *h,uint64_t count)
+{ assert(h==&heap);huge_model.overcommit=count;return 0; }
 static int adjustment;
 int kernel_proc_oom_adjust(kernel_pid_t p,uint64_t i,int t,int *v,int w)
 {
@@ -133,6 +135,14 @@ int main(void)
     offset=0;memcpy(data,"0x2\n",4);assert(!proc_control(&node,NULL,1,&offset,data,4,&count) && huge_model.total==2);
     offset=4;memcpy(data,"4\n",2);assert(!proc_control(&node,NULL,1,&offset,data,2,&count) && huge_model.total==2);
     assert(writes==2);
+    assert(!proc_lookup(&instance,PROC_VM_INODE,"nr_overcommit_hugepages",23,&inode,&mode) &&
+        inode==PROC_OVERCOMMIT_HUGE_INODE && mode==(KERNEL_VFS_S_IFREG|0644));
+    node.inode=inode;
+    offset=0;memcpy(data,"17\n",3);
+    assert(!proc_control(&node,NULL,1,&offset,data,3,&count) && huge_model.overcommit==17 &&
+        huge_model.persistent==2 && huge_model.total==2);
+    offset=0;memset(data,0,sizeof(data));
+    assert(!proc_control(&node,NULL,0,&offset,data,sizeof(data),&count) && count==3 && !memcmp(data,"17\n",3));
     assert(!proc_lookup(&instance,PROC_VM_INODE,"compact_memory",14,&inode,&mode) &&
         inode==PROC_COMPACT_MEMORY_INODE && mode==(KERNEL_VFS_S_IFREG|0200));
     node.inode=inode;

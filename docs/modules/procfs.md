@@ -26,7 +26,7 @@
 | `/proc/sys/kernel/{shmmax,shmall,shmmni}` | 控制文件（`0644`） | 当前进程间通信命名空间的 System V 共享内存单段字节数、总基础页面数与段数上限。打开的文件描述符保留原配置，命名空间销毁后访问返回 `ENOENT`。 |
 | `/proc/sys/kernel/keys/{maxkeys,maxbytes,root_maxkeys,root_maxbytes}` | 控制文件（`0644`） | 按真实用户标识执行的密钥数量和计费字节上限，分别配置普通用户和用户标识为 0 的账户。 |
 | `/proc/key-users` | 只读快照（`0444`） | 按用户标识列出账户引用数、密钥总数与已实例化数、计入额度的密钥数和字节数及各自上限。数据分批从密钥服务的额度账本复制，格式化在锁外完成。 |
-| `/proc/sys/vm/*` | `compact_memory` 和 `drop_caches` 仅允许根用户写入（`0200`），`min_free_kbytes` 只读（`0444`），其余为 `0644` | 向 `compact_memory` 写入 `1` 触发[物理内存规整](physical-pages.md#32-规整碎片腾出连续物理内存)，`nr_hugepages` 调整大页池容量。`drop_caches` 的值 1 回收干净页缓存，2 回收目录项与后端元数据，3 同时回收两类缓存。`vfs_cache_pressure` 默认值为 100，设为 0 停用自动元数据回收。 |
+| `/proc/sys/vm/*` | `compact_memory` 和 `drop_caches` 仅允许根用户写入（`0200`），`min_free_kbytes` 只读（`0444`），其余为 `0644` | 向 `compact_memory` 写入 `1` 触发[物理内存规整](physical-pages.md#32-规整碎片腾出连续物理内存)。`nr_hugepages` 调整持久大页池容量，`nr_overcommit_hugepages` 限制[按需临时增加的大页数](hugepages.md#31-持久大页和临时增加的大页)。`drop_caches` 的值 1 回收干净页缓存，2 回收目录项与后端元数据，3 同时回收两类缓存。`vfs_cache_pressure` 默认值为 100，设为 0 停用自动元数据回收。 |
 | `/proc/sys/fs/*` | 控制文件（`aio-nr` `0444`、`aio-max-nr` `0644`） | 异步 I/O 全局在途请求计数与上限控制 |
 | `/proc/sys/fs/inotify/` | 三个可读控制文件，管理员可写（`0644`） | [文件通知限额](../syscalls/events.md#inotify_init1)中的 `max_user_instances` 和 `max_user_watches` 限制同一用户新建实例和监视项。`max_queued_events` 指定新实例最多积压多少条事件。 |
 | `/proc/<pid>/*` | 进程目录与子项 | `stat`（前 41 个标准字段）、`status`、`comm`、`maps`、`io`、`pagemap`、`mounts`、`mountinfo`、`cgroup`、`coredump_filter`、对象链接 `exe`/`cwd`/`root`、目录 `fd/`、`fdinfo/`、`ns/`、`task/` |

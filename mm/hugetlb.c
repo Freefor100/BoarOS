@@ -12,6 +12,8 @@
 #include <stddef.h>
 
 #define HSTATE_BUCKETS 64U
+/* The native block spans one table of 8-byte base-page entries. */
+#define HSTATE_ORDER (BOAROS_PAGE_SHIFT - 3U)
 enum slot_state { SLOT_AVAILABLE, SLOT_PREPARING, SLOT_USED, SLOT_REMOVED, SLOT_REVOKED };
 struct huge_block {
     struct huge_block *hash_next, *free_next;
@@ -45,7 +47,7 @@ struct kernel_hstate {
     struct kernel_hugetlb_mapping *mappings;
     uint64_t next_lineage, epoch, closing_lineage, target;
     uint32_t mapping_borrows;
-    uint64_t total, free, reserved, maps;
+    uint64_t total, free, reserved, maps, overcommit;
     uint32_t order, references, closing, resizing;
 };
 struct kernel_hugetlb_map {
@@ -112,15 +114,81 @@ static void retire_subpool_locked(struct kernel_hugetlb_subpool *pool)
     h->retired_subpools=pool;
 }
 
+static void put_locked(struct kernel_hstate *,struct huge_block *);
+static void publish_block_locked(struct kernel_hstate *h,struct huge_block *b)
+{
+    /* Fresh buddy allocations are unique. Checking an entire bucket for
+     * each new frame makes a large reservation quadratic under this lock. */
+#if BOAROS_LOCK_DEBUG
+    if (find(h,b->address) || h->total==UINT64_MAX) __builtin_trap();
+#endif
+    unsigned index=bucket(h,b->address);
+    b->hash_next=h->buckets[index];h->buckets[index]=b;h->total++;
+    put_locked(h,b);
+}
+
+/* A candidate is private until the reservation or fault is rechecked under
+ * the allocator lock. Concurrent pool changes can make any prefix redundant. */
+struct huge_supply {
+    struct kernel_hstate *h;
+    struct huge_block *blocks;
+    uint64_t count,needed;
+    int reap;
+};
+static void reap(struct kernel_hstate *);
+static void release_supply(struct huge_supply *s)
+{
+    while (s->blocks) {
+        struct huge_block *b=s->blocks;
+        s->blocks=b->free_next;
+        physical_page_release_order(s->h->allocator,b->address,s->h->order);
+        kernel_heap_release(s->h->heap,b);
+    }
+}
+static int prepare_supply(struct huge_supply *s)
+{
+    if (!s->needed) return 0;
+    struct kernel_hstate *h=s->h;
+    if (s->reap) reap(h);
+    if (s->needed>(physical_page_total(h->allocator)>>h->order)) return 0;
+    /* The caller may hold an MM writer or an inode lock. Do not recurse
+     * into reclaim or a compaction walk from this allocation. */
+    while (s->count<s->needed) {
+        struct huge_block *b;
+        if (kernel_heap_allocate_zeroed_nosleep(h->heap,1,sizeof(*b),(void **)&b)) return 0;
+        if (physical_page_allocate_order_nosleep(h->allocator,h->order,&b->address)) {
+            kernel_heap_release(h->heap,b);
+            return 0;
+        }
+        b->free_next=s->blocks;s->blocks=b;s->count++;
+    }
+    s->needed=0;
+    return 1;
+}
+
 /* Reserved slots and allocated blocks both occupy the mount's quota. Idle
  * guaranteed pages stay in h->reserved until a slot or a block needs them. */
 static int charge_locked(struct kernel_hstate *h,struct kernel_hugetlb_subpool *pool,
-    uint64_t pages,int reserve)
+    uint64_t pages,int reserve,struct huge_supply *s)
 {
     uint64_t idle=subpool_idle(pool);
     uint64_t covered=pages<idle ? pages : idle;
-    if ((pool && pages>pool->maximum-pool->used) || pages-covered>h->free-h->reserved)
-        return 0;
+    if (pool && pages>pool->maximum-pool->used) return 0;
+    if (pages-covered>h->free-h->reserved) {
+        uint64_t deficit=pages-covered-(h->free-h->reserved);
+        uint64_t surplus=h->total>h->target ? h->total-h->target : 0;
+        if (h->resizing || surplus>=h->overcommit || deficit>h->overcommit-surplus) return 0;
+        if (s->count<deficit) {
+            s->needed=deficit;
+            s->reap=h->retired || h->retired_subpools;
+            return 0;
+        }
+        while (deficit--) {
+            struct huge_block *b=s->blocks;
+            s->blocks=b->free_next;s->count--;
+            publish_block_locked(h,b);
+        }
+    }
     if (pool) pool->used+=pages;
     h->reserved-=covered;
     if (reserve) h->reserved+=pages;
@@ -195,7 +263,7 @@ static int recycle(void *context,uint64_t address,uint32_t order)
 enum kernel_hugetlb_status kernel_hstate_create(struct kernel_heap *heap,
     struct physical_page_allocator *a,uint32_t order,struct kernel_hstate **out)
 {
-    if (!heap || !a || !out || order!=(BOAROS_PAGE_SHIFT==12?9U:11U)) return KERNEL_HUGETLB_INVALID;
+    if (!heap || !a || !out || order!=HSTATE_ORDER) return KERNEL_HUGETLB_INVALID;
     struct kernel_hstate *h;
     if (kernel_heap_allocate_zeroed(heap,1,sizeof(*h),(void **)&h)) return KERNEL_HUGETLB_NO_MEMORY;
     h->heap=heap;h->allocator=a;h->order=order;h->references=1;
@@ -249,7 +317,11 @@ enum kernel_hugetlb_status kernel_hstate_resize(struct kernel_hstate *h,uint64_t
     enum kernel_hugetlb_status status=KERNEL_HUGETLB_OK;
     if (target>current) status=kernel_hstate_grow(h,target-current);
     else if (target<current) kernel_hstate_shrink(h,current-target);
-    { KERNEL_RAW_SCOPE(guard,&h->allocator->lock);h->resizing=0; }
+    {
+        KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
+        if (h->target>h->total) h->target=h->total;
+        h->resizing=0;
+    }
     reap(h);
     return status;
 }
@@ -275,11 +347,8 @@ enum kernel_hugetlb_status kernel_hstate_grow(struct kernel_hstate *h,uint64_t c
             kernel_heap_release(h->heap,b);return KERNEL_HUGETLB_NO_MEMORY;
         }
         KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
-        if (find(h,b->address) || h->total==UINT64_MAX) __builtin_trap();
-        unsigned index=bucket(h,b->address);
-        b->hash_next=h->buckets[index];h->buckets[index]=b;h->total++;
+        publish_block_locked(h,b);
         if (!h->resizing && h->target<h->total) h->target=h->total;
-        put_locked(h,b);
     }
     return KERNEL_HUGETLB_OK;
 }
@@ -334,13 +403,14 @@ void kernel_hstate_snapshot(struct kernel_hstate *h,struct kernel_hstate_snapsho
 {
     KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
     uint64_t persistent=h->total<h->target?h->total:h->target;
-    *out=(struct kernel_hstate_snapshot){h->total,h->free,h->reserved,h->maps,persistent,h->total-persistent,h->order};
+    *out=(struct kernel_hstate_snapshot){h->total,h->free,h->reserved,h->maps,persistent,
+        h->total-persistent,h->overcommit,h->order};
 }
 
 int kernel_hstate_default_snapshot(struct physical_page_allocator *allocator,
     struct kernel_hstate_snapshot *snapshot)
 {
-    *snapshot=(struct kernel_hstate_snapshot){.order=ARCH_MMU_HUGE_ORDER};
+    *snapshot=(struct kernel_hstate_snapshot){.order=HSTATE_ORDER};
     struct kernel_hstate *state=NULL;
     enum kernel_hugetlb_status status=kernel_hstate_get(allocator,&state);
     if(status==KERNEL_HUGETLB_NOT_FOUND)return 0;
@@ -350,11 +420,25 @@ int kernel_hstate_default_snapshot(struct physical_page_allocator *allocator,
     return 0;
 }
 
+int kernel_hstate_set_overcommit(struct kernel_heap *heap,uint64_t pages)
+{
+    struct kernel_hstate *state=NULL;
+    enum kernel_hugetlb_status status=kernel_hstate_get_or_create(heap,heap->page_allocator,
+        HSTATE_ORDER,&state);
+    if(status)return status==KERNEL_HUGETLB_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EIO;
+    {
+        KERNEL_RAW_SCOPE(guard,&state->allocator->lock);
+        state->overcommit=pages;
+    }
+    kernel_hstate_put(state);
+    return 0;
+}
+
 int kernel_hstate_set_default_pool(struct kernel_heap *heap,uint64_t pages)
 {
     struct kernel_hstate *state=NULL;
     enum kernel_hugetlb_status status=kernel_hstate_get_or_create(heap,heap->page_allocator,
-        ARCH_MMU_HUGE_ORDER,&state);
+        HSTATE_ORDER,&state);
     if(status)return status==KERNEL_HUGETLB_NO_MEMORY?-KERNEL_ENOMEM:-KERNEL_EIO;
     status=kernel_hstate_resize(state,pages);
     kernel_hstate_put(state);
@@ -370,16 +454,16 @@ enum kernel_hugetlb_status kernel_hugetlb_subpool_create(struct kernel_hstate *h
     if (kernel_heap_allocate_zeroed(h->heap,1,sizeof(*pool),(void **)&pool))
         return KERNEL_HUGETLB_NO_MEMORY;
     pool->h=h;pool->maximum=maximum;pool->minimum=minimum;pool->references=1;
-    {
+    struct huge_supply supply __attribute__((cleanup(release_supply)))={.h=h};
+    do {
         KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
-        if (minimum<=h->free-h->reserved) {
-            h->reserved+=minimum;
+        if (charge_locked(h,NULL,minimum,1,&supply)) {
             if (h->references==UINT32_MAX) __builtin_trap();
             h->references++;
             *out=pool;
             return KERNEL_HUGETLB_OK;
         }
-    }
+    } while (prepare_supply(&supply));
     kernel_heap_release(h->heap,pool);
     return KERNEL_HUGETLB_NO_MEMORY;
 }
@@ -428,21 +512,22 @@ static enum kernel_hugetlb_status create_map(struct kernel_hstate *h,
     m->h=h;m->subpool=pool;m->count=pages;m->references=1;
     m->mode=mode;m->noreserve=!!noreserve || mode==KERNEL_HUGETLB_CHILD;
     if (!m->noreserve) for (uint64_t i=0;i<pages;i++) m->slots[i].reserved=1;
-    int failed=0;
-    {
+    struct huge_supply supply __attribute__((cleanup(release_supply)))={.h=h};
+    do {
         KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
-        if (!m->noreserve && !charge_locked(h,pool,pages,1)) failed=1;
-        else {
+        if (m->noreserve || charge_locked(h,pool,pages,1,&supply)) {
             subpool_get_locked(pool);
             if (mode==KERNEL_HUGETLB_PRIVATE) {
                 if (h->next_lineage==UINT64_MAX) __builtin_trap();
                 m->lineage=++h->next_lineage;
             }
             h->maps++;
+            *out=m;
+            return KERNEL_HUGETLB_OK;
         }
-    }
-    if (failed) { kernel_heap_release(h->heap,m);return KERNEL_HUGETLB_NO_MEMORY; }
-    *out=m;return KERNEL_HUGETLB_OK;
+    } while (prepare_supply(&supply));
+    kernel_heap_release(h->heap,m);
+    return KERNEL_HUGETLB_NO_MEMORY;
 }
 
 enum kernel_hugetlb_status kernel_hugetlb_map_create(struct kernel_hstate *h,uint64_t pages,
@@ -491,11 +576,18 @@ enum kernel_hugetlb_status kernel_hugetlb_file_reserve_begin(struct kernel_huget
     kernel_hugetlb_map_acquire(map);
     reservation->map=map;
     uint64_t index;
+    struct huge_supply supply __attribute__((cleanup(release_supply)))={.h=h};
     for (index=first;index<end;index++) {
+        int charged;
+retry:
         {
             KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
             if (file_reserved(map_slot_at(map,index))) continue;
-            if (!charge_locked(h,map->subpool,1,1)) break;
+            charged=charge_locked(h,map->subpool,1,1,&supply);
+        }
+        if (!charged) {
+            if (prepare_supply(&supply)) goto retry;
+            break;
         }
         struct kernel_hugetlb_file_slot *slot=allocate_file_slot(h,index);
         if (!slot) {
@@ -607,6 +699,7 @@ void kernel_hugetlb_map_release(struct kernel_hugetlb_map **owner)
 {
     if (!owner || !*owner) __builtin_trap();
     struct kernel_hugetlb_map *m=*owner;struct kernel_hstate *h=m->h;*owner=NULL;
+    int trim,retired;
     {
         KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
         if (!m->references) __builtin_trap();
@@ -627,7 +720,11 @@ void kernel_hugetlb_map_release(struct kernel_hugetlb_map **owner)
         if (!h->maps) __builtin_trap();
         h->maps--;
         subpool_put_locked(m->subpool);
+        trim=h->total>h->target && h->free>h->reserved;
+        retired=h->retired || h->retired_subpools;
     }
+    if (trim) (void)trim_surplus(h,UINT64_MAX);
+    if (retired) reap(h);
     kernel_heap_release(h->heap,m);
 }
 enum kernel_hugetlb_status kernel_hugetlb_map_fork(struct kernel_hugetlb_map *source,
@@ -678,15 +775,20 @@ enum kernel_hugetlb_status kernel_hugetlb_map_unmap(struct kernel_hugetlb_map *m
 {
     if (!m || first>end || end>m->count) return KERNEL_HUGETLB_INVALID;
     if (m->mode==KERNEL_HUGETLB_SHARED) return KERNEL_HUGETLB_OK;
-    KERNEL_RAW_SCOPE(guard,&m->h->allocator->lock);
-    for (uint64_t i=first;i<end;i++) if (m->slots[i].pending) return KERNEL_HUGETLB_BUSY;
-    for (uint64_t i=first;i<end;i++) {
-        if (m->slots[i].reserved) {
-            uncharge_locked(m->h,m->subpool,1,1);
-            m->slots[i].reserved=0;
+    uint64_t returned=0;
+    {
+        KERNEL_RAW_SCOPE(guard,&m->h->allocator->lock);
+        for (uint64_t i=first;i<end;i++) if (m->slots[i].pending) return KERNEL_HUGETLB_BUSY;
+        for (uint64_t i=first;i<end;i++) {
+            if (m->slots[i].reserved) {
+                uncharge_locked(m->h,m->subpool,1,1);
+                m->slots[i].reserved=0;
+                returned++;
+            }
+            m->slots[i].state=SLOT_REMOVED;
         }
-        m->slots[i].state=SLOT_REMOVED;
     }
+    if (returned) (void)trim_surplus(m->h,returned);
     return KERNEL_HUGETLB_OK;
 }
 
@@ -744,7 +846,7 @@ enum kernel_hugetlb_status kernel_hugetlb_map_revoke(struct kernel_hugetlb_map *
  * page. Recheck the tree after allocation because another fault may win. */
 static enum kernel_hugetlb_status prepare_fault(struct kernel_hugetlb_map *m,
     uint64_t index,int cow,struct kernel_hugetlb_claim *claim,
-    struct kernel_hugetlb_file_slot **candidate,int *fresh)
+    struct kernel_hugetlb_file_slot **candidate,int *fresh,struct huge_supply *supply)
 {
     struct kernel_hstate *h=m->h;
     uint64_t address;
@@ -765,7 +867,7 @@ static enum kernel_hugetlb_status prepare_fault(struct kernel_hugetlb_map *m,
     else {
         reserved=!cow && slot->reserved;
         if (!cow && !shared && slot->state==SLOT_USED) return KERNEL_HUGETLB_INVALID;
-        if (!reserved && !charge_locked(h,m->subpool,1,0))
+        if (!reserved && !charge_locked(h,m->subpool,1,0,supply))
             return cow && m->mode==KERNEL_HUGETLB_PRIVATE && !m->noreserve ?
                 KERNEL_HUGETLB_REVOKE_CHILDREN : KERNEL_HUGETLB_BUS;
         if (entry) {
@@ -796,12 +898,16 @@ static enum kernel_hugetlb_status begin_fault(struct kernel_hugetlb_map *m,
     struct kernel_hstate *h=m->h;
     struct kernel_hugetlb_file_slot *candidate=NULL;
     int fresh=0;
-    enum kernel_hugetlb_status status=prepare_fault(m,index,cow,claim,&candidate,&fresh);
-    if (status==KERNEL_HUGETLB_NOT_FOUND) {
-        candidate=allocate_file_slot(h,index);
-        status=prepare_fault(m,index,cow,claim,&candidate,&fresh);
-        if (status==KERNEL_HUGETLB_NOT_FOUND) return KERNEL_HUGETLB_NO_MEMORY;
-    }
+    struct huge_supply supply __attribute__((cleanup(release_supply)))={.h=h};
+    enum kernel_hugetlb_status status;
+    do {
+        status=prepare_fault(m,index,cow,claim,&candidate,&fresh,&supply);
+        if (status==KERNEL_HUGETLB_NOT_FOUND) {
+            candidate=allocate_file_slot(h,index);
+            status=prepare_fault(m,index,cow,claim,&candidate,&fresh,&supply);
+            if (status==KERNEL_HUGETLB_NOT_FOUND) return KERNEL_HUGETLB_NO_MEMORY;
+        }
+    } while (status && prepare_supply(&supply));
     if (candidate) kernel_heap_release(h->heap,candidate);
     if (status) return status;
     uint64_t address=claim->physical_address;
@@ -865,10 +971,8 @@ void kernel_hugetlb_fault_finish(struct kernel_hugetlb_claim *claim,int accepted
             }
         }
     }
-    if (empty) {
-        kernel_heap_release(h->heap,empty);
-        (void)trim_surplus(h,1);
-    }
+    if (empty) kernel_heap_release(h->heap,empty);
+    if (!accepted) (void)trim_surplus(h,1);
     *claim=(struct kernel_hugetlb_claim){0};kernel_hugetlb_map_release(&m);
 }
 enum kernel_hugetlb_status kernel_hugetlb_discard_begin(struct kernel_hugetlb_map *m,
@@ -881,15 +985,19 @@ enum kernel_hugetlb_status kernel_hugetlb_discard_begin(struct kernel_hugetlb_ma
      * exclusive mode, so the ref1 result cannot grow before custody transfer. */
     if (physical_page_reference_count(h->allocator,address,&refs)) return KERNEL_HUGETLB_INVALID;
     exclusive=exclusive && refs==1;
-    KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
-    struct kernel_hugetlb_slot *slot=&m->slots[index];struct huge_block *b=find(h,address);
-    if (!b || b->free || slot->state!=SLOT_USED) return KERNEL_HUGETLB_INVALID;
-    if (slot->pending || (m->lineage && h->closing_lineage==m->lineage)) return KERNEL_HUGETLB_BUSY;
     int reserve=!m->noreserve && !exclusive;
-    if (reserve && !charge_locked(h,m->subpool,1,1)) return KERNEL_HUGETLB_BUSY;
-    slot->pending++;acquire_locked(m);
-    *claim=(struct kernel_hugetlb_discard_claim){m,index,address,(uint32_t)exclusive,(uint32_t)reserve};
-    return KERNEL_HUGETLB_OK;
+    struct huge_supply supply __attribute__((cleanup(release_supply)))={.h=h};
+    do {
+        KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
+        struct kernel_hugetlb_slot *slot=&m->slots[index];struct huge_block *b=find(h,address);
+        if (!b || b->free || slot->state!=SLOT_USED) return KERNEL_HUGETLB_INVALID;
+        if (slot->pending || (m->lineage && h->closing_lineage==m->lineage)) return KERNEL_HUGETLB_BUSY;
+        if (reserve && !charge_locked(h,m->subpool,1,1,&supply)) continue;
+        slot->pending++;acquire_locked(m);
+        *claim=(struct kernel_hugetlb_discard_claim){m,index,address,(uint32_t)exclusive,(uint32_t)reserve};
+        return KERNEL_HUGETLB_OK;
+    } while (prepare_supply(&supply));
+    return KERNEL_HUGETLB_BUSY;
 }
 void kernel_hugetlb_discard_finish(struct kernel_hugetlb_discard_claim *claim,int accepted)
 {
@@ -916,31 +1024,16 @@ void kernel_hugetlb_discard_finish(struct kernel_hugetlb_discard_claim *claim,in
         } else if (claim->reserved) uncharge_locked(h,m->subpool,1,1);
     }
     if (accepted && !transferred) physical_page_release_order(h->allocator,claim->physical_address,h->order);
+    if ((!accepted && claim->reserved) || (transferred && m->noreserve)) (void)trim_surplus(h,1);
     *claim=(struct kernel_hugetlb_discard_claim){0};kernel_hugetlb_map_release(&m);
 }
 enum kernel_hugetlb_status kernel_hugetlb_discard(struct kernel_hugetlb_map *m,
     uint64_t index,uint64_t address)
 {
-    if (!m || index>=m->count || m->mode==KERNEL_HUGETLB_SHARED) return KERNEL_HUGETLB_INVALID;
-    struct kernel_hstate *h=m->h;uint32_t refs;
-    physical_page_reference_count(h->allocator,address,&refs);
-    int transferred=0;
-    {
-        KERNEL_RAW_SCOPE(guard,&h->allocator->lock);
-        struct kernel_hugetlb_slot *slot=&m->slots[index];struct huge_block *b=find(h,address);
-        if (!b || b->free || slot->state!=SLOT_USED) return KERNEL_HUGETLB_INVALID;
-        if (slot->pending) return KERNEL_HUGETLB_BUSY;
-        if (!m->noreserve && refs!=1 && !charge_locked(h,m->subpool,1,1))
-            return KERNEL_HUGETLB_BUSY;
-        if (refs==1) {
-            return_charge_locked(h,b,!m->noreserve);
-            put_locked(h,b);transferred=1;
-        }
-        slot->state=SLOT_AVAILABLE;
-        if (!m->noreserve) slot->reserved=1;
-    }
-    if (!transferred) physical_page_release_order(h->allocator,address,h->order);
-    return KERNEL_HUGETLB_OK;
+    struct kernel_hugetlb_discard_claim claim={0};
+    enum kernel_hugetlb_status status=kernel_hugetlb_discard_begin(m,index,address,1,&claim);
+    if (!status) kernel_hugetlb_discard_finish(&claim,1);
+    return status;
 }
 
 int kernel_hugetlb_map_is_child_of(const struct kernel_hugetlb_map *child,

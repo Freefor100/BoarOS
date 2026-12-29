@@ -11,7 +11,7 @@ enum kernel_hugetlb_status {
     KERNEL_HUGETLB_BUS, KERNEL_HUGETLB_BUSY, KERNEL_HUGETLB_REVOKE_CHILDREN, KERNEL_HUGETLB_NOT_FOUND
 };
 enum kernel_hugetlb_mode { KERNEL_HUGETLB_PRIVATE, KERNEL_HUGETLB_SHARED, KERNEL_HUGETLB_CHILD };
-struct kernel_hstate_snapshot { uint64_t total, free, reserved, maps, persistent, surplus; uint32_t order; };
+struct kernel_hstate_snapshot { uint64_t total, free, reserved, maps, persistent, surplus, overcommit; uint32_t order; };
 /* One native pool per allocator. Actual pool owners never reenter buddy until
  * shrink/destroy removes their management record. The allocator recycler runs
  * under allocator->lock; all pool/ledger metadata shares that qualification.
@@ -38,13 +38,14 @@ enum kernel_hugetlb_status kernel_hstate_shutdown(struct physical_page_allocator
 void kernel_hstate_snapshot(struct kernel_hstate *, struct kernel_hstate_snapshot *);
 int kernel_hstate_default_snapshot(struct physical_page_allocator *, struct kernel_hstate_snapshot *);
 int kernel_hstate_set_default_pool(struct kernel_heap *, uint64_t);
+int kernel_hstate_set_overcommit(struct kernel_heap *, uint64_t);
 /* UINT64_MAX means no mount-specific ceiling. The guarantee is held until
  * both the last mount/map reference and the last charged block are gone. */
 enum kernel_hugetlb_status kernel_hugetlb_subpool_create(struct kernel_hstate *,
     uint64_t maximum, uint64_t minimum, struct kernel_hugetlb_subpool **);
 void kernel_hugetlb_subpool_put(struct kernel_hugetlb_subpool *);
 void kernel_hugetlb_subpool_capacity(struct kernel_hugetlb_subpool *, uint64_t *, uint64_t *);
-/* Construction reserves all slots against already held contiguous capacity,
+/* Construction reserves all slots against persistent or surplus capacity,
  * unless noreserve. A private fork uses CHILD and gets no parent reservation.
  * Shared fork reuses the same object with acquire. VMA splits share a map and
  * retain their original indices; only final removal cancels those indices. */

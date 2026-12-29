@@ -37,7 +37,7 @@ static int block_stat_snapshot(uint64_t device, uint64_t generation, struct kern
     return 0;
 }
 
-enum huge_attribute { HUGE_TOTAL, HUGE_FREE, HUGE_RESERVED, HUGE_SURPLUS };
+enum huge_attribute { HUGE_TOTAL, HUGE_FREE, HUGE_RESERVED, HUGE_SURPLUS, HUGE_OVERCOMMIT };
 
 static int huge_snapshot(uint64_t key,uint64_t generation,struct kernel_heap *heap,
     char **buffer,size_t *length)
@@ -46,7 +46,7 @@ static int huge_snapshot(uint64_t key,uint64_t generation,struct kernel_heap *he
     struct kernel_hstate_snapshot pool;
     int error=kernel_hstate_default_snapshot(heap->page_allocator,&pool);
     if(error)return error;
-    const uint64_t counts[]={pool.total,pool.free,pool.reserved,pool.surplus};
+    const uint64_t counts[]={pool.total,pool.free,pool.reserved,pool.surplus,pool.overcommit};
     char *data;
     if(kernel_heap_allocate(heap,21,(void **)&data))return -KERNEL_ENOMEM;
     char *end=number(data,counts[key]);
@@ -59,7 +59,6 @@ static int huge_snapshot(uint64_t key,uint64_t generation,struct kernel_heap *he
 static int huge_store(uint64_t key,uint64_t generation,struct kernel_heap *heap,
     const char *data,size_t length)
 {
-    (void)key;
     (void)generation;
     if(data[length-1]=='\n')length--;
     size_t i=length && data[0]=='+';
@@ -71,7 +70,8 @@ static int huge_store(uint64_t key,uint64_t generation,struct kernel_heap *heap,
         if(pages>(UINT64_MAX-digit)/10)return -KERNEL_ERANGE;
         pages=pages*10+digit;
     }
-    return kernel_hstate_set_default_pool(heap,pages);
+    return key==HUGE_OVERCOMMIT ? kernel_hstate_set_overcommit(heap,pages) :
+        kernel_hstate_set_default_pool(heap,pages);
 }
 
 #if defined(BOAROS_ARCH_AARCH64)
@@ -581,7 +581,7 @@ int kernel_sysfs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vfs
     enum { SYSFS_MM_INODE=13, SYSFS_HUGEPAGES_INODE, SYSFS_HUGE_SIZE_INODE };
 #define DIR(p,n) {p,n,0,0,KERNEL_VFS_S_IFDIR|0555,0}
 #define FILE(p,n,d,s) {p,n,d,s,KERNEL_VFS_S_IFREG|0444,0}
-    enum { BASE_ENTRIES = SYSFS_CLASS_NET - SYSFS_ROOT, BASE_ATTRIBUTES = HUGE_SURPLUS + 1 };
+    enum { BASE_ENTRIES = SYSFS_CLASS_NET - SYSFS_ROOT, BASE_ATTRIBUTES = HUGE_OVERCOMMIT + 1 };
     struct bpf_fs_entry entries[BASE_ENTRIES + SYSFS_EXTRA_CPU_NODES]={
         DIR(SYSFS_ROOT,"devices"),DIR(SYSFS_DEVICES,"system"),DIR(3,"cpu"),
         FILE(SYSFS_CPU,"possible",possible,(size_t)(p-possible)),FILE(SYSFS_CPU,"online",online,(size_t)(o-online)),
@@ -597,6 +597,8 @@ int kernel_sysfs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vfs
         {.parent=SYSFS_HUGE_SIZE_INODE,.name="free_hugepages",.key=HUGE_FREE,.snapshot=huge_snapshot},
         {.parent=SYSFS_HUGE_SIZE_INODE,.name="resv_hugepages",.key=HUGE_RESERVED,.snapshot=huge_snapshot},
         {.parent=SYSFS_HUGE_SIZE_INODE,.name="surplus_hugepages",.key=HUGE_SURPLUS,.snapshot=huge_snapshot},
+        {.parent=SYSFS_HUGE_SIZE_INODE,.name="nr_overcommit_hugepages",.key=HUGE_OVERCOMMIT,
+            .snapshot=huge_snapshot,.store=huge_store},
     };
     size_t entry_count = BASE_ENTRIES, attribute_count = BASE_ATTRIBUTES;
 #if defined(BOAROS_ARCH_AARCH64)

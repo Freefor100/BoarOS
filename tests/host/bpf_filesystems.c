@@ -159,16 +159,17 @@ static void metadata(void)
     snprintf(pool_name,sizeof(pool_name),"hugepages-%llu%s",
         (unsigned long long)(ARCH_MMU_HUGE_SIZE/1024),"kB");
     uint64_t pool=find(m,huge,pool_name,0);
-    const char *names[]={"nr_hugepages","free_hugepages","resv_hugepages","surplus_hugepages"};
+    const char *names[]={"nr_hugepages","free_hugepages","resv_hugepages","surplus_hugepages",
+        "nr_overcommit_hugepages"};
     for (unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
         uint32_t mode;
         open_id(m,find(m,pool,names[i],&mode),&f);
-        assert(mode==(KERNEL_VFS_S_IFREG | (i==0 ? 0644 : 0444)));
+        assert(mode==(KERNEL_VFS_S_IFREG | (i==0 || i==4 ? 0644 : 0444)));
         char *data=NULL;
         assert(!ops(m)->snapshot(f.private_data,&heap,NULL,NULL,&data,&n));
         assert(n==2 && !memcmp(data,"0\n",n));
         kernel_heap_release(&heap,data);
-        if (i == 0) {
+        if (i == 0 || i == 4) {
             uint64_t offset = 0;
             char setting[] = "bad\n";
             assert(ops(m)->control(f.private_data, NULL, 1, &offset, setting, 4, &n) == -KERNEL_EINVAL);

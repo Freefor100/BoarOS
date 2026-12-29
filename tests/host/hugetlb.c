@@ -69,6 +69,70 @@ static void *worker(void *arg)
     return NULL;
 }
 
+static struct kernel_hstate *racing_pool;
+static int admitted[2];
+static void *reserve_surplus(void *arg)
+{
+    unsigned id=(uintptr_t)arg;
+    mm_test_attach(id);
+    struct kernel_hugetlb_map *m=NULL;
+    barrier();
+    enum kernel_hugetlb_status status=kernel_hugetlb_map_create(racing_pool,1,KERNEL_HUGETLB_PRIVATE,0,&m);
+    assert(!status || status==KERNEL_HUGETLB_NO_MEMORY);
+    admitted[id]=!status;
+    barrier();
+    assert(admitted[0]+admitted[1]==1);
+    if (m) kernel_hugetlb_map_release(&m);
+    return NULL;
+}
+
+static void check_surplus(struct kernel_hstate *h)
+{
+    struct kernel_hugetlb_map *m=NULL;
+    struct kernel_hugetlb_claim claim={0};
+    struct kernel_hugetlb_reservation reservation={0};
+    uint64_t baseline=physical_page_available(&allocator);
+    assert(!kernel_hstate_set_overcommit(&heap,1));
+    assert(snapshot(h).overcommit==1 && snapshot(h).total==0);
+    assert(!kernel_hugetlb_file_create(h,NULL,&m));
+    assert(kernel_hugetlb_file_reserve_begin(m,0,2,&reservation)==KERNEL_HUGETLB_NO_MEMORY);
+    assert(!snapshot(h).total && !snapshot(h).reserved);
+    assert(!kernel_hugetlb_file_reserve_begin(m,0,1,&reservation));
+    kernel_hugetlb_file_reserve_finish(&reservation,1);
+    assert(snapshot(h).surplus==1 && snapshot(h).reserved==1);
+    assert(!kernel_hstate_set_overcommit(&heap,0));
+    assert(snapshot(h).surplus==1 && !snapshot(h).overcommit);
+    uint64_t frame=instantiate(m,0);
+    kernel_hugetlb_map_release(&m);
+    assert(snapshot(h).total==1 && !snapshot(h).free);
+    assert(!physical_page_release_order(&allocator,frame,order));
+    assert(!snapshot(h).total);
+    assert(!kernel_hstate_set_overcommit(&heap,1));
+    assert(!kernel_hugetlb_map_create(h,2,KERNEL_HUGETLB_PRIVATE,1,&m));
+    assert(!kernel_hugetlb_fault_begin(m,0,0,&claim));
+    assert(snapshot(h).surplus==1 && !snapshot(h).reserved);
+    kernel_hugetlb_fault_finish(&claim,0);
+    assert(!snapshot(h).total);
+    kernel_hugetlb_map_release(&m);
+    assert(!kernel_hugetlb_map_create(h,1,KERNEL_HUGETLB_PRIVATE,0,&m));
+    assert(!kernel_hstate_resize(h,1) && !snapshot(h).surplus && snapshot(h).reserved==1);
+    assert(!kernel_hstate_resize(h,0) && snapshot(h).surplus==1);
+    kernel_hugetlb_map_release(&m);
+    assert(!snapshot(h).total);
+    racing_pool=h;
+    assert(!pthread_barrier_init(&gate,NULL,2));
+    pthread_t threads[2];
+    for(unsigned i=0;i<2;i++)assert(!pthread_create(&threads[i],NULL,reserve_surplus,(void *)(uintptr_t)i));
+    for(unsigned i=0;i<2;i++)assert(!pthread_join(threads[i],NULL));
+    assert(!pthread_barrier_destroy(&gate));
+    assert(!snapshot(h).total && !snapshot(h).reserved);
+    assert(!kernel_hstate_set_overcommit(&heap,8));
+    assert(kernel_hugetlb_map_create(h,8,KERNEL_HUGETLB_PRIVATE,0,&m)==KERNEL_HUGETLB_NO_MEMORY);
+    assert(!snapshot(h).total && !snapshot(h).reserved);
+    assert(!kernel_hstate_set_overcommit(&heap,0));
+    assert(physical_page_available(&allocator)==baseline);
+}
+
 static void check_file_slots(struct kernel_hstate *h)
 {
     /* A large hole must not cost storage or charge data pages. */
@@ -199,6 +263,7 @@ int main(void)
     assert(!kernel_hstate_get(&allocator,&borrow) && borrow==h);
     assert(kernel_hstate_destroy(&h)==KERNEL_HUGETLB_BUSY);
     kernel_hstate_put(borrow);
+    check_surplus(h);
     assert(!kernel_hstate_resize(h,3));assert(snapshot(h).free==3);
     check_subpool(h);
     struct kernel_hugetlb_map *owner=NULL,*nr=NULL,*child=NULL;

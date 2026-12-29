@@ -134,11 +134,17 @@
 #define PROC_COMPACT_MEMORY_INODE (PROC_MIN_FREE_INODE + 1U)
 #define PROC_INOTIFY_INODE (PROC_MIN_FREE_INODE + 2U)
 #define PROC_INOTIFY_LIMIT_FIRST_INODE (PROC_INOTIFY_INODE + 1U)
+#define PROC_OVERCOMMIT_HUGE_INODE (PROC_INOTIFY_LIMIT_FIRST_INODE + KERNEL_INOTIFY_LIMIT_COUNT)
 #include <kernel/swap.h>
 
 static int proc_vm_trigger(uint64_t inode)
 {
     return inode==PROC_DROP_CACHES_INODE || inode==PROC_COMPACT_MEMORY_INODE;
+}
+
+static int proc_huge_limit(uint64_t inode)
+{
+    return inode==PROC_NR_HUGEPAGES_INODE || inode==PROC_OVERCOMMIT_HUGE_INODE;
 }
 
 static int proc_ipv4_tag_value(uint64_t inode)
@@ -819,6 +825,7 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
     }
     if (parent==PROC_VM_INODE) {
         if (length==12U && !memcmp(name,"nr_hugepages",12U)) *inode=PROC_NR_HUGEPAGES_INODE;
+        else if (length==23U && !memcmp(name,"nr_overcommit_hugepages",23U)) *inode=PROC_OVERCOMMIT_HUGE_INODE;
         else if (length==11U && !memcmp(name,"drop_caches",11U)) *inode=PROC_DROP_CACHES_INODE;
         else if (length==14U && !memcmp(name,"compact_memory",14U)) *inode=PROC_COMPACT_MEMORY_INODE;
         else if (length==15U && !memcmp(name,"min_free_kbytes",15U)) *inode=PROC_MIN_FREE_INODE;
@@ -1148,7 +1155,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
          inode != PROC_ABI_INODE && !proc_abi_control(inode) &&
          inode != PROC_INOTIFY_INODE && !proc_is_inotify_limit(inode) &&
          inode != PROC_KEYS_INODE && !proc_is_key_quota(inode) && !proc_is_shm_limit(inode) &&
-         inode != PROC_NR_HUGEPAGES_INODE && inode != PROC_RT_PERIOD_INODE &&
+         !proc_huge_limit(inode) && inode != PROC_RT_PERIOD_INODE &&
          inode != PROC_RT_RUNTIME_INODE && inode != PROC_RR_TIMESLICE_INODE && inode != PROC_PID_MAX_INODE &&
          inode != PROC_UNPRIVILEGED_BPF_INODE &&
          inode != PROC_HOSTNAME_INODE && inode != PROC_DOMAINNAME_INODE &&
@@ -1209,7 +1216,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           proc_vm_trigger(inode) || inode == PROC_CACHE_PRESSURE_INODE || inode == PROC_MIN_FREE_INODE || inode == PROC_FILESYSTEMS_INODE ||
           inode == PROC_AIO_NR_INODE || inode == PROC_AIO_MAX_NR_INODE ||
           inode == PROC_LEASE_BREAK_TIME_INODE || inode == PROC_PIPE_MAX_SIZE_INODE ||
-          inode == PROC_PID_MAX_INODE || inode == PROC_NR_HUGEPAGES_INODE || inode == PROC_SYSVIPC_SHM_INODE ||
+          inode == PROC_PID_MAX_INODE || proc_huge_limit(inode) || inode == PROC_SYSVIPC_SHM_INODE ||
           inode == PROC_SYSVIPC_SEM_INODE || inode == PROC_SYSVIPC_MSG_INODE ||
           inode == PROC_NET_ROUTE_INODE || inode == PROC_HOSTNAME_INODE ||
           inode == PROC_DOMAINNAME_INODE || proc_abi_control(inode) ||
@@ -1234,7 +1241,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
         return status == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
     node->generated_control = (inode == PROC_RT_PERIOD_INODE ||
                               inode == PROC_RT_RUNTIME_INODE || inode == PROC_RR_TIMESLICE_INODE ||
-                              inode==PROC_UNPRIVILEGED_BPF_INODE || inode==PROC_NR_HUGEPAGES_INODE || inode==PROC_AIO_MAX_NR_INODE ||
+                              inode==PROC_UNPRIVILEGED_BPF_INODE || proc_huge_limit(inode) || inode==PROC_AIO_MAX_NR_INODE ||
                               inode==PROC_LEASE_BREAK_TIME_INODE || inode==PROC_PIPE_MAX_SIZE_INODE ||
                               inode == PROC_HOSTNAME_INODE || inode == PROC_DOMAINNAME_INODE ||
                               proc_abi_control(inode) ||
@@ -1303,7 +1310,7 @@ static int proc_permission(struct kernel_vfs_node *node,const struct kernel_cred
         if (error) return error;
     }
     if (node->inode == PROC_HOSTNAME_INODE || node->inode == PROC_DOMAINNAME_INODE ||
-        node->inode == PROC_NR_HUGEPAGES_INODE || node->inode == PROC_AIO_MAX_NR_INODE ||
+        proc_huge_limit(node->inode) || node->inode == PROC_AIO_MAX_NR_INODE ||
         node->inode == PROC_AIO_NR_INODE || node->inode==PROC_MIN_FREE_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
         node->inode == PROC_LEASE_BREAK_TIME_INODE || node->inode == PROC_PIPE_MAX_SIZE_INODE ||
         proc_vm_trigger(node->inode) || node->inode == PROC_TAINTED_INODE ||
@@ -1459,9 +1466,11 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
         static const char *const fs[] = {".","..","aio-nr","aio-max-nr","lease-break-time","pipe-max-size","inotify"};
         static const uint64_t fs_ids[] = {PROC_FS_INODE,PROC_SYS_INODE,PROC_AIO_NR_INODE,PROC_AIO_MAX_NR_INODE,
             PROC_LEASE_BREAK_TIME_INODE,PROC_PIPE_MAX_SIZE_INODE,PROC_INOTIFY_INODE};
-        static const char *const vm[] = {".","..","nr_hugepages","drop_caches","vfs_cache_pressure","min_free_kbytes","compact_memory"};
+        static const char *const vm[] = {".","..","nr_hugepages","drop_caches","vfs_cache_pressure","min_free_kbytes",
+            "compact_memory","nr_overcommit_hugepages"};
         static const uint64_t vm_ids[] = {PROC_VM_INODE,PROC_SYS_INODE,PROC_NR_HUGEPAGES_INODE,
-            PROC_DROP_CACHES_INODE,PROC_CACHE_PRESSURE_INODE,PROC_MIN_FREE_INODE,PROC_COMPACT_MEMORY_INODE};
+            PROC_DROP_CACHES_INODE,PROC_CACHE_PRESSURE_INODE,PROC_MIN_FREE_INODE,PROC_COMPACT_MEMORY_INODE,
+            PROC_OVERCOMMIT_HUGE_INODE};
         const char *const *entries=directory==PROC_SYS_INODE?sys:directory==PROC_FS_INODE?fs:vm;
         const uint64_t *ids=directory==PROC_SYS_INODE?sys_ids:directory==PROC_FS_INODE?fs_ids:vm_ids;
         const size_t entry_count=directory==PROC_SYS_INODE?sizeof(sys)/sizeof(sys[0]):
@@ -2246,9 +2255,16 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
             return 0;
         }
         int64_t value;
-        if (node->inode==PROC_AIO_NR_INODE || node->inode==PROC_AIO_MAX_NR_INODE) {
+        if (node->inode==PROC_AIO_NR_INODE || node->inode==PROC_AIO_MAX_NR_INODE || proc_huge_limit(node->inode)) {
+            uint64_t limit;
+            if (proc_huge_limit(node->inode)) {
+                struct kernel_hstate_snapshot snapshot;
+                int error=kernel_hstate_default_snapshot(node->instance->heap->page_allocator,&snapshot);
+                if (error) return error;
+                limit=node->inode==PROC_NR_HUGEPAGES_INODE ? snapshot.persistent : snapshot.overcommit;
+            } else limit=kernel_aio_quota(node->inode==PROC_AIO_MAX_NR_INODE);
             char text[24];
-            size_t length=decimal(text,kernel_aio_quota(node->inode==PROC_AIO_MAX_NR_INODE));
+            size_t length=decimal(text,limit);
             text[length++]='\n';
             if (size<length) length=size;
             memcpy(buffer,text,length);
@@ -2256,12 +2272,7 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
             *offset+=length;
             return 0;
         }
-        if (node->inode==PROC_NR_HUGEPAGES_INODE) {
-            struct kernel_hstate_snapshot snapshot;
-            int error=kernel_hstate_default_snapshot(node->instance->heap->page_allocator,&snapshot);
-            if (error) return error;
-            value=(int64_t)snapshot.persistent;
-        } else if (node->inode == PROC_LEASE_BREAK_TIME_INODE)
+        if (node->inode == PROC_LEASE_BREAK_TIME_INODE)
             value = kernel_vfs_lease_break_time();
         else if (node->inode == PROC_PIPE_MAX_SIZE_INODE)
             value = kernel_pipe_max_size();
@@ -2330,7 +2341,7 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
     }
     if (position < limit && buffer[position] != ' ' &&
         buffer[position] != '\t' && buffer[position] != '\n') return -KERNEL_EINVAL;
-    if (node->inode!=PROC_NR_HUGEPAGES_INODE && node->inode!=PROC_AIO_MAX_NR_INODE &&
+    if (!proc_huge_limit(node->inode) && node->inode!=PROC_AIO_MAX_NR_INODE &&
         node->inode!=PROC_PIPE_MAX_SIZE_INODE && !shm_limit &&
         value > (negative ? UINT64_C(2147483648) : INT32_MAX)) return -KERNEL_EINVAL;
     int result;
@@ -2365,9 +2376,10 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         if (negative) return -KERNEL_EINVAL;
         kernel_aio_set_max(value);
         result=0;
-    } else if (node->inode==PROC_NR_HUGEPAGES_INODE) {
+    } else if (proc_huge_limit(node->inode)) {
         if (negative) return -KERNEL_EINVAL;
-        result=kernel_hstate_set_default_pool(node->instance->heap,value);
+        result=node->inode==PROC_NR_HUGEPAGES_INODE ? kernel_hstate_set_default_pool(node->instance->heap,value) :
+            kernel_hstate_set_overcommit(node->instance->heap,value);
 #if defined(BOAROS_ARCH_AARCH64)
     } else if (node->inode == PROC_SVE_DEFAULT_INODE) {
         result = aarch64_sve_set_default_vl((int)(negative ? -(int64_t)value : (int64_t)value));
