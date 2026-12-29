@@ -77,6 +77,12 @@ static void dispatch_user_syscall(struct kernel_task *task, struct arch_trap_fra
 #if !BOAROS_COST_DIAGNOSTICS
     if (aarch64_user_syscall_frame_valid(&frame->user)) {
         uint64_t number = (uint32_t)frame->user.x[8];
+        if (kernel_syscall_can_query_flags(task,tracer!=NULL,number,frame->user.x[1])) {
+            uint64_t arg0=frame->user.x[0];
+            int64_t value=kernel_files_current_flags(&task->files,arg0,frame->user.x[1]);
+            finish_user_syscall(task,frame,number,arg0,value,false);
+            return;
+        }
         if (kernel_syscall_can_direct_io(task, tracer != NULL, number)) {
             uint64_t arg0 = frame->user.x[0];
             int64_t value = kernel_syscall_direct_io(task, number, frame->user.x);

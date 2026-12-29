@@ -65,6 +65,11 @@ struct lwext4_directory_mapping {
     uint32_t recent_misses;
     uint32_t lookup_block;
 };
+struct lwext4_user_attribute {
+    uint64_t epoch;
+    uint8_t name_size, value_size;
+    char bytes[54];
+};
 struct lwext4_node {
     struct kernel_vfs_node node;
     ext4_file file;
@@ -104,6 +109,7 @@ struct lwext4_node {
     union {
         char inline_link[sizeof(((struct ext4_inode *)0)->blocks)];
         char *external_link;
+        struct lwext4_user_attribute user_attr; /* Regular files only. */
     };
 };
 _Static_assert(offsetof(struct lwext4_mount_adapter, instance) == 0,

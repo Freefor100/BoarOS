@@ -331,17 +331,25 @@ static void scalar_file_entry(void)
 {
     struct kernel_task task={0};
     for (uint64_t n=0;n<512;n++) {
-        bool eligible=n==56 || n==57 || n==63 || n==64;
+        for (uint32_t cmd=0;cmd<=KERNEL_FILES_F_CREATED_QUERY;cmd++) {
+            bool query=cmd==KERNEL_FILES_F_GETFD || cmd==KERNEL_FILES_F_GETFL ||
+                cmd==KERNEL_FILES_F_CREATED_QUERY;
+            assert(kernel_syscall_can_query_flags(&task,false,n,cmd)==(n==25 && query));
+        }
+        bool eligible=n==25 || n==56 || n==57 || n==63 || n==64;
         assert(kernel_syscall_can_direct_file(&task,false,n)==eligible);
         assert(!kernel_syscall_can_direct_file(&task,true,n));
         task.seccomp_mode=2;
+        assert(!kernel_syscall_can_query_flags(&task,false,n,KERNEL_FILES_F_GETFL));
         assert(!kernel_syscall_can_direct_file(&task,false,n));
         task.seccomp_mode=0;
         tracing=1;
+        assert(!kernel_syscall_can_query_flags(&task,false,n,KERNEL_FILES_F_GETFD));
         assert(!kernel_syscall_can_direct_file(&task,false,n));
         tracing=0;
     }
     assert(!kernel_syscall_can_direct_file(&task,false,(UINT64_C(1)<<32)|56));
+    assert(!kernel_syscall_can_query_flags(&task,true,25,KERNEL_FILES_F_CREATED_QUERY));
 }
 
 static void lowest_available_fd_case(struct kernel_heap *heap)

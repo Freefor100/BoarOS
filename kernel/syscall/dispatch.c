@@ -51,7 +51,6 @@
 #define LINUX_SYSCALL_EPOLL_PWAIT 22U
 #define LINUX_SYSCALL_DUP 23U
 #define LINUX_SYSCALL_DUP3 24U
-#define LINUX_SYSCALL_FCNTL 25U
 #define LINUX_SYSCALL_IOCTL 29U
 #define LINUX_SYSCALL_MKNODAT 33U
 #define LINUX_SYSCALL_MKDIRAT 34U
@@ -323,10 +322,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
         if(syscall_handle_pidfd_signal(caller,request,&decoded))return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == 74U) {
         if(syscall_handle_signalfd(caller,request,&decoded)!=KERNEL_SYSCALL_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    } else if ((request->number>=5U && request->number<=16U) ||
-               (request->number>=463U && request->number<=466U)) {
-        if (syscall_handle_xattr(caller,request,&decoded)!=KERNEL_SYSCALL_STATUS_OK)
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number>=107U && request->number<=111U) {
         if(syscall_handle_posix_timer(caller,request,&decoded)!=KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
@@ -367,11 +362,6 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
         }
     } else if (request->number == LINUX_SYSCALL_DUP3) {
         if (syscall_handle_dup3(caller, request, &decoded) !=
-            KERNEL_SYSCALL_STATUS_OK) {
-            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-        }
-    } else if (request->number == LINUX_SYSCALL_FCNTL) {
-        if (syscall_handle_fcntl(caller, request, &decoded) !=
             KERNEL_SYSCALL_STATUS_OK) {
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         }
@@ -918,6 +908,10 @@ enum kernel_syscall_status kernel_syscall_dispatch(
         return syscall_handle_newfstatat(caller, request, result);
     if (request->number == LINUX_SYSCALL_FSTAT)
         return syscall_handle_fstat(caller, request, result);
+    if (request->number == LINUX_SYSCALL_FCNTL)
+        return syscall_handle_fcntl(caller, request, result);
+    if (request->number - 5U <= 11U || request->number - 463U <= 3U)
+        return syscall_handle_xattr(caller, request, result);
     /* 身份查询只读取调用线程的现有身份，直接完成这组标量调用，
      * 避免经过业务分发表后再次分发。权限/身份读取仍由原操作负责。 */
     if (request->number >= LINUX_SYSCALL_GETPID &&

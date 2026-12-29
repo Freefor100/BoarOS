@@ -1599,25 +1599,34 @@ static inline int64_t read_fd_flags(struct kernel_files *files, int64_t fd, uint
     struct kernel_open_file_description *file=lookup_locked(files,fd);
     if (!file) return -KERNEL_EBADF;
     if (command==KERNEL_FILES_F_GETFL) return kernel_open_file_owned_flags(file);
+    if (command==KERNEL_FILES_F_CREATED_QUERY) return file->created_name;
     return !!(files->record->slots[fd].flags & KERNEL_FILES_FD_CLOEXEC);
+}
+
+static inline int64_t file_flags(struct kernel_files *files,int64_t fd,uint64_t command,bool current)
+{
+    /* Only the executing owner can replace slots of its private table.
+     * A remote F_SETFL through an alias still uses the atomic flag word. */
+    if (current && __atomic_load_n(&files->record->references,__ATOMIC_ACQUIRE)==1U)
+        return read_fd_flags(files,fd,command);
+    FILE_SLOT_SCOPE(guard,files);
+    return read_fd_flags(files,fd,command);
+}
+
+int64_t kernel_files_current_flags(struct kernel_files *files,uint32_t fd,uint32_t command)
+{
+    if (files->state!=KERNEL_FILES_LIVE) return -KERNEL_EBADF;
+    return file_flags(files,fd,command,true);
 }
 
 enum kernel_files_status kernel_files_fcntl(
     struct kernel_files *files, int64_t fd, uint64_t command, uint64_t argument, int64_t *result)
 {
     if (!kernel_files_is_live(files) || !result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    if (command==KERNEL_FILES_F_GETFL || command==KERNEL_FILES_F_GETFD) {
-        /* As in scalar_data_file, only the executing owner can replace a
-         * slot of its unshared table. F_SETFL on another OFD alias remains
-         * visible through the atomic status load. No reference escapes. */
+    if (command==KERNEL_FILES_F_GETFL || command==KERNEL_FILES_F_GETFD ||
+        command==KERNEL_FILES_F_CREATED_QUERY) {
         struct kernel_task *task=arch_current_thread_get();
-        if (task && files==&task->files && task->arch.user_mode==1U &&
-            __atomic_load_n(&files->record->references,__ATOMIC_ACQUIRE)==1U) {
-            *result=read_fd_flags(files,fd,command);
-        } else {
-            FILE_SLOT_SCOPE(guard,files);
-            *result=read_fd_flags(files,fd,command);
-        }
+        *result=file_flags(files,fd,command,task && files==&task->files && task->arch.user_mode==1U);
         return KERNEL_FILES_STATUS_OK;
     }
     if (command==KERNEL_FILES_F_DUPFD || command==KERNEL_FILES_F_DUPFD_CLOEXEC) {
@@ -1691,10 +1700,6 @@ enum kernel_files_status kernel_files_fcntl(
     KERNEL_FILES_SCOPE(guard, files);
     struct kernel_open_file_description *source=lookup_locked(files, fd);
     if (!source) { *result=-KERNEL_EBADF; return KERNEL_FILES_STATUS_OK; }
-    if (command==KERNEL_FILES_F_CREATED_QUERY) {
-        *result=source->created_name;
-        return KERNEL_FILES_STATUS_OK;
-    }
     if (command==KERNEL_FILES_F_DUPFD_QUERY) {
         struct kernel_open_file_description *other=lookup_locked(files,(int32_t)argument);
         *result=other ? source==other : -KERNEL_EBADF;

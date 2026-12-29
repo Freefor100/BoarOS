@@ -944,17 +944,17 @@ enum kernel_syscall_status syscall_handle_dup3(
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
-enum kernel_syscall_status syscall_handle_fcntl(
+static enum kernel_syscall_status fcntl_args(
     struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
+    const uint64_t args[3],
     struct kernel_syscall_result *decoded)
 {
     struct kernel_files *files;
     struct kernel_mm *mm;
-    const uint32_t fd = (uint32_t)request->arguments[0];
-    const uint32_t command = (uint32_t)request->arguments[1];
+    const uint32_t fd = (uint32_t)args[0];
+    const uint32_t command = (uint32_t)args[1];
     /* The third argument can be a pointer. Only scalar commands narrow it. */
-    const uint64_t argument = request->arguments[2];
+    const uint64_t argument = args[2];
     int64_t linux_result;
     enum kernel_task_status task_status;
 
@@ -995,6 +995,12 @@ enum kernel_syscall_status syscall_handle_fcntl(
     decoded->value = linux_result;
     return KERNEL_SYSCALL_STATUS_OK;
 }
+
+enum kernel_syscall_status syscall_handle_fcntl(
+    struct kernel_task *caller,
+    const struct kernel_syscall_request *request,
+    struct kernel_syscall_result *decoded)
+{ return fcntl_args(caller,request->arguments,decoded); }
 
 enum kernel_syscall_status syscall_handle_getdents64(
     struct kernel_task *caller,
@@ -1424,7 +1430,12 @@ int64_t kernel_syscall_direct_file(struct kernel_task *caller, uint64_t number, 
 {
     struct kernel_syscall_result result;
     enum kernel_syscall_status status;
-    if (number==LINUX_SYSCALL_OPENAT)
+    if (number==LINUX_SYSCALL_FCNTL) {
+        uint32_t cmd=(uint32_t)args[1];
+        if (cmd==KERNEL_FILES_F_GETFL || cmd==KERNEL_FILES_F_GETFD || cmd==KERNEL_FILES_F_CREATED_QUERY)
+            return kernel_files_current_flags(&caller->files,args[0],cmd);
+        status=fcntl_args(caller,args,&result);
+    } else if (number==LINUX_SYSCALL_OPENAT)
         status=openat_args(caller,args,&result,false);
     else if (number==LINUX_SYSCALL_CLOSE)
         status=close_fd_arg(caller,(int64_t)args[0],&result);
@@ -1820,7 +1831,7 @@ enum kernel_syscall_status syscall_handle_xattr(struct kernel_task *caller,
 {
     struct kernel_files_xattr_request operation={.fd=(int32_t)request->arguments[0]};
     struct kernel_files *files;struct kernel_mm *mm;const struct kernel_fs_context *fs;
-    enum kernel_task_status status=kernel_task_file_path_borrow(caller,&files,&fs,&mm,false);
+    enum kernel_task_status status=borrow_io_resources(caller,&files,&mm,&fs);
     if (status==KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
         decoded->action=KERNEL_SYSCALL_ACTION_RETURN;decoded->value=-KERNEL_EBADF;return KERNEL_SYSCALL_STATUS_OK;
     }

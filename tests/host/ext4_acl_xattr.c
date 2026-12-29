@@ -64,6 +64,15 @@ int main(int argc, char **argv)
     size_t size = 0;
     const char *name = "system.posix_acl_access";
     assert(!kernel_vfs_file_xattr(&file,KERNEL_XATTR_SET,name,&user_acl,sizeof(user_acl),0));
+    const char user_name[]="user.reopen";
+    assert(!kernel_vfs_file_xattr(&file,KERNEL_XATTR_SET,user_name,"old",3,0));
+    assert(kernel_vfs_file_xattr(&file,KERNEL_XATTR_GET,user_name,output,sizeof(output),0)==3);
+    assert(!memcmp(output,"old",3));
+    assert(kernel_vfs_file_xattr(&file,KERNEL_XATTR_GET,user_name,NULL,0,0)==3);
+    assert(kernel_vfs_file_xattr(&file,KERNEL_XATTR_GET,user_name,output,2,0)==-KERNEL_ERANGE);
+    assert(!ext4_file_setxattr(raw,user_name,strlen(user_name),"updated",7,0));
+    assert(kernel_vfs_file_xattr(&file,KERNEL_XATTR_GET,user_name,output,sizeof(output),0)==7);
+    assert(!memcmp(output,"updated",7));
     assert(!ext4_file_getxattr(raw, name, strlen(name), output, sizeof(output), &size));
     assert(size == sizeof(acl) && !memcmp(acl, output, size));
     struct kernel_vfs_path *root=NULL,*path=NULL;
@@ -73,9 +82,12 @@ int main(int argc, char **argv)
     user.fsuid=12345;user.fsgid=0;user.effective=0;user.groups=NULL;
     const struct kernel_credentials *previous=kernel_credentials_override(&user);
     assert(kernel_vfs_path_permission(path,4)==-KERNEL_EACCES);
+    assert(kernel_vfs_file_xattr(&file,KERNEL_XATTR_GET,user_name,output,sizeof(output),0)==-KERNEL_EACCES);
     user.fsuid=12346;
     assert(!kernel_vfs_path_permission(path,4));
     kernel_credentials_override(previous);
+    assert(!kernel_vfs_file_xattr(&file,KERNEL_XATTR_REMOVE,user_name,NULL,0,0));
+    assert(kernel_vfs_file_xattr(&file,KERNEL_XATTR_GET,user_name,output,sizeof(output),0)==-KERNEL_ENODATA);
     const unsigned char malformed[]={2,0,0,0};
     assert(!ext4_file_setxattr(raw,name,strlen(name),malformed,sizeof(malformed),0));
     user.effective=UINT64_C(1)<<KERNEL_CAP_DAC_OVERRIDE;

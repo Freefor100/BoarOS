@@ -568,6 +568,8 @@ enum kernel_files_status kernel_files_dup2(
 
 enum kernel_files_status kernel_files_memfd(struct kernel_files *, const char *,
     uint32_t flags, int64_t *result);
+/* Caller is the executing user thread. */
+int64_t kernel_files_current_flags(struct kernel_files *, uint32_t fd, uint32_t command);
 enum kernel_files_status kernel_files_fcntl(
     struct kernel_files *files,
     int64_t fd,

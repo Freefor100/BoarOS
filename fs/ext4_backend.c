@@ -2598,7 +2598,8 @@ static int close_node_file(struct kernel_vfs_node *node)
         kernel_heap_release(node->instance->heap,live->directory_mapping);
         live->directory_mapping=NULL;
     }
-    if (!result && !live->inline_link_length && live->external_link) {
+    if (!result && (node->mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFLNK &&
+        !live->inline_link_length && live->external_link) {
         kernel_heap_release(node->instance->heap,live->external_link);
         live->external_link=NULL;
     }
@@ -3201,6 +3202,45 @@ static int ext4_backend_permission(struct kernel_vfs_node *node,const struct ker
     kernel_heap_release(node->instance->heap,acl);
     return result;
 }
+/* VFS checks access for each caller. The identifier and bytes share the
+ * link storage on regular files. A failed transaction also retires its
+ * metadata epoch, so a reader never saves the result across a version change. */
+static int get_file_attribute(struct lwext4_node *live, const char *name,
+    void *value, size_t size)
+{
+    ext4_file *file=lwext4_node_file(&live->node);
+    struct lwext4_mount_adapter *adapter=lwext4_instance(live->node.instance);
+    struct lwext4_user_attribute *cache=&live->user_attr;
+    size_t length=strlen(name), count=0;
+    uint64_t epoch=0;
+    bool eligible=length<=sizeof(cache->bytes) && !strncmp(name,"user.",5) &&
+        (live->node.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG &&
+        !ext4_current_operation(adapter->device.fs) && !mount_error(adapter);
+    if (eligible) {
+        TIMESTAMP_SCOPE(guard,adapter);
+        epoch=live->metadata_epoch;
+        if (cache->epoch==epoch && cache->name_size==length &&
+            !memcmp(cache->bytes,name,length)) {
+            count=cache->value_size;
+            if (size && count>size) return -KERNEL_ERANGE;
+            if (size && count) memcpy(value,cache->bytes+length,count);
+            return (int)count;
+        }
+    }
+    int result=ext4_file_getxattr(file,name,length,value,size,&count);
+    if (result) return lwext4_error(result);
+    if (eligible && value && count<=sizeof(cache->bytes)-length) {
+        TIMESTAMP_SCOPE(guard,adapter);
+        if (live->metadata_epoch==epoch) {
+            cache->epoch=epoch;
+            cache->name_size=length;
+            cache->value_size=count;
+            memcpy(cache->bytes,name,length);
+            memcpy(cache->bytes+length,value,count);
+        }
+    }
+    return (int)count;
+}
 static int ext4_backend_xattr(struct kernel_vfs_node *node,enum kernel_xattr_operation op,
     const char *name,void *value,size_t size,uint32_t flags)
 {
@@ -3247,7 +3287,7 @@ static int ext4_backend_xattr(struct kernel_vfs_node *node,enum kernel_xattr_ope
     }
     switch (op) {
     case KERNEL_XATTR_SET: result=ext4_file_setxattr(file,name,strlen(name),value,size,flags);break;
-    case KERNEL_XATTR_GET: result=ext4_file_getxattr(file,name,strlen(name),value,size,&count);break;
+    case KERNEL_XATTR_GET: return get_file_attribute((struct lwext4_node *)node,name,value,size);
     case KERNEL_XATTR_LIST: result=ext4_file_listxattr(file,value,size,&count,flags & KERNEL_XATTR_LIST_TRUSTED);break;
     case KERNEL_XATTR_REMOVE: result=ext4_file_removexattr(file,name,strlen(name));break;
     default: __builtin_trap();

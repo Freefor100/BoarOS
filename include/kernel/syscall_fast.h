@@ -5,6 +5,7 @@
 #include <kernel/syscall.h>
 #include <kernel/task_state.h>
 
+#define LINUX_SYSCALL_FCNTL 25U
 #define LINUX_SYSCALL_OPENAT 56U
 #define LINUX_SYSCALL_CLOSE 57U
 #define LINUX_SYSCALL_READ 63U
@@ -13,6 +14,18 @@
 #define LINUX_SYSCALL_PWRITE64 68U
 #define LINUX_SYSCALL_CLOCK_GETTIME 113U
 #define LINUX_SYSCALL_CLOCK_GETRES 114U
+
+/* Scalar queries read an installed slot. Other commands can sleep, copy
+ * user memory or allocate descriptors and must retain the full request. */
+static inline bool kernel_syscall_can_query_flags(const struct kernel_task *task,
+    bool traced, uint64_t number, uint32_t command)
+{
+    return number == LINUX_SYSCALL_FCNTL &&
+        (command == KERNEL_FILES_F_GETFD || command == KERNEL_FILES_F_GETFL ||
+         command == KERNEL_FILES_F_CREATED_QUERY) &&
+        !traced && !__atomic_load_n(&task->seccomp_mode,__ATOMIC_RELAXED) &&
+        !kernel_bpf_trace_active();
+}
 
 /* Both queries return a scalar status and only consume two arguments.
  * Filtering and tracing must see the complete register snapshot. */
@@ -40,13 +53,14 @@ static inline bool kernel_syscall_can_direct_io(struct kernel_task *task,
 
 int64_t kernel_syscall_direct_io(struct kernel_task *, uint64_t number, const uint64_t args[4]);
 
-/* The user trap has already identified its executing thread. The four
+/* The user trap has already identified its executing thread. The five
  * file calls below need only the first four arguments. Preserve the full
  * entry snapshot for filters, observers, and diagnostic builds. */
 static inline bool kernel_syscall_can_direct_file(struct kernel_task *task,
     bool traced, uint64_t number)
 {
-    bool file = (number - LINUX_SYSCALL_OPENAT <= LINUX_SYSCALL_CLOSE - LINUX_SYSCALL_OPENAT) |
+    bool file = (number == LINUX_SYSCALL_FCNTL) |
+                (number - LINUX_SYSCALL_OPENAT <= LINUX_SYSCALL_CLOSE - LINUX_SYSCALL_OPENAT) |
                 (number - LINUX_SYSCALL_READ <= LINUX_SYSCALL_WRITE - LINUX_SYSCALL_READ);
     return file && !traced && !__atomic_load_n(&task->seccomp_mode,__ATOMIC_RELAXED) &&
         !kernel_bpf_trace_active();
