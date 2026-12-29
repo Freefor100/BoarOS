@@ -902,9 +902,11 @@ unsigned __wrap_kernel_heap_allocate_zeroed_batch_nosleep(struct kernel_heap *he
 unsigned __real_physical_page_allocate_batch(struct physical_page_allocator *,uint64_t *,unsigned);
 unsigned __wrap_physical_page_allocate_batch(struct physical_page_allocator *pages,uint64_t *out,unsigned count)
 {
+    /* The MM fixture also runs demand_published_before_drain. Only fault
+     * injection is fixture-specific, not the foreground batch count. */
+    if (demand_page_batches) (*demand_page_batches)++;
 #ifndef CACHE_MM_CASES
     pause_cache_allocation(pages);
-    if (demand_page_batches) (*demand_page_batches)++;
     unsigned wanted=count;
     if (current_cache && pages==current_cache->allocator && fail_cache_page && fail_cache_page<=count)
         wanted=fail_cache_page-1;

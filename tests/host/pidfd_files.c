@@ -31,6 +31,12 @@ static int pidfd;
 
 void kernel_mqueue_close_fd(struct kernel_open_file_description *file,struct kernel_task *task)
 { (void)file;(void)task;assert(!"pidfd fixture does not own an mqueue"); }
+/* This fixture never registers an asynchronous socket or a datagram reader. */
+void kernel_io_uring_pause_accepts(struct kernel_task *task, bool pause)
+{ (void)task; (void)pause; abort(); }
+void kernel_io_uring_cancel_sockets(struct kernel_task *task)
+{ (void)task; abort(); }
+uint64_t kernel_time_raw_ns(void) { abort(); }
 void kernel_cgroup_task_depart_locked(struct kernel_cgroup *group)
 { assert(!group); }
 void *sync_test_cpu(void){return &cpu;}

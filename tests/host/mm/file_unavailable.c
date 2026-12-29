@@ -60,6 +60,11 @@ __attribute__((weak)) void kernel_mm_pagemap_put(struct kernel_mm_pagemap *view)
 /* Direct-write/fallocate code is linked by shared VFS routines, but this
  * tmpfs-only fixture never owns a disk cache. Reject accidental entry. */
 struct kernel_page_cache;
+struct kernel_page_cache_disposal;
+void kernel_page_cache_dispose(struct kernel_page_cache_disposal *batch)
+{ (void)batch; mm_file_unavailable(); }
+__attribute__((weak)) void kernel_task_account_read(uint64_t bytes)
+{ (void)bytes; mm_file_unavailable(); }
 struct kernel_vfs_node;
 void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,
     struct kernel_vfs_node *node,uint64_t start,uint64_t end)
@@ -68,6 +73,7 @@ void kernel_page_cache_invalidate_range(struct kernel_page_cache *cache,
     mm_file_unavailable();
 }
 EXCLUDED(kernel_page_cache_truncate)
+EXCLUDED(kernel_page_cache_cold)
 EXCLUDED(kernel_page_cache_dontneed)
 #if BOAROS_USER_SMP
 EXCLUDED(kernel_page_cache_readahead)
