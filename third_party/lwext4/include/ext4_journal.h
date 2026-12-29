@@ -151,8 +151,8 @@ struct jbd_parent_times {
     bool super_available;
 };
 
-/* A regular create edits four blocks. Direct retirement may also modify
- * the data bitmap, parent inode table and superblock. */
+/* A regular create edits four blocks plus a private parent table if
+ * concurrent. Retirement may also modify the data bitmap and superblock. */
 enum { JBD_CREATE_BLOCKS = 4, JBD_RECLAIM_BLOCKS = 5, JBD_RECLAIM_PRIVATE_BLOCKS = 7 };
 struct jbd_create_buffers {
     struct jbd_buf *records[JBD_BUFFER_RETURN_BATCH];
@@ -197,6 +197,7 @@ struct jbd_trans {
 	struct jbd_parent_times parent_times;
 	ext4_fsblk_t file_allocation_end;
 	ext4_fsblk_t recycled_first;
+	ext4_fsblk_t retiring_data_block;
     struct jbd_create_buffers *create_buffers;
     struct jbd_retired *retired;
 };

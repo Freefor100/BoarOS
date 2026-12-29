@@ -368,6 +368,15 @@ int ext4_balloc_retire_extent(struct ext4_inode_ref *inode, struct ext4_block_gr
     group->dirty=true;
     ext4_fs_account_blocks(fs,count);
     ext4_inode_set_blocks_count(sb,inode->inode,0);
+    /* The group writer and the private quarantine cover this data block
+     * until acceptance. Check the old log record alongside the reservation
+     * instead of waiting for the state lock twice while holding the group. */
+    struct jbd_trans *trans=ext4_current_trans(fs);
+    if (count==1 && first && trans && trans->operation.retiring_inode &&
+        !trans->retiring_data_block) {
+        trans->retiring_data_block=first;
+        return EOK;
+    }
     return ext4_trans_try_revoke_range(fs->bdev,first,count);
 }
 

@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 ${HOST_CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Werror \
     -Wno-unused-but-set-variable -Wno-stringop-truncation \
     -DBOAROS_MAX_CPUS=2 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_USE_USER_MALLOC=1 \
-    -DTEST_UNLINK_WORK_COUNTERS=1 -Wl,--wrap=ext4_crc32c,--wrap=ext4_fs_put_block_group_ref \
+    -DTEST_UNLINK_WORK_COUNTERS=1 -Wl,--wrap=ext4_crc32c,--wrap=ext4_fs_put_block_group_ref,--wrap=jbd_accept_edit_state_held \
     -DBOAROS_PAGE_SHIFT="${LWEXT4_HOST_PAGE_SHIFT:-12}" \
     -include "$root/tests/host/lwext4_memory.h" \
     -I"$root/third_party/lwext4/include" -idirafter "$root/include" \

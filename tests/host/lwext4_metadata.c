@@ -2544,6 +2544,62 @@ static void group_recursive_removal(struct ext4_fs *fs, unsigned cut)
     printf("PASS recursive removal: rollback, external hard link and cut=%u\n",cut);
 }
 
+#ifdef TEST_UNLINK_WORK_COUNTERS
+static unsigned unlink_fault;
+static ext4_fsblk_t retired_home;
+int __real_jbd_accept_edit_state_held(struct jbd_journal *,struct jbd_trans *,uint64_t,
+    const struct jbd_inode_edit *);
+int __wrap_jbd_accept_edit_state_held(struct jbd_journal *journal,struct jbd_trans *op,
+    uint64_t now,const struct jbd_inode_edit *edit)
+{
+    if (unlink_fault) {
+        CHECK(op->operation.retiring_inode && op->reservation_group_sequence &&
+              op->revoke_count==1 && RB_ROOT(&op->revoke_root)->lba==retired_home);
+        if (unlink_fault==1) op->reservation_group_sequence++;
+        else {
+            struct jbd_quarantine *first=LIST_FIRST(&op->quarantine);
+            struct jbd_quarantine *next=LIST_NEXT(first,node);
+            CHECK(first->pending && next && next->pending);
+            next->inode=first->inode;
+            if (unlink_fault==3) first->count=2;
+            next->first=first->first+(unlink_fault==3);
+        }
+    }
+    return __real_jbd_accept_edit_state_held(journal,op,now,edit);
+}
+
+static void check_retire_rollback(struct ext4_fs *fs,struct ext4_unlink_entry *entry)
+{
+    /* Give the data block a live older journal record without changing its
+     * bytes. A successful unlink must revoke it, a failed one must not. */
+    struct ext4_inode_ref inode;
+    struct ext4_block block=EXT4_BLOCK_ZERO();
+    CHECK(ext4_fs_get_inode_ref_read(fs,entry->inode,&inode)==EOK);
+    CHECK(ext4_fs_get_inode_dblk_idx(&inode,0,&retired_home,false)==EOK && retired_home);
+    CHECK(ext4_fs_put_inode_ref(&inode)==EOK);
+    CHECK(ext4_transaction_begin("/")==EOK);
+    CHECK(ext4_trans_block_get(fs->bdev,&block,retired_home)==EOK);
+    CHECK(ext4_trans_set_block_dirty(block.buf)==EOK && ext4_block_set(fs->bdev,&block)==EOK);
+    CHECK(ext4_transaction_end("/")==EOK);
+    struct jbd_journal *journal=fs->jbd_journal;
+    uint64_t blocks=ext4_sb_get_free_blocks_cnt(&fs->sb);
+    uint32_t inodes=ext4_get32(&fs->sb,free_inodes_count);
+    unsigned credits=journal->log_reserved, retired=0;
+    for (unsigned fault=1;fault<=3;fault++) {
+        unlink_fault=fault;
+        int result=ext4_unlink_batch("/",EXT4_INODE_ROOT_INDEX,entry,1,batch_retired,&retired);
+        unlink_fault=0;
+        CHECK(result==(fault==1 ? EAGAIN : EUCLEAN));
+        CHECK(!retired && !journal->quarantined_inodes && !journal->quarantined_blocks);
+        CHECK(journal->log_reserved==credits && journal->running && !journal->running->revoke_count);
+        CHECK(ext4_sb_get_free_blocks_cnt(&fs->sb)==blocks &&
+            ext4_get32(&fs->sb,free_inodes_count)==inodes);
+        check_batch_names(false);
+    }
+    puts("PASS pending revoke rollback after stale reservation, duplicate and overlapping releases");
+}
+#endif
+
 static void group_unlink_batch(struct ext4_fs *fs, unsigned cut)
 {
     static const struct ext4_lock locks={
@@ -2588,11 +2644,18 @@ static void group_unlink_batch(struct ext4_fs *fs, unsigned cut)
             ext4_get32(&fs->sb, free_inodes_count)==inodes);
         check_batch_names(false);
     }
+#ifdef TEST_UNLINK_WORK_COUNTERS
+    check_retire_rollback(fs,entries);
+#endif
     bool orphan;
     CHECK(ext4_unlink_child_resolved("/",root,"linked",false,entries[6].inode,&orphan,
         batch_retired,&retired)==EOK && !orphan && !retired);
     CHECK(ext4_unlink_child_resolved("/",root,"drop-a",false,entries[0].inode,&orphan,
         batch_retired,&retired)==EOK && !orphan && retired==1);
+#ifdef TEST_UNLINK_WORK_COUNTERS
+    CHECK(journal->running && journal->running->revoke_count==1 &&
+          RB_ROOT(&journal->running->revoke_root)->lba==retired_home);
+#endif
     /* A hole in the first batch is bridged by the next batch. */
     struct ext4_unlink_entry first[]={entries[1],entries[3]};
     struct ext4_unlink_entry second[]={entries[2],entries[4],entries[5]};

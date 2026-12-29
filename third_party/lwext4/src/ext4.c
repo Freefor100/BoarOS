@@ -1140,7 +1140,13 @@ static int ext4_touch_entry_parent(struct ext4_mountpoint *mp,
         ext4_publish_times(mp, parent, stored | EXT4_TIME_KEEP_DIRECTORY_MAPPING, NULL);
         return EOK;
     }
-    if (jbd_trans_stage_parent_times(ext4_current_trans(parent->fs), parent, updated.inode)) {
+    /* Concurrent directory writers can share one inode table block. A
+     * version check on that whole block would replay a complete create
+     * after a neighbour updates an unrelated inode. Keep the checked leaf
+     * lookup but merge only this parent's record at acceptance. */
+    struct jbd_trans *trans = ext4_current_trans(parent->fs);
+    if (!trans->operation.concurrent_at_start &&
+        jbd_trans_stage_parent_times(trans, parent, updated.inode)) {
         ext4_publish_times(mp, &updated, stored | EXT4_TIME_KEEP_DIRECTORY_MAPPING, NULL);
         return EOK;
     }
@@ -8633,7 +8639,8 @@ static int create_missing(int type, const ext4_file *parent, const char *name,
     else {
         struct jbd_create_buffers batch;
         struct jbd_trans *trans = read_parent ? ext4_current_trans(fs) : NULL;
-        if (trans) jbd_take_create_buffers(trans, &batch, JBD_CREATE_BLOCKS);
+        if (trans) jbd_take_create_buffers(trans, &batch,
+            JBD_CREATE_BLOCKS + trans->operation.concurrent_at_start);
         result = ext4_alloc_linked_child(mp, &directory, name, length, type, &child,
             read_parent ? &read_parent : NULL);
         if (trans) ext4_return_edit_buffers(trans, &batch);

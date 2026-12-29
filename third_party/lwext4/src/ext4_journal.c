@@ -3439,6 +3439,14 @@ int jbd_trans_revoke_block(struct jbd_trans *trans,
 	return EOK;
 }
 
+static int revoke_pending_record(struct jbd_trans *trans, struct jbd_block_rec *record)
+{
+    if (!record || !record->trans || (record->trans == trans &&
+        TAILQ_FIRST(&record->dirty_buf_queue) == TAILQ_LAST(&record->dirty_buf_queue, jbd_buf_dirty)))
+        return EOK;
+    return jbd_trans_revoke_block(trans, record->lba);
+}
+
 int jbd_trans_try_revoke_range(struct jbd_trans *trans,
                              ext4_fsblk_t first, uint32_t count)
 {
@@ -3456,11 +3464,8 @@ int jbd_trans_try_revoke_range(struct jbd_trans *trans,
                 first = record->lba;
                 break;
             }
-            if (record->trans && (record->trans != trans ||
-                TAILQ_FIRST(&record->dirty_buf_queue) != TAILQ_LAST(&record->dirty_buf_queue, jbd_buf_dirty))) {
-                int result = jbd_trans_revoke_block(trans, record->lba);
-                if (result != EOK) return result;
-            }
+            int result = revoke_pending_record(trans, record);
+            if (result != EOK) return result;
             record = RB_NEXT(jbd_block, &journal->block_rec_root, record);
         }
         if (!record || record->lba > last) return EOK;
@@ -4042,7 +4047,7 @@ int jbd_trans_prepare_accept(struct jbd_trans *trans, struct ext4_fs **held)
         return jbd_journal_error(journal) ? jbd_journal_error(journal) : trans->error;
     if (trans->reserved_logs || trans->reservation_group_sequence || trans->frozen) __builtin_trap();
     jbd_trans_prune(journal, trans);
-    if (!trans->reused_super_sequence && !trans->parent_times.sequence &&
+    if (!trans->reused_super_sequence && !trans->parent_times.sequence && !trans->retiring_data_block &&
         TAILQ_EMPTY(&trans->buf_queue) && TAILQ_EMPTY(&trans->data_queue) &&
         RB_EMPTY(&trans->revoke_root)) return EOK;
     bool serial_writer = ext4_fs_serial_writer(journal->jbd_fs->inode_ref.fs);
@@ -4056,6 +4061,12 @@ int jbd_trans_prepare_accept(struct jbd_trans *trans, struct ext4_fs **held)
         result=EOK;
         {
             JBD_STATE_SCOPE(journal);
+            if (trans->retiring_data_block) {
+                struct jbd_block_rec *record = jbd_trans_block_rec_lookup(journal, trans->retiring_data_block);
+                result = revoke_pending_record(trans, record);
+                if (result) break;
+                trans->retiring_data_block = 0;
+            }
             if (!checked_ordered) {
                 TAILQ_FOREACH(data,&trans->data_queue,node) {
                     if (data->metadata_check!=JBD_METADATA_CHECK) continue;
