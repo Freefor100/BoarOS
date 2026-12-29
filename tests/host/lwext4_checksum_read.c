@@ -4,6 +4,7 @@
 #undef main
 #include <ext4_dir.h>
 #include <ext4_dir_idx.h>
+#include <ext4_balloc.h>
 #include <ext4_ialloc.h>
 #include <ext4_trans.h>
 #include <stddef.h>
@@ -328,8 +329,56 @@ static void inode_bitmap_queries(struct ext4_fs *fs, struct ext4_blockdev *dev)
     CHECK(ext4_fremove("/bitmap-check") == EOK);
 }
 
+static void allocation_bitmap_checks(struct ext4_fs *fs)
+{
+    struct ext4_sblock *sb=ext4_fs_super(fs);
+    uint32_t bits=ext4_get32(sb,blocks_per_group);
+    unsigned char before[4096]={0},after[4096]={0};
+    CHECK(bits>=512 && bits<=8*sizeof(before));
+    struct ext4_bgroup bg={0},expected={0};
+    struct ext4_block_group_ref group={.fs=fs,.block_group=&bg,.index=0};
+    struct ext4_block_payload payload={.data=before};
+    struct ext4_bitmap_delta changes={0};
+    payload.tree_verified=ext4_balloc_allocated_csum(&group,before,NULL,&changes);
+    CHECK(payload.tree_verified);
+    struct ext4_bgroup old=bg;
+    unsigned calls=crc_calls;
+    CHECK(ext4_balloc_verify_bitmap_csum(&group,&payload) && crc_calls==calls);
+    /* Disjoint bits in one byte, a byte boundary, a 32-byte journal
+     * boundary and the last byte of the group, 32 changed bits in all. */
+    const uint32_t ranges[][2]={{1,1},{3,3},{7,9},{255,13},{bits-6,6}};
+    for (size_t i=0;i<sizeof(ranges)/sizeof(ranges[0]);i++) {
+        uint32_t start=ranges[i][0],count=ranges[i][1];
+        for (uint32_t bit=start;bit<start+count;bit++) after[bit/8]|=1U<<(bit%8);
+        ext4_balloc_track_range(sb,&changes,start,count);
+    }
+    uint64_t next=ext4_balloc_allocated_csum(&group,after,&payload,&changes);
+    CHECK(next && crc_calls==calls);
+    ext4_balloc_set_bitmap_csum(sb,&expected,after);
+    CHECK(!memcmp(&bg,&expected,sizeof(bg)));
+    /* A changed descriptor cannot certify the previous bytes. */
+    CHECK(!ext4_balloc_verify_bitmap_csum(&group,&payload));
+    bg=old;
+    ext4_block_payload_write(&payload);
+    before[1]^=1;
+    CHECK(!ext4_balloc_verify_bitmap_csum(&group,&payload));
+    before[1]^=1;
+    calls=crc_calls;
+    CHECK(ext4_balloc_allocated_csum(&group,after,&payload,&changes)==next);
+    CHECK(crc_calls>calls && !memcmp(&bg,&expected,sizeof(bg)));
+    bg=old;
+    after[0]|=1;
+    ext4_balloc_track_range(sb,&changes,0,1);
+    calls=crc_calls;
+    ext4_balloc_allocated_csum(&group,after,NULL,&changes);
+    CHECK(crc_calls>calls);
+    ext4_balloc_set_bitmap_csum(sb,&expected,after);
+    CHECK(!memcmp(&bg,&expected,sizeof(bg)));
+}
+
 static void reuse_queries(struct ext4_fs *fs, struct ext4_blockdev *dev)
 {
+    allocation_bitmap_checks(fs);
     inode_bitmap_queries(fs, dev);
     ext4_file file;
     uint32_t ino, mode;

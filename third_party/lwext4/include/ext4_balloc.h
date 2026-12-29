@@ -77,13 +77,28 @@ ext4_fsblk_t ext4_balloc_get_block_of_bgid(struct ext4_sblock *s,
 void ext4_balloc_set_bitmap_csum(struct ext4_sblock *sb,
 				 struct ext4_bgroup *bg,
 				 void *bitmap);
-bool ext4_balloc_verify_bitmap_csum(struct ext4_sblock *, struct ext4_bgroup *, void *);
+bool ext4_balloc_verify_bitmap_csum(struct ext4_block_group_ref *,
+                                   const struct ext4_block_payload *);
+/* Accumulate the checksum difference for runs of newly allocated bits.
+ * A zeroed instance starts a new edit. */
+struct ext4_bitmap_delta {
+    uint32_t checksum;
+    unsigned bits;
+};
+void ext4_balloc_track_range(struct ext4_sblock *, struct ext4_bitmap_delta *,
+                             uint32_t first, uint32_t count);
+/* A checked exclusive edit has no concurrent baseline. A shared claim
+ * supplies the accepted payload against which the edit was rebased. */
+uint64_t ext4_balloc_allocated_csum(struct ext4_block_group_ref *, void *bitmap,
+                                   const struct ext4_block_payload *baseline,
+                                   const struct ext4_bitmap_delta *);
 
 /* One exclusively owned allocation group within a small-file transaction. */
 struct ext4_block_allocation {
     struct ext4_block_group_ref group;
     struct ext4_block bitmap;
     uint32_t allocated;
+    struct ext4_bitmap_delta changes;
 };
 
 struct ext4_block_allocation *ext4_small_writeback_allocation(struct ext4_small_writeback *);

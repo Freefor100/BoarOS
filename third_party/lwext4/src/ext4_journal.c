@@ -3080,15 +3080,19 @@ static int jbd_claim_versions(struct jbd_trans *trans,bool apply)
             return EUCLEAN;
         void *bytes=bitmap->after->data;
         struct jbd_quarantine *range;
+        struct ext4_bitmap_delta changes={0};
         LIST_FOREACH(range,&group->ranges,node) {
             uint32_t bit=ext4_fs_addr_to_idx_bg(sb,range->first);
             for (uint32_t i=0;i<range->count;i++) {
                 if (!ext4_bmap_is_bit_clr(bytes,bit+i)) return EUCLEAN;
                 ext4_bmap_bit_set(bytes,bit+i);
             }
+            ext4_balloc_track_range(sb,&changes,bit,range->count);
         }
         ext4_bg_set_free_blocks_count(bg,sb,free-group->count);
-        ext4_balloc_set_bitmap_csum(sb,bg,bytes);
+        struct ext4_block_group_ref view={.fs=fs,.block_group=bg,.index=group->group};
+        bitmap->checked_tree=ext4_balloc_allocated_csum(&view,bytes,
+            bitmap->block.buf->current_payload,&changes);
         ext4_fs_update_bg_csum(sb,group->group,bg);
     }
     return EOK;
@@ -4873,10 +4877,11 @@ int jbd_trans_claim_blocks(struct ext4_block_group_ref *bg,struct ext4_block *bl
          * before this candidate is claimed, retry against its new pair. */
         struct ext4_bgroup *accepted=(void *)((uint8_t *)desc_snapshot->data+offset);
         void *bytes=bitmap_snapshot->data;
+        struct ext4_block_group_ref view={.fs=fs,.block_group=accepted,.index=bg->index};
         bool valid=ext4_fs_verify_bg_csum(sb,bg->index,accepted) &&
-            ext4_balloc_verify_bitmap_csum(sb,accepted,bytes) &&
             ext4_bg_get_block_bitmap(accepted,sb)==block->lb_id &&
-            !ext4_bg_has_flag(accepted,EXT4_BLOCK_GROUP_BLOCK_UNINIT);
+            !ext4_bg_has_flag(accepted,EXT4_BLOCK_GROUP_BLOCK_UNINIT) &&
+            ext4_balloc_verify_bitmap_csum(&view,bitmap_snapshot);
         bool changed;
         {
             JBD_STATE_SCOPE(journal);

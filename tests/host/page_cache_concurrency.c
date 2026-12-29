@@ -570,10 +570,11 @@ struct claim_actor {
     int pause, pause_snapshot, inject, result;
 };
 static _Thread_local struct claim_actor *claim_actor;
-bool __real_ext4_balloc_verify_bitmap_csum(struct ext4_sblock *,struct ext4_bgroup *,void *);
-bool __wrap_ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,struct ext4_bgroup *group,void *bitmap)
+bool __real_ext4_balloc_verify_bitmap_csum(struct ext4_block_group_ref *,const struct ext4_block_payload *);
+bool __wrap_ext4_balloc_verify_bitmap_csum(struct ext4_block_group_ref *group,
+                                         const struct ext4_block_payload *bitmap)
 {
-    bool valid=__real_ext4_balloc_verify_bitmap_csum(sb,group,bitmap);
+    bool valid=__real_ext4_balloc_verify_bitmap_csum(group,bitmap);
     struct claim_actor *actor=claim_actor;
     if (actor && actor->pause_snapshot && !actor->snapshots++) {
         assert(valid);
@@ -616,35 +617,52 @@ int __wrap_ext4_fpwrite_files(ext4_file *const *files,const struct file_write_se
     }
     return result;
 }
-int __wrap_ext4_trans_write_data(struct ext4_blockdev *bdev,uint64_t lba,uint32_t offset,
-    const void *data,uint32_t length,bool initialize,const struct file_data_source *source)
+static int observe_private_data(struct ext4_blockdev *bdev,uint64_t lba,bool claim)
 {
-    int result=__real_ext4_trans_write_data(bdev,lba,offset,data,length,initialize,source);
-    if (!result && small_files_active && small_files_check_groups) {
+    if (small_files_active && small_files_check_groups) {
         struct ext4_sblock *sb=ext4_fs_super(bdev->fs);
         uint32_t group=ext4_balloc_get_bgid_of_block(sb,lba);
         if (small_files_first_group==UINT32_MAX) small_files_first_group=group;
         else if (small_files_first_group!=group) small_files_crossed_group=true;
     }
-    if (!result && small_files_active && small_files_fault &&
+    if (small_files_active && small_files_fault &&
         (!small_files_check_groups || small_files_crossed_group) && !--small_files_fault)
         return KERNEL_EIO;
     struct claim_actor *actor=claim_actor;
-    if (!result && actor && source && source->retain) {
-        assert(initialize);
+    if (actor && claim) {
         actor->last=lba;
         if (!actor->calls++) {
             actor->first=lba;
             if (actor->pause) {
-                /* Mapping and its ordered source now belong to this private
-                 * operation; no STATE lock is held during the handshake. */
+                /* Data has been accepted, but the new mapping is still private. */
                 __atomic_store_n(&actor->entered,1,__ATOMIC_RELEASE);
                 wait_progress(&actor->resume,1);
                 if (actor->inject) return KERNEL_EIO;
             }
         }
     }
-    return result;
+    return 0;
+}
+int __wrap_ext4_trans_write_data(struct ext4_blockdev *bdev,uint64_t lba,uint32_t offset,
+    const void *data,uint32_t length,bool initialize,const struct file_data_source *source)
+{
+    int result=__real_ext4_trans_write_data(bdev,lba,offset,data,length,initialize,source);
+    if (result) return result;
+    if (claim_actor && source && source->retain) assert(initialize);
+    return observe_private_data(bdev,lba,source && source->retain);
+}
+int __real_ext4_trans_write_data_batch(struct ext4_blockdev *,struct kernel_block_span *,unsigned,bool);
+int __wrap_ext4_trans_write_data_batch(struct ext4_blockdev *bdev,struct kernel_block_span *spans,
+    unsigned count,bool try_phase)
+{
+    int result=__real_ext4_trans_write_data_batch(bdev,spans,count,try_phase);
+    if (result || (!claim_actor && !small_files_active)) return result;
+    for (unsigned i=0;i<count;i++)
+        for (size_t off=0;off<spans[i].size;off+=bdev->lg_bsize) {
+            result=observe_private_data(bdev,(spans[i].offset+off)/bdev->lg_bsize,true);
+            if (result) return result;
+        }
+    return 0;
 }
 static unsigned execute_calls;
 static _Thread_local int pause_request_unwind;

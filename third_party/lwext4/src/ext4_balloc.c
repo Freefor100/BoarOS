@@ -125,10 +125,8 @@ void ext4_balloc_set_bitmap_csum(struct ext4_sblock *sb,
 	set_block_bitmap_checksum(sb,bg,ext4_balloc_bitmap_csum(sb,bitmap));
 }
 
-bool
-ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,
-			       struct ext4_bgroup *bg,
-			       void *bitmap)
+static bool verify_bitmap_bytes(struct ext4_sblock *sb, struct ext4_bgroup *bg,
+                                void *bitmap)
 {
 #if CONFIG_META_CSUM_ENABLE
 	int desc_size = ext4_sb_get_desc_size(sb);
@@ -174,6 +172,64 @@ static uint64_t block_bitmap_key(const struct ext4_block_group_ref *group __unus
 #endif
 }
 
+static bool bitmap_matches(const struct ext4_block_group_ref *group,
+                           const struct ext4_block_payload *payload)
+{
+    uint64_t key=block_bitmap_key(group);
+    return key && __atomic_load_n(&payload->tree_verified,__ATOMIC_ACQUIRE)==key;
+}
+
+bool ext4_balloc_verify_bitmap_csum(struct ext4_block_group_ref *group,
+                                   const struct ext4_block_payload *payload)
+{
+    return bitmap_matches(group,payload) ||
+        verify_bitmap_bytes(ext4_fs_super(group->fs),group->block_group,payload->data);
+}
+
+enum { BITMAP_DELTA_LIMIT=32 };
+void ext4_balloc_track_range(struct ext4_sblock *sb __unused,
+                             struct ext4_bitmap_delta *changes __unused,
+                             uint32_t first __unused, uint32_t count __unused)
+{
+#if CONFIG_META_CSUM_ENABLE
+    /* Each bit changes once. Independent runs can touch the same byte. */
+    uint32_t bytes=ext4_get32(sb,blocks_per_group)/8U;
+    if (changes->bits>=BITMAP_DELTA_LIMIT || count>BITMAP_DELTA_LIMIT-changes->bits ||
+        bytes>UINT16_MAX+1U || first>=bytes*8U || count>bytes*8U-first ||
+        !ext4_sb_feature_ro_com(sb,EXT4_FRO_COM_METADATA_CSUM)) {
+        changes->bits=BITMAP_DELTA_LIMIT+1;
+        return;
+    }
+    changes->bits+=count;
+    while (count) {
+        uint32_t shift=first%8U,n=8U-shift;
+        if (n>count) n=count;
+        uint8_t mask=((1U<<n)-1U)<<shift;
+        changes->checksum=ext4_crc32c_change_byte(changes->checksum,mask,bytes-first/8U-1U);
+        first+=n;
+        count-=n;
+    }
+#endif
+}
+
+/* Shared claims can be rebased onto a different bitmap. Require the proof
+ * for that exact version, even if the original claim was already checked. */
+uint64_t ext4_balloc_allocated_csum(struct ext4_block_group_ref *group, void *bitmap,
+                                   const struct ext4_block_payload *baseline __unused,
+                                   const struct ext4_bitmap_delta *changes __unused)
+{
+    struct ext4_sblock *sb=ext4_fs_super(group->fs);
+#if CONFIG_META_CSUM_ENABLE
+    if (changes->bits && changes->bits<=BITMAP_DELTA_LIMIT &&
+        (!baseline || bitmap_matches(group,baseline))) {
+        uint32_t checksum=block_bitmap_stored_checksum(sb,group->block_group);
+        set_block_bitmap_checksum(sb,group->block_group,checksum^changes->checksum);
+    } else
+#endif
+        ext4_balloc_set_bitmap_csum(sb,group->block_group,bitmap);
+    return block_bitmap_key(group);
+}
+
 static bool block_bitmap_checked(struct ext4_block_group_ref *group, struct ext4_block *block)
 {
 #if CONFIG_JOURNALING_ENABLE
@@ -188,7 +244,7 @@ static bool block_bitmap_checked(struct ext4_block_group_ref *group, struct ext4
         }
     }
 #endif
-    return ext4_balloc_verify_bitmap_csum(ext4_fs_super(group->fs),group->block_group,block->data);
+    return verify_bitmap_bytes(ext4_fs_super(group->fs),group->block_group,block->data);
 }
 
 /* Releasing a small inline extent changes at most five bytes, including
@@ -491,8 +547,9 @@ int ext4_balloc_finish_allocation(struct ext4_block_allocation *allocation, int 
     struct ext4_fs *fs=group->fs;
     struct ext4_sblock *sb=ext4_fs_super(fs);
     if (!error) {
-        ext4_balloc_set_bitmap_csum(sb,group->block_group,allocation->bitmap.data);
-        error=ext4_trans_set_tree_dirty(&allocation->bitmap,block_bitmap_key(group));
+        uint64_t key=ext4_balloc_allocated_csum(group,allocation->bitmap.data,NULL,
+            &allocation->changes);
+        error=ext4_trans_set_tree_dirty(&allocation->bitmap,key);
         if (!error) {
             ext4_bg_set_free_blocks_count(group->block_group,sb,
                 ext4_bg_get_free_blocks_count(group->block_group,sb)-allocation->allocated);
@@ -599,18 +656,26 @@ int ext4_balloc_alloc_blocks(struct ext4_inode_ref *inode_ref,
             if (!held) {
                 batch->group=*bg;
                 batch->bitmap=*bitmap;
+                batch->changes=(struct ext4_bitmap_delta){0};
             }
+            ext4_balloc_track_range(sb,&batch->changes,found,length);
             batch->allocated+=length;
         } else if (held) {
             r=ext4_balloc_finish_allocation(batch,r);
             if (r) return r;
             continue;
         } else {
-            if (!r && length && !shared)
-                ext4_balloc_set_bitmap_csum(sb,bg->block_group,bitmap->data);
             /* The new descriptor checksum certifies this private bitmap.
              * Publication transfers the proof with its actual payload. */
-            if (!r && length) r=ext4_trans_set_tree_dirty(bitmap,shared?0:block_bitmap_key(bg));
+            if (!r && length) {
+                uint64_t key=0;
+                if (!shared) {
+                    struct ext4_bitmap_delta changes={0};
+                    ext4_balloc_track_range(sb,&changes,found,length);
+                    key=ext4_balloc_allocated_csum(bg,bitmap->data,NULL,&changes);
+                }
+                r=ext4_trans_set_tree_dirty(bitmap,key);
+            }
             int cleanup=ext4_block_set(fs->bdev,bitmap);
             if (!r) r=cleanup;
             if (r) { ext4_fs_put_block_group_ref(bg); return r; }
@@ -681,7 +746,7 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
 		return rc;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg_ref.block_group, b.data)) {
+	if (!block_bitmap_checked(&bg_ref, &b)) {
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
