@@ -7,6 +7,7 @@
 #include <arch/context.h>
 #include <kernel/errno.h>
 #include <kernel/heap.h>
+#include <kernel/irq.h>
 #include <kernel/open_file.h>
 #include <kernel/signal.h>
 #include <kernel/task.h>
@@ -35,6 +36,14 @@ struct lock_wait_edge {
 };
 
 static struct lock_wait_edge *waiting_locks;
+#if BOAROS_MAX_CPUS > 1
+static struct kernel_raw_lock graph_lock = {
+    .rank = KERNEL_RAW_RANK_RECORD_GRAPH, .initialized = KERNEL_RAW_INITIALIZED
+};
+#define GRAPH_SCOPE() KERNEL_RAW_SCOPE(graph_guard, &graph_lock)
+#else
+#define GRAPH_SCOPE() KERNEL_IRQ_SCOPE(graph_guard)
+#endif
 
 static int deadlocked(const void *owner, const void *requester, int depth)
 {
@@ -54,6 +63,7 @@ static int deadlocked(const void *owner, const void *requester, int depth)
 
 static void remove_wait_edge(struct lock_wait_edge *edge)
 {
+    GRAPH_SCOPE();
     struct lock_wait_edge **cursor = &waiting_locks;
     while (*cursor && *cursor != edge) cursor = &(*cursor)->next;
     if (!*cursor) __builtin_trap();
@@ -81,8 +91,9 @@ static int range_from_flock(const struct linux_flock *flock,
     int64_t base;
     if (flock->whence == 0) base = 0;
     else if (flock->whence == 1) {
-        if (file->offset > INT64_MAX) return -KERNEL_EOVERFLOW;
-        base = (int64_t)file->offset;
+        uint64_t offset = __atomic_load_n(&file->offset, __ATOMIC_RELAXED);
+        if (offset > INT64_MAX) return -KERNEL_EOVERFLOW;
+        base = (int64_t)offset;
     } else if (flock->whence == 2) {
         uint64_t size = kernel_open_file_size(file);
         if (size > INT64_MAX) return -KERNEL_EOVERFLOW;
@@ -109,7 +120,6 @@ enum kernel_files_status kernel_files_fcntl_lock(
     struct kernel_task *task, int64_t fd, uint64_t command,
     uint64_t user_flock, int64_t *linux_result)
 {
-    KERNEL_SERVICE_SCOPE(service);
     struct linux_flock flock;
     struct kernel_open_file_description *file = 0;
     struct kernel_vfs_node *node;
@@ -169,39 +179,39 @@ enum kernel_files_status kernel_files_fcntl_lock(
         status = KERNEL_FILES_STATUS_STATE;
         goto out;
     }
-    uintptr_t irq = arch_interrupt_save();
+    const void *owner = kind ? (const void *)file : (const void *)files->record;
+    struct kernel_raw_lock *owner_lock = kind ? NULL : &files->record->metadata_lock;
     if (query) {
-        result = kernel_record_lock_get(state,
-                      kind ? (const void *)file : (const void *)files->record,
-                      kind, start, end, flock.type, &found);
+        result = kernel_record_lock_get(state, owner, kind, start, end, flock.type, &found);
     } else {
         for (;;) {
-            result = kernel_record_lock_set(state, owner_head,
-                          kind ? (const void *)file : (const void *)files->record,
-                          kind, (int32_t)tgid, start, end, flock.type,
-                          files->heap);
+            result = kernel_record_lock_set(state, owner_head, owner, kind,
+                        (int32_t)tgid, start, end, flock.type, files->heap, owner_lock);
             if (result != -KERNEL_EAGAIN || !wait) break;
-            const void *owner = kind ? (const void *)file :
-                                       (const void *)files->record;
-            kernel_record_lock_get(state, owner, kind, start, end,
-                                   flock.type, &found);
-            if (!kind && !found.kind && found.owner &&
-                deadlocked(found.owner, owner, 0)) {
-                result = -KERNEL_EDEADLK;
-                break;
-            }
-            struct lock_wait_edge edge = { .next = waiting_locks,
-                .state = state, .owner = owner, .blocker = found.owner,
+            struct lock_wait_edge edge = { .state = state, .owner = owner,
                 .start = start, .end = end, .type = flock.type };
-            if (!kind) waiting_locks = &edge;
+            KERNEL_IRQ_SCOPE(irq);
+            if (!kind) {
+                GRAPH_SCOPE();
+                kernel_record_lock_get(state, owner, kind, start, end, flock.type, &found);
+                if (!found.owner) continue;
+                if (!found.kind && deadlocked(found.owner, owner, 0)) {
+                    result = -KERNEL_EDEADLK;
+                    break;
+                }
+                edge.blocker = found.owner;
+                edge.next = waiting_locks;
+                waiting_locks = &edge;
+            }
+            /* Rebuild a traditional edge if the blocker changed before
+             * registration. Unlock publishes the tree before waking us. */
             enum kernel_wait_wake_reason reason;
             enum kernel_scheduler_status sleep_status =
-                KERNEL_WAIT_RECHECK(&state->waiters, 0U, 1,
-                                               &reason,
-                (kernel_record_lock_get(state, owner, kind, start, end, flock.type, &found), found.owner != 0));
+                KERNEL_WAIT_RECHECK(&state->waiters, 0U, 1, &reason,
+                    (kernel_record_lock_get(state, owner, kind, start, end, flock.type, &found),
+                     found.owner && (kind || found.owner == edge.blocker)));
             if (!kind) remove_wait_edge(&edge);
             if (sleep_status != KERNEL_SCHEDULER_STATUS_OK) {
-                arch_interrupt_restore(irq);
                 status = KERNEL_FILES_STATUS_STATE;
                 goto out;
             }
@@ -218,11 +228,10 @@ enum kernel_files_status kernel_files_fcntl_lock(
         /* close可在首次锁发布前摘槽；接纳后重查实际OFD身份，
          * 关闭已经发生时撤销本inode的传统锁，不留下失去fd的owner。 */
         if (!result && !kind && flock.type!=2 && !kernel_files_fd_matches(files,fd,file)) {
-            kernel_record_lock_release(state,owner_head,files->heap);
+            kernel_record_lock_release(state, owner_head, files->heap, owner_lock);
             result=-KERNEL_EBADF;
         }
     }
-    arch_interrupt_restore(irq);
     if (result) { *linux_result = result; goto out; }
     if (query) {
         flock.type = found.type;

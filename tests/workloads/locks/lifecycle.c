@@ -228,6 +228,36 @@ static void forced_exit_test(void)
     check(close(holder) == 0, "forced holder close");
 }
 
+/* Either participant can be the one that closes the cycle. The other must
+ * acquire its second byte after that participant drops the first lock. */
+static void deadlock_cycle(void)
+{
+    int fd = open(path, O_RDWR), ready[2], go[2];
+    struct flock first = write_lock(40), second = write_lock(41);
+    check(fd >= 0 && !pipe(ready) && !pipe(go), "cycle setup");
+    check(!fcntl(fd, F_SETLK, &first), "cycle parent lock");
+    pid_t child = fork();
+    check(child >= 0, "cycle fork");
+    char byte = 1;
+    if (!child) {
+        if (fcntl(fd, F_SETLK, &second) || write(ready[1], &byte, 1) != 1 ||
+            read(go[0], &byte, 1) != 1) _exit(2);
+        int r = fcntl(fd, F_SETLKW, &first);
+        _exit(!r ? 0 : errno == EDEADLK ? 1 : 3);
+    }
+    close(ready[1]);
+    close(go[0]);
+    check(read(ready[0], &byte, 1) == 1 && write(go[1], &byte, 1) == 1, "cycle ready");
+    int r = fcntl(fd, F_SETLKW, &second);
+    check(!r || errno == EDEADLK, "cycle parent result");
+    check(!close(fd), "cycle parent release");
+    int status;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == (r == 0), "cycle selects one victim");
+    close(ready[0]);
+    close(go[1]);
+}
+
 int main(void)
 {
     pointer_priority_test();
@@ -238,6 +268,7 @@ int main(void)
     reused_fd_test();
     reused_traditional_fd_test();
     forced_exit_test();
+    deadlock_cycle();
     puts("BoarOS: record lock lifecycle passed");
     return 42;
 }

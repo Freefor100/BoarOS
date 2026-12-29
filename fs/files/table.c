@@ -1290,13 +1290,12 @@ static enum kernel_files_status release_detached(
     /* FD摘除才撤通知；瞬时OFD借用的归还不会关闭登记。 */
     if(description->kind==KERNEL_OPEN_FILE_KIND_MQUEUE)
         kernel_mqueue_close_fd(description,closing);
-    KERNEL_SERVICE_SCOPE_IF(service, 0);
     if (__atomic_load_n(&files->record->record_locks,__ATOMIC_ACQUIRE)) {
         struct kernel_vfs_node *node = kernel_open_file_node(description);
         if (node) {
-            kernel_service_scope_begin(&service);
             kernel_record_lock_release(kernel_vfs_node_record_locks(node),
-                                       &files->record->record_locks, files->heap);
+                                       &files->record->record_locks, files->heap,
+                                       &files->record->metadata_lock);
         }
     }
     struct kernel_open_file_description *recycled = NULL;

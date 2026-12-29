@@ -452,16 +452,17 @@ static void futex_robust_cases(void)
 static unsigned lock_set_entered,lock_close_done;
 static _Thread_local int pause_lock_set;
 int __real_kernel_record_lock_set(struct kernel_record_lock_state *,struct kernel_record_lock **,
-    const void *,uint8_t,int32_t,int64_t,int64_t,int16_t,struct kernel_heap *);
+    const void *,uint8_t,int32_t,int64_t,int64_t,int16_t,struct kernel_heap *,struct kernel_raw_lock *);
 int __wrap_kernel_record_lock_set(struct kernel_record_lock_state *state,struct kernel_record_lock **head,
-    const void *owner,uint8_t kind,int32_t pid,int64_t first,int64_t last,int16_t type,struct kernel_heap *heap)
+    const void *owner,uint8_t kind,int32_t pid,int64_t first,int64_t last,int16_t type,struct kernel_heap *heap,
+    struct kernel_raw_lock *owner_lock)
 {
     if (pause_lock_set) {
         pause_lock_set=0;
         __atomic_store_n(&lock_set_entered,1,__ATOMIC_RELEASE);
         while (!__atomic_load_n(&lock_close_done,__ATOMIC_ACQUIRE)) sched_yield();
     }
-    return __real_kernel_record_lock_set(state,head,owner,kind,pid,first,last,type,heap);
+    return __real_kernel_record_lock_set(state,head,owner,kind,pid,first,last,type,heap,owner_lock);
 }
 static void *close_before_lock_publish(void *unused)
 {
@@ -498,7 +499,7 @@ static void close_lock_case(struct kernel_heap *heap,struct kernel_vfs_mount *mo
     assert(!kernel_files_release(&files) && !kernel_open_file_release(&control));
     puts("PASS first POSIX lock races actual close before publication: EBADF, no inode lock or owner left");
 }
-static void worker_lock_close_case(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
+static void local_lock_close_case(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
     struct kernel_page_cache *cache)
 {
     struct kernel_open_file_description *locked=NULL,*observer=NULL;
@@ -508,7 +509,7 @@ static void worker_lock_close_case(struct kernel_heap *heap,struct kernel_vfs_mo
     struct kernel_record_lock_state *state=kernel_vfs_node_record_locks(kernel_open_file_node(observer));
     {
         KERNEL_IRQ_SCOPE(irq);
-        assert(!kernel_record_lock_set(state,&locked->record_locks,locked,1,1,0,7,1,heap));
+        assert(!kernel_record_lock_set(state,&locked->record_locks,locked,1,1,0,7,1,heap,NULL));
     }
     assert(state->root && arch_interrupt_is_enabled());
     assert(!kernel_page_cache_start_worker(cache));
@@ -518,11 +519,11 @@ static void worker_lock_close_case(struct kernel_heap *heap,struct kernel_vfs_mo
     kernel_page_cache_get_concurrency_state(cache,&before);
     assert(!kernel_open_file_release(&locked) && !locked && arch_interrupt_is_enabled());
     kernel_page_cache_get_concurrency_state(cache,&after);
-    assert(after.executions_completed==before.executions_completed+1 && !state->root);
+    assert(after.executions_completed==before.executions_completed && !state->root);
     assert(!kernel_open_file_release(&observer) && !observer);
     mm_test_finish();mm_test_attach(0);mm_test_activate_task();
     kernel_page_cache_stop_worker(cache);
-    puts("PASS final OFD lock release through actual CPU0 worker: short IRQ protection, caller IRQ restored, inode owners returned");
+    puts("PASS final OFD lock release on the calling CPU with worker online: IRQ restored, inode owners returned");
 }
 static unsigned read_seen[4][PACKETS];
 static void *parallel_reader(void *argument)
@@ -1110,6 +1111,7 @@ static void file_case(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
     struct kernel_page_cache *cache)
 {
     struct kernel_mm child={0};
+    struct kernel_page_cache_concurrency_state before={0};
     int error; size_t done;
     files=(struct kernel_files){0};
     fs=(struct kernel_fs_context){0}; assert(!kernel_fs_context_create(&fs,mount,heap));
@@ -1130,6 +1132,7 @@ static void file_case(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
         assert(!kernel_mm_fork(&child,&mm));
         assert(!kernel_page_cache_invalidate_node(cache,kernel_open_file_node(control)));
         assert(!kernel_page_cache_start_worker(cache));
+        kernel_page_cache_get_concurrency_state(cache,&before);
     }
     struct kernel_open_file_description *source=control;
     assert(!kernel_open_file_acquire(source));
@@ -1186,7 +1189,8 @@ static void file_case(struct kernel_heap *heap,struct kernel_vfs_mount *mount,
     if (cache) {
         struct kernel_page_cache_concurrency_state state;
         kernel_page_cache_get_concurrency_state(cache,&state);
-        assert(state.executions_queued && state.executions_completed==state.executions_queued && !state.pending && !state.running);
+        assert(state.executions_queued==before.executions_queued &&
+               state.executions_completed==state.executions_queued && !state.pending && !state.running);
     }
     char bytes[8];
     assert(!kernel_open_file_pread(control,32,bytes,8,&done) && done==8 && !memcmp(bytes,"original",8));
@@ -2398,7 +2402,7 @@ int main(int argc,char **argv)
     namespace_walk_workspace_case(&heap,&mount);
     namespace_object_link_close_case(&heap);
     raw_mounted_flush_case(&heap,&mount,&disk);
-    worker_lock_close_case(&heap,&mount,&cache);
+    local_lock_close_case(&heap,&mount,&cache);
     sendfile_pipe_case(&heap,&mount);
     file_case(&heap,&mount,&cache);
     write_page_fragments(&heap,&mount);

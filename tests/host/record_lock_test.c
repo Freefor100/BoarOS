@@ -148,45 +148,45 @@ static void test_edit_boundaries(struct kernel_heap *heap)
     int owner, observer;
     kernel_record_lock_state_init(&state);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   0, INT64_MAX, 0, heap) == 0);
+                                   0, INT64_MAX, 0, heap, NULL) == 0);
 
     /* Failure after reserving the replacement must also return its node. */
     allocations_left = 1;
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   10, 20, 1, heap) == -KERNEL_ENOLCK);
+                                   10, 20, 1, heap, NULL) == -KERNEL_ENOLCK);
     assert(live_nodes == 1);
     expect_interval(&state, &observer, 15, 0, 0, INT64_MAX);
     allocations_left = -1;
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   10, 20, 1, heap) == 0);
+                                   10, 20, 1, heap, NULL) == 0);
     expect_interval(&state, &observer, 0, 0, 0, 9);
     expect_interval(&state, &observer, 15, 1, 10, 20);
     expect_interval(&state, &observer, INT64_MAX, 0, 21, INT64_MAX);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   0, 0, 2, heap) == 0);
+                                   0, 0, 2, heap, NULL) == 0);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   INT64_MAX, INT64_MAX, 2, heap) == 0);
+                                   INT64_MAX, INT64_MAX, 2, heap, NULL) == 0);
     expect_interval(&state, &observer, 0, 2, 0, 0);
     expect_interval(&state, &observer, INT64_MAX, 2, 0, 0);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   10, 20, 0, heap) == 0);
+                                   10, 20, 0, heap, NULL) == 0);
     expect_interval(&state, &observer, 15, 0, 1, INT64_MAX - 1);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   0, 0, 0, heap) == 0);
+                                   0, 0, 0, heap, NULL) == 0);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   INT64_MAX, INT64_MAX, 0, heap) == 0);
+                                   INT64_MAX, INT64_MAX, 0, heap, NULL) == 0);
     expect_interval(&state, &observer, 15, 0, 0, INT64_MAX);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   1, INT64_MAX - 1, 2, heap) == 0);
+                                   1, INT64_MAX - 1, 2, heap, NULL) == 0);
     expect_interval(&state, &observer, 0, 0, 0, 0);
     expect_interval(&state, &observer, INT64_MAX, 0, INT64_MAX, INT64_MAX);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 7,
-                                   1, INT64_MAX - 1, 0, heap) == 0);
+                                   1, INT64_MAX - 1, 0, heap, NULL) == 0);
     expect_interval(&state, &observer, 15, 0, 0, INT64_MAX);
     size_t count = 0;
     verify_tree(state.root, 0, 0, &count);
     assert(count == 1 && live_nodes == 1);
-    kernel_record_lock_release(&state, &head, heap);
+    kernel_record_lock_release(&state, &head, heap, NULL);
     assert(!head && !live_nodes && kernel_record_lock_state_empty(&state));
 }
 
@@ -200,30 +200,30 @@ static void test_unrelated_inodes(struct kernel_heap *heap)
     for (int index = 0; index < INODES; ++index) {
         kernel_record_lock_state_init(&unrelated[index]);
         assert(kernel_record_lock_set(&unrelated[index], &head, &owner,
-                                       0, 3, 0, 0, 0, heap) == 0);
+                                       0, 3, 0, 0, 0, heap, NULL) == 0);
     }
     record_lock_edit_visits = 0;
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 3,
-                                   10, 19, 0, heap) == 0);
+                                   10, 19, 0, heap, NULL) == 0);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 3,
-                                   30, 39, 0, heap) == 0);
+                                   30, 39, 0, heap, NULL) == 0);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 3,
-                                   20, 29, 0, heap) == 0);
+                                   20, 29, 0, heap, NULL) == 0);
     assert(record_lock_edit_visits < 64);
     expect_interval(&state, &observer, 25, 0, 10, 39);
     assert(kernel_record_lock_set(&state, &head, &owner, 0, 3,
-                                   20, 29, 1, heap) == 0);
+                                   20, 29, 1, heap, NULL) == 0);
     expect_interval(&state, &observer, 10, 0, 10, 19);
     expect_interval(&state, &observer, 25, 1, 20, 29);
     expect_interval(&state, &observer, 39, 0, 30, 39);
-    kernel_record_lock_release(&state, &head, heap);
+    kernel_record_lock_release(&state, &head, heap, NULL);
     assert(kernel_record_lock_state_empty(&state) && live_nodes == INODES);
     for (int index = 0; index < INODES; ++index) {
         size_t count = 0;
         verify_tree(unrelated[index].root, 0, 0, &count);
         assert(count == 1);
         expect_interval(&unrelated[index], &observer, 0, 0, 0, 0);
-        kernel_record_lock_release(&unrelated[index], &head, heap);
+        kernel_record_lock_release(&unrelated[index], &head, heap, NULL);
         assert(kernel_record_lock_state_empty(&unrelated[index]));
     }
     assert(!head && !live_nodes);
@@ -237,18 +237,18 @@ static void test_owner_kinds(struct kernel_heap *heap)
     kernel_record_lock_state_init(&state);
     for (int kind = 0; kind < 2; ++kind)
         assert(kernel_record_lock_set(&state, &heads[kind], &owner, kind,
-                                       11, 10, 20, 0, heap) == 0);
+                                       11, 10, 20, 0, heap, NULL) == 0);
     assert(kernel_record_lock_set(&state, &heads[0], &owner, 0, 11,
-                                   10, 20, 1, heap) == -KERNEL_EAGAIN);
+                                   10, 20, 1, heap, NULL) == -KERNEL_EAGAIN);
     assert(kernel_record_lock_set(&state, &heads[0], &owner, 0, 11,
-                                   0, INT64_MAX, 2, heap) == 0);
+                                   0, INT64_MAX, 2, heap, NULL) == 0);
     assert(!heads[0] && heads[1] && live_nodes == 1);
     struct kernel_record_lock_conflict found;
     kernel_record_lock_get(&state, &owner, 0, 15, 15, 1, &found);
     assert(found.type == 0 && found.kind == 1 && found.pid == -1);
     kernel_record_lock_get(&state, &owner, 1, 15, 15, 1, &found);
     assert(found.type == 2);
-    kernel_record_lock_release(&state, &heads[1], heap);
+    kernel_record_lock_release(&state, &heads[1], heap, NULL);
     assert(!heads[1] && !live_nodes && kernel_record_lock_state_empty(&state));
 }
 
@@ -261,14 +261,14 @@ static void test_bulk_edits(struct kernel_heap *heap)
     kernel_record_lock_state_init(&state);
     for (int index = 0; index < INTERVALS; ++index) {
         assert(kernel_record_lock_set(&state, &heads[0], &owners[0], 0, 3,
-                                       index * 4, index * 4, 0, heap) == 0);
+                                       index * 4, index * 4, 0, heap, NULL) == 0);
         assert(kernel_record_lock_set(&state, &heads[1], &owners[1], 0, 4,
                                        index * 4 + 2, index * 4 + 2,
-                                       0, heap) == 0);
+                                       0, heap, NULL) == 0);
     }
     /* Remove a broad range while preserving interleaved other-owner locks. */
     assert(kernel_record_lock_set(&state, &heads[0], &owners[0], 0, 3,
-                                   1, LAST - 1, 2, heap) == 0);
+                                   1, LAST - 1, 2, heap, NULL) == 0);
     size_t count = 0;
     verify_tree(state.root, 0, 0, &count);
     assert(count == INTERVALS + 2 && live_nodes == count);
@@ -276,20 +276,20 @@ static void test_bulk_edits(struct kernel_heap *heap)
     expect_interval(&state, &owners[1], 512, 2, 0, 0);
     expect_interval(&state, &owners[1], LAST, 0, LAST, LAST);
     assert(kernel_record_lock_set(&state, &heads[0], &owners[0], 0, 3,
-                                   1, LAST - 1, 0, heap) == 0);
+                                   1, LAST - 1, 0, heap, NULL) == 0);
     count = 0;
     verify_tree(state.root, 0, 0, &count);
     assert(count == INTERVALS + 1 && live_nodes == count);
     expect_interval(&state, &owners[1], 512, 0, 0, LAST);
     assert(kernel_record_lock_set(&state, &heads[0], &owners[0], 0, 3,
-                                   1000, 2000, 2, heap) == 0);
+                                   1000, 2000, 2, heap, NULL) == 0);
     count = 0;
     verify_tree(state.root, 0, 0, &count);
     assert(count == INTERVALS + 2 && live_nodes == count);
     expect_interval(&state, &owners[1], 999, 0, 0, 999);
     expect_interval(&state, &owners[1], 1500, 2, 0, 0);
     expect_interval(&state, &owners[1], 2001, 0, 2001, LAST);
-    kernel_record_lock_release(&state, &heads[0], heap);
+    kernel_record_lock_release(&state, &heads[0], heap, NULL);
     assert(!heads[0] && live_nodes == INTERVALS);
     count = 0;
     verify_tree(state.root, 0, 0, &count);
@@ -297,7 +297,7 @@ static void test_bulk_edits(struct kernel_heap *heap)
     for (int index = 0; index < INTERVALS; ++index)
         expect_interval(&state, &owners[0], index * 4 + 2, 0,
                          index * 4 + 2, index * 4 + 2);
-    kernel_record_lock_release(&state, &heads[1], heap);
+    kernel_record_lock_release(&state, &heads[1], heap, NULL);
     assert(!heads[1] && !live_nodes && kernel_record_lock_state_empty(&state));
 }
 
@@ -325,7 +325,7 @@ int main(void)
                 }
         }
         int result = kernel_record_lock_set(&state, &heads[owner],
-            &owners[owner], owner >= 2, owner, a, b, type, &heap);
+            &owners[owner], owner >= 2, owner, a, b, type, &heap, NULL);
         assert(result == (blocked ? -KERNEL_EAGAIN : 0));
         if (!blocked)
             for (int pos = a; pos <= b; ++pos)
@@ -335,7 +335,7 @@ int main(void)
     }
     verify_model(&state, heads, values, owners);
     for (int owner = 0; owner < 4; ++owner) {
-        kernel_record_lock_release(&state, &heads[owner], &heap);
+        kernel_record_lock_release(&state, &heads[owner], &heap, NULL);
         assert(!heads[owner]);
     }
     assert(kernel_record_lock_state_empty(&state) && !live_nodes);
@@ -343,18 +343,18 @@ int main(void)
     /* Both a new lock and a split unlock must be atomic on allocation failure. */
     fail_alloc = 1;
     assert(kernel_record_lock_set(&state, &heads[0], &owners[0], 0, 0,
-                                  10, 30, 1, &heap) == -KERNEL_ENOLCK);
+                                  10, 30, 1, &heap, NULL) == -KERNEL_ENOLCK);
     assert(kernel_record_lock_state_empty(&state));
     fail_alloc = 0;
     assert(kernel_record_lock_set(&state, &heads[0], &owners[0], 0, 0,
-                                  10, 30, 1, &heap) == 0);
+                                  10, 30, 1, &heap, NULL) == 0);
     fail_alloc = 1;
     assert(kernel_record_lock_set(&state, &heads[0], &owners[0], 0, 0,
-                                  15, 20, 2, &heap) == -KERNEL_ENOLCK);
+                                  15, 20, 2, &heap, NULL) == -KERNEL_ENOLCK);
     struct kernel_record_lock_conflict result;
     kernel_record_lock_get(&state, &owners[1], 0, 16, 16, 1, &result);
     assert(result.type == 1 && result.start == 10 && result.end == 30);
-    kernel_record_lock_release(&state, &heads[0], &heap);
+    kernel_record_lock_release(&state, &heads[0], &heap, NULL);
     assert(kernel_record_lock_state_empty(&state) && !live_nodes);
     fail_alloc = 0;
 
@@ -368,7 +368,7 @@ int main(void)
     record_lock_edit_visits = 0;
     for (int index = 0; index < SPARSE; ++index)
         assert(kernel_record_lock_set(&state, &heads[0], &owners[0], 0, 0,
-            index * 3, index * 3, 0, &heap) == 0);
+            index * 3, index * 3, 0, &heap, NULL) == 0);
     assert(live_nodes == SPARSE);
     size_t sparse_edit_visits = record_lock_edit_visits;
     assert(sparse_edit_visits < SPARSE * 64);
@@ -381,11 +381,11 @@ int main(void)
     assert(result.type == 0 && record_lock_conflict_visits < 32);
     record_lock_edit_visits = 0;
     assert(kernel_record_lock_set(&state, &heads[0], &owners[0], 0, 0,
-                                   3072, 3072, 1, &heap) == 0);
+                                   3072, 3072, 1, &heap, NULL) == 0);
     assert(record_lock_edit_visits < 80);
     expect_interval(&state, &owners[1], 3072, 1, 3072, 3072);
     record_lock_remove_visits = 0;
-    kernel_record_lock_release(&state, &heads[0], &heap);
+    kernel_record_lock_release(&state, &heads[0], &heap, NULL);
     assert(!live_nodes && record_lock_remove_visits < SPARSE * 40);
     printf("record lock sparse: %d nodes, %zu bytes, %zu edit visits, "
            "%zu remove visits\n",
@@ -398,7 +398,7 @@ int main(void)
     for (int index = 0; index < OVERLAP; ++index)
         assert(kernel_record_lock_set(&state, &overlap_heads[index],
             &overlap_owners[index], 0, index,
-            0, INT64_MAX, 0, &heap) == 0);
+            0, INT64_MAX, 0, &heap, NULL) == 0);
     record_lock_conflict_visits = 0;
     kernel_record_lock_get(&state, &owners[0], 0, 0, 0, 1, &result);
     assert(result.type == 0 && record_lock_conflict_visits < 32);
@@ -406,7 +406,7 @@ int main(void)
     kernel_record_lock_get(&state, &owners[0], 0, 0, 0, 0, &result);
     assert(result.type == 2 && record_lock_conflict_visits >= OVERLAP);
     for (int index = 0; index < OVERLAP; ++index)
-        kernel_record_lock_release(&state, &overlap_heads[index], &heap);
+        kernel_record_lock_release(&state, &overlap_heads[index], &heap, NULL);
     assert(kernel_record_lock_state_empty(&state) && !live_nodes);
     printf("record lock overlap: %d read owners, %zu no-conflict visits\n",
            OVERLAP, record_lock_conflict_visits);

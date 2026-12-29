@@ -634,7 +634,7 @@ static void release_record_locks(struct kernel_open_file_description *file)
     struct kernel_vfs_node *node = kernel_open_file_node(file);
     if (!node) __builtin_trap();
     kernel_record_lock_release(kernel_vfs_node_record_locks(node),
-                               &file->record_locks, file->heap);
+                               &file->record_locks, file->heap, NULL);
 }
 
 static void initialize_description_owner(struct kernel_open_file_description *file,
@@ -1445,7 +1445,7 @@ static int close_is_local(const struct kernel_open_file_description *file)
            file->kind==KERNEL_OPEN_FILE_KIND_PATH) && !file->device_opened) ||
          (file->device && file->device->stateless_io && !file->device->release)) &&
         !kernel_open_file_has_epoll_watches(file) &&
-        !file->record_locks && !file->generated_ready) return 1;
+        !file->generated_ready) return 1;
     /* 无观察者的匿名端点由最后OFD owner就地结束，通知和等待借用
      * 沿管道短保护归还；有epoll登记或FIFO节点时继续走所属清理路径。 */
     if ((file->kind==KERNEL_OPEN_FILE_KIND_EVENTFD || file->kind==KERNEL_OPEN_FILE_KIND_TIMERFD ||

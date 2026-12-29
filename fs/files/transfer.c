@@ -567,7 +567,10 @@ enum kernel_files_status kernel_files_sendfile(
     if (status != KERNEL_FILES_STATUS_OK || *linux_result != 0) goto done;
     if (!kernel_files_description_writable(output)) { *linux_result = -KERNEL_EBADF; goto done; }
     if (input->kind != KERNEL_OPEN_FILE_KIND_REGULAR ||
-        (output->kind != KERNEL_OPEN_FILE_KIND_SOCKET && output->kind != KERNEL_OPEN_FILE_KIND_PIPE))
+        (output->kind == KERNEL_OPEN_FILE_KIND_REGULAR
+            ? kernel_vfs_file_metadata_requires_cpu0(&input->file) ||
+              kernel_vfs_file_metadata_requires_cpu0(&output->file)
+            : output->kind != KERNEL_OPEN_FILE_KIND_SOCKET && output->kind != KERNEL_OPEN_FILE_KIND_PIPE))
         kernel_service_scope_begin(&service);
     /* 两份 pin 由仍会恢复的 syscall 栈持有；退出先唤醒等待，正常展开再交还。 */
     if (!user_offset) position=(int64_t)checked_position;
@@ -683,7 +686,7 @@ enum kernel_files_status kernel_files_copy_range(
     uint64_t user_in, int64_t out_fd, uint64_t user_out,
     uint64_t count, uint32_t flags, int64_t *linux_result)
 {
-    KERNEL_SERVICE_SCOPE(service);
+    KERNEL_SERVICE_SCOPE_IF(service, 0);
     struct kernel_open_file_description *input = 0, *output = 0;
     int64_t position_in = 0, position_out = 0;
     size_t copied = 0;
@@ -699,6 +702,11 @@ enum kernel_files_status kernel_files_copy_range(
     if (user_out && (kernel_copy_from_user(mm, &position_out, user_out, sizeof(position_out), &copied) ||
         copied != sizeof(position_out))) { *linux_result = -KERNEL_EFAULT; goto done; }
     if (flags) { *linux_result = -KERNEL_EINVAL; goto done; }
+    /* File pins cover the backend choice. Transition before acquiring
+     * offset locks only if a participating filesystem needs its executor. */
+    if ((input->kind==KERNEL_OPEN_FILE_KIND_REGULAR && kernel_vfs_file_metadata_requires_cpu0(&input->file)) ||
+        (output->kind==KERNEL_OPEN_FILE_KIND_REGULAR && kernel_vfs_file_metadata_requires_cpu0(&output->file)))
+        kernel_service_scope_begin(&service);
     KERNEL_FILES_NOTE(files, read_calls, 1);
     KERNEL_FILES_NOTE(files, write_calls, 1);
     *linux_result = copy_range_pinned(mm, input, &output, user_in, position_in,

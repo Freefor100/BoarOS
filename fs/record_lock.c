@@ -212,8 +212,23 @@ static struct kernel_record_lock *conflict(struct kernel_record_lock *root,
                ? conflict(root->right, owner, kind, start, end, type) : 0;
 }
 
+/* The tree protects all ranges on one inode. Only a traditional owner
+ * spans several inodes and needs the table lock to change its index. */
+#if BOAROS_MAX_CPUS > 1
+#define RECORD_TREE_SCOPE(state) KERNEL_RAW_SCOPE(tree_guard, &(state)->lock)
+#define RECORD_OWNER_SCOPE(lock_) \
+    struct kernel_raw_guard owner_guard __attribute__((cleanup(kernel_raw_scope_release))) = {0}; \
+    if (lock_) kernel_raw_lock_acquire((lock_), &owner_guard)
+#else
+#define RECORD_TREE_SCOPE(state) KERNEL_IRQ_SCOPE(tree_irq)
+#define RECORD_OWNER_SCOPE(lock_) ((void)(lock_))
+#endif
+
 void kernel_record_lock_state_init(struct kernel_record_lock_state *state)
 {
+#if BOAROS_MAX_CPUS > 1
+    kernel_raw_lock_init(&state->lock, KERNEL_RAW_RANK_RECORD_TREE);
+#endif
     state->root = 0;
     kernel_wait_queue_init(&state->waiters);
 }
@@ -228,6 +243,7 @@ int kernel_record_lock_get(struct kernel_record_lock_state *state,
                            int64_t start, int64_t end, int16_t type,
                            struct kernel_record_lock_conflict *found)
 {
+    RECORD_TREE_SCOPE(state);
     struct kernel_record_lock *lock = conflict(state->root, owner, kind,
                                                  start, end, type);
     found->type = lock ? lock->type : 2;
@@ -322,35 +338,16 @@ static struct kernel_record_lock *extract_owned(
     return join_trees(left, right);
 }
 
-int kernel_record_lock_set(struct kernel_record_lock_state *state,
-                           struct kernel_record_lock **owner_head,
-                           const void *owner, uint8_t kind, int32_t pid,
-                           int64_t start, int64_t end, int16_t type,
-                           struct kernel_heap *heap)
+static int apply_edit(struct kernel_record_lock_state *state,
+                      struct kernel_record_lock **owner_head,
+                      const void *owner, uint8_t kind, int32_t pid,
+                      int64_t start, int64_t end, int16_t type,
+                      struct kernel_record_lock **available)
 {
-    struct kernel_record_lock *spares = 0;
-    struct kernel_record_lock *old;
-    size_t needed = type == 2 ? 0U : 1U;
-    if (type != 2 && conflict(state->root, owner, kind,
-                              start, end, type)) return -KERNEL_EAGAIN;
-
-    prepare_edit(state->root, owner, kind, type, &start, &end, &needed);
-    for (size_t i = 0; i < needed; ++i) {
-        struct kernel_record_lock *fresh = allocate(heap);
-        if (!fresh) {
-            while (spares) {
-                fresh = spares;
-                spares = spares->owner_next;
-                release(heap, fresh);
-            }
-            return -KERNEL_ENOLCK;
-        }
-        fresh->owner_next = spares;
-        spares = fresh;
-    }
-
-    old = 0;
+    struct kernel_record_lock *old = 0;
+    struct kernel_record_lock *spares = *available;
     state->root = extract_owned(state->root, owner, kind, start, end, &old);
+    int changed = old != 0;
     while (old) {
         struct kernel_record_lock *next = old->left;
         int left = old->start < start, right = old->end > end;
@@ -374,7 +371,10 @@ int kernel_record_lock_set(struct kernel_record_lock_state *state,
             tail->start = end + 1;
             tail->end = old_end;
             publish(state, owner_head, tail);
-        } else if (!left) release(heap, old);
+        } else if (!left) {
+            old->owner_next = spares;
+            spares = old;
+        }
         old = next;
     }
     if (type != 2) {
@@ -389,30 +389,96 @@ int kernel_record_lock_set(struct kernel_record_lock_state *state,
         fresh->end = end;
         publish(state, owner_head, fresh);
     }
-    if (spares) __builtin_trap();
-    if (kernel_wait_queue_wake_all(&state->waiters) !=
-        KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
-    return 0;
+    *available = spares;
+    return changed;
+}
+
+static void finish_edit(struct kernel_record_lock_state *state,
+                        struct kernel_heap *heap,
+                        struct kernel_record_lock *removed, int changed)
+{
+    if (changed && kernel_wait_queue_registrations(&state->waiters)) {
+        KERNEL_IRQ_SCOPE(irq);
+        if (kernel_wait_queue_wake_all(&state->waiters) !=
+            KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+    }
+    while (removed) {
+        struct kernel_record_lock *next = removed->owner_next;
+        release(heap, removed);
+        removed = next;
+    }
+}
+
+int kernel_record_lock_set(struct kernel_record_lock_state *state,
+                           struct kernel_record_lock **owner_head,
+                           const void *owner, uint8_t kind, int32_t pid,
+                           int64_t start, int64_t end, int16_t type,
+                           struct kernel_heap *heap,
+                           struct kernel_raw_lock *owner_lock)
+{
+    /* One new range plus at most one split. Reserve outside both locks.
+     * A competing owner can change the conflict or either adjacent range
+     * during allocation, so restart with the caller's original bounds. */
+    struct kernel_record_lock *spares = type == 2 ? 0 : allocate(heap);
+    size_t count = spares != 0;
+    int exhausted = type != 2 && !spares;
+    int result = 0, changed = 0;
+    for (;;) {
+        size_t needed = type != 2;
+        {
+            RECORD_TREE_SCOPE(state);
+            if (type != 2 && conflict(state->root, owner, kind, start, end, type)) {
+                result = -KERNEL_EAGAIN;
+                break;
+            }
+            if (!state->root && type == 2) break;
+            int64_t first = start, last = end;
+            prepare_edit(state->root, owner, kind, type, &first, &last, &needed);
+            if (needed <= count) {
+                RECORD_OWNER_SCOPE(owner_lock);
+                changed = apply_edit(state, owner_head, owner, kind, pid,
+                                     first, last, type, &spares);
+                break;
+            }
+            if (exhausted) {
+                result = -KERNEL_ENOLCK;
+                break;
+            }
+        }
+        struct kernel_record_lock *fresh = allocate(heap);
+        if (!fresh) {
+            exhausted = 1;
+            continue;
+        }
+        fresh->owner_next = spares;
+        spares = fresh;
+        count++;
+    }
+    finish_edit(state, heap, spares, changed);
+    return result;
 }
 
 void kernel_record_lock_release(struct kernel_record_lock_state *state,
                                 struct kernel_record_lock **owner_head,
-                                struct kernel_heap *heap)
+                                struct kernel_heap *heap,
+                                struct kernel_raw_lock *owner_lock)
 {
-    /* CPU0 worker可以开中断执行；摘除树/owner并通知的短操作自行排除抢占。 */
-    KERNEL_IRQ_SCOPE(irq);
-    struct kernel_record_lock *lock = *owner_head;
-    int changed = 0;
-    while (lock) {
-        struct kernel_record_lock *next = lock->owner_next;
-        if (lock->state == state) {
-            state->root = tree_remove(state->root, lock);
-            owner_remove(lock);
-            release(heap, lock);
-            changed = 1;
+    struct kernel_record_lock *removed = 0;
+    {
+        RECORD_TREE_SCOPE(state);
+        if (!state->root) return;
+        RECORD_OWNER_SCOPE(owner_lock);
+        struct kernel_record_lock *lock = *owner_head;
+        while (lock) {
+            struct kernel_record_lock *next = lock->owner_next;
+            if (lock->state == state) {
+                state->root = tree_remove(state->root, lock);
+                owner_remove(lock);
+                lock->owner_next = removed;
+                removed = lock;
+            }
+            lock = next;
         }
-        lock = next;
     }
-    if (changed && kernel_wait_queue_wake_all(&state->waiters) !=
-                       KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
+    finish_edit(state, heap, removed, removed != 0);
 }
