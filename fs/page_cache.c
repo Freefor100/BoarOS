@@ -1374,13 +1374,12 @@ static inline void dirty_update_range(struct kernel_page_cache_entry *entry, siz
 }
 
 #if BOAROS_MAX_CPUS > 1
-enum { DIRTY_TREE = 1, DIRTY_STAGED = 2,
 #if defined(__loongarch__) && BOAROS_USER_SMP
-    DIRTY_STAGE_MAX = 64
+#define DIRTY_STAGE_RUNS 1
 #else
-    DIRTY_STAGE_MAX = 16
+#define DIRTY_STAGE_RUNS 0
 #endif
-};
+enum { DIRTY_TREE = 1, DIRTY_STAGED = 2, DIRTY_STAGE_MAX = DIRTY_STAGE_RUNS ? 64 : 16 };
 
 #if ARCH_UACCESS_NATIVE || defined(__loongarch__)
 /* The inode index protects staging. The first dirty page is registered in
@@ -1393,7 +1392,16 @@ static inline void stage_dirty_link(struct kernel_page_cache_entry *entry,
     dirty_update_range(entry,begin,end);
     entry->dirty_indexed=DIRTY_STAGED;
     publish_cache_page_state(entry);
-    entry->cleanup_next=dirty->staged;
+    /* Keep sequential writes in file order. Store the tail of a circular
+     * list so draining a run can append at the tree's cached right edge.
+     * Scalar staging needs only a head and one link store. */
+    if (DIRTY_STAGE_RUNS) {
+        struct kernel_page_cache_entry *tail=dirty->staged;
+        entry->cleanup_next=tail ? tail->cleanup_next : entry;
+        if (tail) tail->cleanup_next=entry;
+    } else {
+        entry->cleanup_next=dirty->staged;
+    }
     dirty->staged=entry;
 }
 static inline void stage_dirty_charge(struct kernel_page_cache_record *record,
@@ -1420,6 +1428,11 @@ static void flush_staged_dirty_indexed(struct kernel_page_cache_record *record,
 {
     struct kernel_page_cache_entry *entry=dirty->staged;
     if (!entry) return;
+    if (DIRTY_STAGE_RUNS) {
+        struct kernel_page_cache_entry *tail=entry;
+        entry=tail->cleanup_next;
+        tail->cleanup_next=NULL;
+    }
     unsigned count=__atomic_load_n(&dirty->staged_count,__ATOMIC_RELAXED);
     dirty->staged=NULL;
     __atomic_store_n(&dirty->staged_count,0,__ATOMIC_RELAXED);

@@ -174,7 +174,7 @@ def accepted(raw,arch,cpus,target,selected=None):
            'vectors_v2':[*(f'VECTORS2 CASE {name} PASS' for name in (
                'positions-libc-native-width','per-call-append-sync','vectors-errors-prefix',
                'signal-targets-seals','caller-cpus-atomic-append','local-copy-fault-prefix-cow-string',
-               'parallel-pwrite-fault-overlap')),'VECTORS2 PASS cases=7']}
+               'parallel-pwrite-fault-overlap','overwrite-runs-readback')),'VECTORS2 PASS cases=8']}
     known['ipv4_abi'].append('IPV4 ABI PASS udp-error-queue')
     known['ipv4_abi'] += ['IPV4 ABI PASS udp-fionread', 'IPV4 ABI PASS receive-buffer-force']
     known['ipv4_hdrincl']=['ipv4_hdrincl PASS']

@@ -290,6 +290,33 @@ static void concurrent_ranges(int fd)
     pass("parallel-pwrite-fault-overlap");
 }
 
+static void overwrite_runs(int fd)
+{
+    size_t page=(size_t)sysconf(_SC_PAGESIZE),length=72*page;
+    unsigned char *src=mmap(NULL,length,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    unsigned char *out=malloc(length);
+    CHECK(src!=MAP_FAILED && out);
+    memset(src,0x29,length);
+    CHECK(pwrite(fd,src,length,0)==(ssize_t)length && !fsync(fd));
+
+    /* Drain a full run and a short tail, then revisit pages in reverse
+     * order. Each page must reach its own offset after eviction. */
+    for (size_t i=0;i<72;i++) memset(src+i*page,(int)i,page);
+    for (size_t i=0;i<72;i+=4)
+        CHECK(pwrite(fd,src+i*page,4*page,i*page)==(ssize_t)(4*page));
+    CHECK(!fdatasync(fd));
+    for (size_t i=72;i>0;i-=3) {
+        size_t off=(i-1)*page+19;
+        src[off]^=0xff;
+        CHECK(pwrite(fd,src+off,1,off)==1);
+    }
+    CHECK(!fsync(fd) && !posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED));
+    CHECK(pread(fd,out,length,0)==(ssize_t)length && !memcmp(src,out,length));
+    CHECK(!munmap(src,length) && !ftruncate(fd,0));
+    free(out);
+    pass("overwrite-runs-readback");
+}
+
 static void local_user_copy(int fd)
 {
     size_t page=(size_t)sysconf(_SC_PAGESIZE),size=2*page;
@@ -454,6 +481,7 @@ int main(int argc,char **argv)
     append_ready_source();
     local_user_copy(fd);positions(fd);options(fd);vectors_faults(fd);signals_and_seals(fd);concurrent_append(fd);
     concurrent_ranges(fd);
+    overwrite_runs(fd);
     CHECK(!fsync(fd) && !close(fd) && !unlink("/vectors-v2.data"));
     printf("VECTORS2 PASS cases=%u\n",cases);return 0;
 }
