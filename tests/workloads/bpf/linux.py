@@ -9,7 +9,7 @@ import sys
 
 from build import BASE, ROOT, TARGETS, linux_source, run, sha
 
-ENABLED = ('SMP','BPF','BPF_SYSCALL','BPF_JIT','BPF_EVENTS','BPF_STREAM_PARSER',
+ENABLED = ('SMP','BPF','BPF_SYSCALL','CGROUPS','CGROUP_BPF','BPF_JIT','BPF_EVENTS','BPF_STREAM_PARSER',
     'NET','INET','UNIX','NETFILTER','PERF_EVENTS','FTRACE','FTRACE_SYSCALLS',
     'KPROBES','KPROBE_EVENTS','UPROBES','UPROBE_EVENTS','TRACEPOINTS',
     'DEBUG_KERNEL','DEBUG_INFO','DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT','DEBUG_INFO_BTF',
@@ -48,7 +48,7 @@ def prepare(arch,jobs=2):
         run([source/'scripts/config',*options],directory/'bpf-configure.log')
         run([*command,'olddefconfig'],directory/'configure.log')
     config=(directory/'.config').read_text()
-    for key in ('BPF_SYSCALL','BPF_EVENTS','FTRACE_SYSCALLS','DEBUG_INFO_BTF'):
+    for key in ('BPF_SYSCALL','CGROUP_BPF','BPF_EVENTS','FTRACE_SYSCALLS','DEBUG_INFO_BTF'):
         if 'CONFIG_'+key+'=y' not in config: raise RuntimeError('BPF Linux profile lacks '+key)
     if 'CONFIG_SMP=y' not in config or (arch=='riscv' and 'CONFIG_NR_CPUS=8' not in config):
         raise RuntimeError('BPF Linux profile must support genuine 1/2/8 CPU execution')

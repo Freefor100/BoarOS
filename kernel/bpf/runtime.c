@@ -104,6 +104,13 @@ static int context_access(void *opaque,int32_t offset,uint32_t size,int write,
         if(end>p->max_context_size)p->max_context_size=end;
         return 0;
     }
+    if(p->type==BPF_DEVICE_PROGRAM){
+        /* Only access_type permits a narrower read. Major and minor
+         * are separate native 32-bit fields, never packet pointers. */
+        if(write || offset<0 || (size!=4 && !(offset<4 && (size==1 || size==2))) ||
+            (uint32_t)offset%size || (uint32_t)offset>12U-size)return -KERNEL_EACCES;
+        return 0;
+    }
     if(p->type==BPF_PERF_EVENT){
         if(write || offset<0 || (size!=1 && size!=2 && size!=4 && size!=8) ||
             (uint32_t)offset%size || (uint32_t)offset>sizeof(struct bpf_perf_context)-size)
@@ -139,7 +146,7 @@ static int helper_prototype(void *opaque,uint32_t id,struct kernel_bpf_vm_helper
     case 16:
         h->args[0]=SIZED(KERNEL_BPF_ARG_MEM_WRITE,2);h->args[1]=ARG(KERNEL_BPF_ARG_CONST);return 0;
     case 174:
-        if(p->type==BPF_SOCKET_FILTER)return -KERNEL_EACCES;
+        if(p->type==BPF_SOCKET_FILTER || p->type==BPF_DEVICE_PROGRAM)return -KERNEL_EACCES;
         h->args[0]=ARG(KERNEL_BPF_ARG_CONTEXT);return 0;
     case 26:
         if(p->type!=BPF_SOCKET_FILTER)return -KERNEL_EACCES;
@@ -164,7 +171,7 @@ static int helper_prototype(void *opaque,uint32_t id,struct kernel_bpf_vm_helper
         h->args[0]=ARG(KERNEL_BPF_ARG_CONTEXT);h->args[1]=SIZED(KERNEL_BPF_ARG_MEM_WRITE,3);
         h->args[2]=ARG(KERNEL_BPF_ARG_CONST);h->args[3]=ARG(KERNEL_BPF_ARG_SCALAR);return 0;
     case 4:case 112:case 113:case 114:case 115:
-        if(p->type==BPF_SOCKET_FILTER || !p->gpl)return -KERNEL_EACCES;
+        if(p->type==BPF_SOCKET_FILTER || p->type==BPF_DEVICE_PROGRAM || !p->gpl)return -KERNEL_EACCES;
         h->args[0]=SIZED(KERNEL_BPF_ARG_MEM_WRITE,2);h->args[1]=ARG(KERNEL_BPF_ARG_CONST);
         h->args[2]=ARG(KERNEL_BPF_ARG_ANY);return 0;
     case 87:case 88:case 89:

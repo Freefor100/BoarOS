@@ -28,6 +28,8 @@ struct kernel_cgroup {
     struct cgroup_node *nodes;
     uint32_t refs;
     uint64_t members, id;
+    struct bpf_device_set *devices;
+    uint64_t device_revision;
     uint64_t dying_members;
     uint64_t pids_inode, pids_current, pids_peak, pids_limit, pids_events, pids_events_local;
     uint64_t cpu_inode,memory_inode;

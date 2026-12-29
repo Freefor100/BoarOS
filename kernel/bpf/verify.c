@@ -1,4 +1,5 @@
 #include <kernel/bpf_vm.h>
+#include "abi.h"
 #include <kernel/errno.h>
 
 uint64_t kernel_bpf_vm_byteswap(uint64_t,unsigned);
@@ -521,8 +522,10 @@ int kernel_bpf_verify(const struct kernel_bpf_insn*insns,uint32_t count,
     if(!env||!env->alloc||!env->free||!insns||!count)return -KERNEL_EINVAL;
     struct verifier v={.env=env,.insns=insns,.count=count,.errno_value=-KERNEL_EACCES};
     if(count>KERNEL_BPF_COMPLEXITY_LIMIT)return -KERNEL_E2BIG;
-    if(!(env->program_type==1||env->program_type==2||env->program_type==5||
-         env->program_type==7||env->program_type==17))return -KERNEL_EINVAL;
+    if(!(env->program_type==BPF_SOCKET_FILTER || env->program_type==BPF_KPROBE ||
+         env->program_type==BPF_TRACEPOINT || env->program_type==BPF_PERF_EVENT ||
+         env->program_type==BPF_DEVICE_PROGRAM || env->program_type==BPF_RAW_TRACEPOINT))
+        return -KERNEL_EINVAL;
     v.continuation=env->alloc(env->opaque,count);
     if(!v.continuation)return -KERNEL_ENOMEM;
     clear(v.continuation,count);
@@ -602,6 +605,9 @@ int kernel_bpf_verify(const struct kernel_bpf_insn*insns,uint32_t count,
                 s->pc=f->return_pc;continue;
             }
             if(s->r[0].type!=SCALAR){fail(&v,"R0 leaks pointer at program exit");break;}
+            if(env->program_type==BPF_DEVICE_PROGRAM && s->r[0].max>1) {
+                fail(&v,"device policy must return 0 or 1");v.errno_value=-KERNEL_EINVAL;break;
+            }
             if(active_reservations(s)){fail(&v,"Unreleased reference: ringbuf reservation");break;}
             struct state*next=pending;if(next)pending=next->next;
             env->free(env->opaque,s);s=next;continue;

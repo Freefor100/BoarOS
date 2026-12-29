@@ -13,6 +13,10 @@
 #include <kernel/wait_internal.h>
 #include "abi.h"
 
+enum { BPF_CGROUP_DEVICE = 6 };
+int bpf_device_command(struct kernel_files *, struct kernel_mm *, unsigned,
+    uint64_t, uint32_t, const union bpf_attribute *);
+
 enum bpf_object_kind { BPF_OBJECT_PROGRAM=0, BPF_OBJECT_MAP,
     BPF_OBJECT_BTF, BPF_OBJECT_LINK, BPF_OBJECT_PERF, BPF_OBJECT_KINDS,
     BPF_OBJECT_STATS=BPF_OBJECT_KINDS };

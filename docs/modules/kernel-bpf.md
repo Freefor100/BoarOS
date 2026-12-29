@@ -1,6 +1,6 @@
 # eBPF 程序执行与事件跟踪
 
-扩展伯克利包过滤器（Extended Berkeley Packet Filter，eBPF）允许用户态程序在经过内核严格静态安全验证后，以沙箱字节码的形式在内核挂接点执行，用于网络包过滤和事件跟踪。
+扩展伯克利包过滤器（Extended Berkeley Packet Filter，eBPF）允许用户态程序在经过内核严格静态安全验证后，以沙箱字节码的形式在内核挂接点执行，用于网络包过滤、事件跟踪和设备访问控制。
 
 RISC-V 64、LoongArch 64 与 AArch64 共用程序校验器、每核解释器、数据映射和对象管理。用户可以把过滤器挂到套接字，也可以跟踪系统调用、调度交接和 VirtIO 块设备请求；AArch64 另接入硬件性能监控单元第三版（PMUv3）与硬件断点采样。内核从本身的调试信息生成 BPF 类型格式（BPF Type Format，BTF），供 `bpftool`、`libbpf` 和 `bpftrace` 查询或加载程序。
 
@@ -11,6 +11,7 @@ RISC-V 64、LoongArch 64 与 AArch64 共用程序校验器、每核解释器、�
 | 源码路径 | 核心职责 |
 | :--- | :--- |
 | `kernel/bpf/syscall.c`、`objects.c` | `bpf(280)` 系统调用入口、对象引用计数与全局 ID 索引、冻结（Freeze）与权限校验 |
+| `kernel/bpf/device.c` | 管理控制组的设备规则，按进程所属控制组选择程序，核对设备类别、设备号及访问方式 |
 | `kernel/bpf/verify.c`、`classic.c` | eBPF 路径敏感静态校验器、常量折叠、经典 cBPF DAG 校验与指令翻译 |
 | `kernel/bpf/vm.c`、`runtime.c`、`program.c` | 统一 eBPF 字节码解释器、每核预分配无锁执行工作区、辅助函数（Helper）与 `PROG_TEST_RUN` |
 | `kernel/bpf/maps.c`、`ringbuf.c`、`perf_ring.c` | 数组、哈希表、队列、栈、调用栈索引与两种共享环形缓冲 |
@@ -126,6 +127,30 @@ QEMU 的周期计数来自虚拟时钟。只有在精确 `icount` 配置下，QE
 
 ---
 
+## 五、控制组的设备访问规则
+
+设备文件的路径由挂载视图决定。同一个字符设备可以在不同目录下各有一个名称。容器运行时要限制容器能使用哪些设备，就要核对设备号和访问方式。例如，父控制组可以允许读取主设备号为 1、次设备号为 3 的字符设备，同时禁止写入它。即使子组内的进程能按文件权限打开该节点，写入方式的打开请求也会因设备规则被拒绝。
+
+管理程序先用 `bpf(BPF_PROG_LOAD, &attr, sizeof(attr))` 加载 `BPF_PROG_TYPE_CGROUP_DEVICE` 程序。加载时，内核检查程序管理能力 `CAP_BPF` 和网络管理能力 `CAP_NET_ADMIN`，系统管理能力 `CAP_SYS_ADMIN` 可满足这两项检查。程序能读取三个 32 位字段。第一个字段的低 16 位表示块设备或字符设备，高 16 位表示创建节点、读取和写入的组合。另两个字段分别是主、次设备号。校验器要求程序只能返回 0（拒绝）或 1（允许）。
+
+下面的调用把已加载的程序挂到一个控制组。调用者持有控制组目录的文件描述符 `group_fd` 以及程序的文件描述符 `prog_fd`。
+
+```c
+union bpf_attr rule = {
+    .target_fd = group_fd,
+    .attach_bpf_fd = prog_fd,
+    .attach_type = BPF_CGROUP_DEVICE,
+    .attach_flags = BPF_F_ALLOW_MULTI,
+};
+long result = syscall(SYS_bpf, BPF_PROG_ATTACH, &rule, sizeof(rule));
+```
+
+`BPF_F_ALLOW_MULTI` 允许在同一组登记多个程序，子组还要遵守上层的这类规则。每个程序都必须同意，进程才能执行本次操作。单个程序若设置 `BPF_F_ALLOW_OVERRIDE`，子组可以另设规则取代它。未设置这两个标志时，上级的单一规则会阻止下级新增规则。管理者用 `BPF_PROG_QUERY` 查看本组规则，指定 `BPF_F_QUERY_EFFECTIVE` 时可以查看继承后实际执行的程序。替换多程序列表中的一项时，用 `BPF_F_REPLACE` 和 `replace_bpf_fd` 指定旧程序。管理操作需要 `CAP_NET_ADMIN` 或 `CAP_SYS_ADMIN`。
+
+内核在打开设备、检查访问权限和创建设备节点时执行适用的程序。拒绝请求时返回 `EPERM`（没有执行该操作的权限）。仅取得路径引用的 `O_PATH` 打开不访问设备。规则更新也不会撤销进程已经打开的文件。程序挂接后由控制组持有，关闭加载时得到的文件描述符仍然保留规则。显式解绑使用 `BPF_PROG_DETACH`。删除控制组时，内核会撤下剩余规则。
+
+查询和权限检查先固定当前组及各级祖先中适用的程序列表，再离开保护成员关系的临界区。并发替换一次发布完整的新列表，已经开始检查的线程可以继续使用旧列表，最后一个使用者归还引用时释放旧程序。系统没有设备规则时，设备访问只检查是否存在挂接，普通文件读写和调度路径无需查找控制组程序。
+
 <details>
 <summary>展开查看：权限控制、支持范围边界与定向验证入口</summary>
 
@@ -134,7 +159,7 @@ QEMU 的周期计数来自虚拟时钟。只有在精确 `icount` 配置下，QE
 | 项目 | 当前实现规则 |
 | :--- | :--- |
 | **特权与开关** | 加载特权程序与 Map 检查 `CAP_BPF`，跟踪检查 `CAP_PERFMON`（同时兼容 `CAP_SYS_ADMIN`）；`/proc/sys/kernel/unprivileged_bpf_disabled` 默认值 `2`，特权用户可在 `0`/`2` 间切换，置 `1` 后不可逆关闭。 |
-| **支持的程序类型** | `SOCKET_FILTER`、`TRACEPOINT`、`RAW_TRACEPOINT`、`PERF_EVENT`（AArch64 已支持 PMUv3 硬件计数/采样与硬件断点事件），以及供工具能力探测使用的 `KPROBE` 加载。后续包括三架构即时编译（Just-In-Time compilation，JIT）、RISC-V/LoongArch 硬件采样与动态探针。 |
+| **支持的程序类型** | `SOCKET_FILTER`、`CGROUP_DEVICE`、`TRACEPOINT`、`RAW_TRACEPOINT`、`PERF_EVENT`（AArch64 已支持 PMUv3 硬件计数/采样与硬件断点事件），以及供工具能力探测使用的 `KPROBE` 加载。后续包括三架构即时编译（Just-In-Time compilation，JIT）、RISC-V/LoongArch 硬件采样与动态探针。 |
 | **内置 Helper 集合** | 映射查找、更新、删除及队列／栈操作，单调／启动时间、PID/TID、UID/GID、`comm`、当前 CPU、跨片段报文读取、无缺页内存探测（`nofault`，不触发磁盘 I/O）以及 RingBuf 预留/提交/丢弃/输出/查询。 |
 
 ### 定向验证入口

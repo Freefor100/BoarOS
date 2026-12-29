@@ -16,7 +16,7 @@ import harness
 sys.path.insert(0,str(ROOT/'tests/loongarch'))
 from guest import run_guest
 
-WORKLOADS={'bpf_abi':'BPF ABI PASS','bpf_socket':'BPF SOCKET PASS',
+WORKLOADS={'bpf_abi':'BPF ABI PASS','bpf_device':'BPF DEVICE PASS','bpf_socket':'BPF SOCKET PASS',
            'bpf_trace':'BPF TRACE PASS','bpf_test_run':'BPF_TEST_RUN: PASS',
            'bpf_mmap':'BPF MMAP PASS','bpf_sampling':'BPF SAMPLING PASS',
            'bpf_perf_metadata':'BPF PERF METADATA PASS'}

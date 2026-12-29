@@ -432,7 +432,7 @@
 | [`keyctl`](syscalls/security.md#keyctl) | 219，部分支持 | 219，部分支持 | 219，部分支持 | 支持密钥管理 `0..11`、`14`、`15`、`17`、`21`、`31`（查找、加入、更新、吊销、属主、权限、描述、清空、链接/解链、搜索、读取、超期、能力查询等）；upcall 实例化类命令返 `-EINVAL`/`-EPERM`，`SESSION_TO_PARENT` 及扩展加密命令返 `-EOPNOTSUPP`。 |
 | [`seccomp`](syscalls/security.md#seccomp) | 277，部分支持 | 277，部分支持 | 277，部分支持 | 支持严格模式 `SET_MODE_STRICT`、经典 BPF 过滤器模式 `SET_MODE_FILTER`（含 `TSYNC`/`TSYNC_ESRCH`/`NEW_LISTENER`/`WAIT_KILLABLE_RECV` 及用户态通知 ioctl）、`GET_ACTION_AVAIL` 与 `GET_NOTIF_SIZES`；不支持 `FILTER_FLAG_LOG`/`SPEC_ALLOW` 与 `RET_LOG`/`BPF_RET\|X`。 |
 | [`getrandom`](syscalls/security.md#getrandom) | 278，已接入 | 278，已接入 | 278，已接入 | 基于 BLAKE2s 播种的 ChaCha20 生成器向用户写入至多 `0x7ffff000` 字节随机数据；支持 `GRND_NONBLOCK(1)`、`GRND_RANDOM(2)`、`GRND_INSECURE(4)` 合法组合，熵不足 `< 256` 位时阻塞或返回 `-EAGAIN`。 |
-| [`bpf`](syscalls/security.md#bpf) | 280，部分支持 | 280，部分支持 | 280，部分支持 | 支持 eBPF 映射（12 种映射含 `HASH/ARRAY/PROG_ARRAY/PERF_EVENT_ARRAY/PERCPU/STACK_TRACE/LRU/QUEUE/STACK/RINGBUF`）、验证器与解释器 VM（5 类程序、30 余个辅助函数）、BTF 加载、固定/批操作、`BPF_RAW_TRACEPOINT_OPEN` 与 `BPF_LINK_CREATE(BPF_PERF_EVENT)`；暂不支持 JIT 编译、kprobe 挂接及部分新链接/迭代命令。 |
+| [`bpf`](syscalls/security.md#bpf) | 280，部分支持 | 280，部分支持 | 280，部分支持 | 支持 eBPF 映射（12 种映射含 `HASH/ARRAY/PROG_ARRAY/PERF_EVENT_ARRAY/PERCPU/STACK_TRACE/LRU/QUEUE/STACK/RINGBUF`）、验证器与解释器 VM（6 类程序、30 余个辅助函数）、BTF 加载、固定/批操作、`BPF_RAW_TRACEPOINT_OPEN`、控制组设备访问规则与 `BPF_LINK_CREATE(BPF_PERF_EVENT)`；暂不支持 JIT 编译、kprobe 挂接及部分新链接/迭代命令。 |
 
 ---
 

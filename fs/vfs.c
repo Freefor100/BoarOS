@@ -535,9 +535,26 @@ static int path_permission(struct kernel_vfs_path *path,unsigned access,bool ino
     return inode_permission(path->file.private_data,access,0,inode_guarded);
 }
 
+static int device_permission(const struct kernel_vfs_stat *stat,unsigned access)
+{
+    if (!stat->rdev) return 0;
+    return kernel_bpf_device_check((stat->mode&KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFCHR ?
+            KERNEL_DEVICE_CHAR : KERNEL_DEVICE_BLOCK, stat->rdev,
+            (access & KERNEL_VFS_MAY_READ ? KERNEL_DEVICE_READ : 0) |
+            (access & KERNEL_VFS_MAY_WRITE ? KERNEL_DEVICE_WRITE : 0));
+}
+
 int kernel_vfs_path_permission(struct kernel_vfs_path *path, unsigned access)
 {
-    return path_permission(path,access,false);
+    int result=path_permission(path,access,false);
+    if (result) return result;
+    unsigned type=path->file.mode & KERNEL_VFS_S_IFMT;
+    if ((type==KERNEL_VFS_S_IFCHR || type==KERNEL_VFS_S_IFBLK) && kernel_bpf_device_active()) {
+        struct kernel_vfs_stat stat;
+        result=kernel_vfs_path_stat(path,&stat);
+        if (!result) result=device_permission(&stat,access);
+    }
+    return result;
 }
 int kernel_vfs_chmod_allowed(uint32_t uid,uint32_t gid,uint32_t *mode)
 {
@@ -7654,6 +7671,8 @@ static int access_check(const struct kernel_vfs_stat *stat,
                                           kernel_credentials_current());
     if (result) return result;
     uint32_t type=stat->mode & KERNEL_VFS_S_IFMT;
+    if ((type==KERNEL_VFS_S_IFCHR || type==KERNEL_VFS_S_IFBLK) && kernel_bpf_device_active())
+        return device_permission(stat,mode);
     int special=type==KERNEL_VFS_S_IFCHR || type==KERNEL_VFS_S_IFBLK ||
                 type==KERNEL_VFS_S_IFIFO || type==KERNEL_VFS_S_IFSOCK;
     if ((mode & 2U) && mount && !special &&
@@ -7727,6 +7746,10 @@ int kernel_vfs_mknod_at(struct kernel_vfs_path *start,
         result = kernel_vfs_mount_is_readonly(path->file.mount) ? -KERNEL_EROFS : directory_mutation_allowed(path,NULL);
         if (!result && (type==KERNEL_VFS_S_IFCHR || type==KERNEL_VFS_S_IFBLK) &&
             !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_MKNOD)) result=-KERNEL_EPERM;
+        if (!result && (type==KERNEL_VFS_S_IFBLK || (type==KERNEL_VFS_S_IFCHR && device)) &&
+            kernel_bpf_device_active())
+            result=kernel_bpf_device_check(type==KERNEL_VFS_S_IFCHR ? KERNEL_DEVICE_CHAR : KERNEL_DEVICE_BLOCK,
+                device,KERNEL_DEVICE_MKNOD);
         if (!result && !instance->ops->mknod) result = -KERNEL_ENOTSUP;
         if (!result && capture_create_handle(instance)) {
             result = create_notified_entry(path,name,type|(mode&07777U),device,NULL,umask);

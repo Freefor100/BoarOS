@@ -1,6 +1,7 @@
 #include "cgroup_internal.h"
 #include "vfs_objects.h"
 #include <kernel/credentials.h>
+#include <kernel/bpf.h>
 #include <kernel/errno.h>
 #include <kernel/open_file.h>
 #include <kernel/files.h>
@@ -129,6 +130,7 @@ static struct kernel_cgroup *free_group(struct kernel_cgroup *g)
         while(*link!=g)link=&(*link)->all_next;
         *link=g->all_next;
     }
+    if (g->devices) kernel_bpf_device_release(g);
     __atomic_fetch_sub(&allocated_groups,1,__ATOMIC_RELAXED);
     kernel_heap_release(g->heap,g);
     return p;
@@ -444,6 +446,7 @@ static int rmdir_inode(struct kernel_vfs_mount *m,uint64_t parent,const char *na
         g->linked=0;for(unsigned k=0;k<KERNEL_CGROUP_FILES;k++)g->stat[k].nlink=0;
         p->stat[0].nlink--;p->stat[0].mtime=p->stat[0].ctime=time;
     }
+    if (g->devices) kernel_bpf_device_release(g);
     kernel_cgroup_put(g);return 0;
 }
 static int unlink_inode(struct kernel_vfs_mount *m,uint64_t p,const char *n)
@@ -891,6 +894,8 @@ int kernel_cgroup_shutdown(struct kernel_heap *heap)
         memset(root_group.stat,0,sizeof(root_group.stat));
         initialized=0;device_id=0;next_id=2;
     }
+    if (root_group.devices) kernel_bpf_device_release(&root_group);
+    root_group.device_revision=0;
     /* Newest-first insertion orders descendants before ancestors; each group
      * still owns its parent until its own tree reference is dropped. */
     while(release && release!=&root_group) {

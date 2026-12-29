@@ -254,8 +254,8 @@ enum riscv_root_boot_status riscv_root_boot_cleanup(
         if (kernel_nvme_bus_stop()) cleanup_failed = 1;
     }
     if (riscv_uart_tty_stop(&root->uart)) cleanup_failed = 1;
-    if (root->heap.page_allocator && kernel_bpf_shutdown(&root->heap)) cleanup_failed = 1;
     if (root->heap.page_allocator && kernel_cgroup_shutdown(&root->heap)) cleanup_failed = 1;
+    if (root->heap.page_allocator && kernel_bpf_shutdown(&root->heap)) cleanup_failed = 1;
     if (root->heap.page_allocator == 0) {
         cleanup_failed = 1;
     } else {
@@ -673,8 +673,8 @@ enum riscv_root_boot_status riscv_root_boot_finish(
     if (!error) error = kernel_loop_shutdown_mounts(&root->mount);
     if (!error) kernel_page_cache_stop_worker(&root->page_cache);
     if (error == 0) error = kernel_vfs_unmount(&root->mount);
-    if (error == 0) error = kernel_bpf_shutdown(&root->heap);
     if (error == 0) error = kernel_cgroup_shutdown(&root->heap);
+    if (error == 0) error = kernel_bpf_shutdown(&root->heap);
     if (error == 0) error = kernel_keys_shutdown(&root->heap);
     if (error != 0) {
         root->finish_failure = RISCV_ROOT_FINISH_UNMOUNT;

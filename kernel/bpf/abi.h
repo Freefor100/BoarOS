@@ -17,7 +17,7 @@ enum bpf_command {
     BPF_LINK_GET_FD_BY_ID, BPF_LINK_GET_NEXT_ID, BPF_ENABLE_STATS,
     BPF_ITER_CREATE, BPF_LINK_DETACH, BPF_PROG_BIND_MAP,
 };
-enum { BPF_SOCKET_FILTER=1, BPF_KPROBE=2, BPF_TRACEPOINT=5, BPF_PERF_EVENT=7, BPF_RAW_TRACEPOINT=17 };
+enum { BPF_SOCKET_FILTER=1, BPF_KPROBE=2, BPF_TRACEPOINT=5, BPF_PERF_EVENT=7, BPF_DEVICE_PROGRAM=15, BPF_RAW_TRACEPOINT=17 };
 union bpf_attribute {
     struct {
         uint32_t type,key_size,value_size,max_entries,flags,inner_fd,numa;
@@ -76,6 +76,16 @@ union bpf_attribute {
         uint64_t extra[6];
     } link;
     struct { uint32_t fd; } detach;
+    struct {
+        uint32_t target_fd, program_fd, type, flags, replace_fd, relative;
+        uint64_t revision;
+    } attach;
+    struct {
+        uint32_t target_fd, type, flags, attach_flags;
+        uint64_t ids;
+        uint32_t count, pad;
+        uint64_t program_flags, link_ids, link_flags, revision;
+    } query;
     struct { uint32_t type; } stats;
     struct { uint32_t prog_fd,map_fd,flags; } bind;
     uint64_t padding[32];

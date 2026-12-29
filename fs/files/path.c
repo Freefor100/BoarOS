@@ -10,6 +10,7 @@
 
 #include <kernel/errno.h>
 #include <kernel/credentials.h>
+#include <kernel/bpf.h>
 #include <kernel/fs_context.h>
 #include <kernel/heap.h>
 #include <kernel/mm.h>
@@ -57,6 +58,16 @@
 void kernel_files_path_buffer_release(struct kernel_task_io_buffer *buffer)
 {
     if (buffer->allocator) kernel_task_io_buffer_release(buffer);
+}
+
+/* Use the device identity already resolved for the driver. O_PATH opens
+ * never reach driver lookup or this access check. */
+static inline int check_device(unsigned type,uint64_t number,uint32_t flags)
+{
+    if (!number || !kernel_bpf_device_active()) return 0;
+    unsigned access=(flags&3U)==0 ? KERNEL_DEVICE_READ :
+        (flags&3U)==1 ? KERNEL_DEVICE_WRITE : KERNEL_DEVICE_READ|KERNEL_DEVICE_WRITE;
+    return kernel_bpf_device_check(type,number,access);
 }
 
 static int validate_open_flags(uint64_t flags, uint64_t mode, uint64_t resolve,
@@ -136,6 +147,7 @@ int kernel_files_open_pty_peer(struct kernel_files *files, struct kernel_task *c
     if (!error && !(flags & LINUX_O_PATH)) {
         struct kernel_vfs_stat stat;
         error = kernel_vfs_fstat(&file->file, &stat);
+        if (!error) error=check_device(KERNEL_DEVICE_CHAR,stat.rdev,flags);
         if (!error) {
             file->device = kernel_char_device_lookup(stat.rdev);
             if (!file->device) error = -KERNEL_ENXIO;
@@ -334,7 +346,7 @@ static enum kernel_files_status finish_open(struct kernel_files *files,
     } else if (object_type == KERNEL_VFS_S_IFCHR) {
         struct kernel_vfs_stat stat;
         int stat_result = kernel_vfs_fstat(&description->file, &stat);
-
+        if (!stat_result) stat_result=check_device(KERNEL_DEVICE_CHAR,stat.rdev,flags);
         if (stat_result == 0) {
             /* The memory devices have immutable operations and no open owner.
              * Enter service before resolving dynamic device registrations. */
@@ -359,6 +371,7 @@ static enum kernel_files_status finish_open(struct kernel_files *files,
         struct kernel_vfs_stat stat;
         int error = (flags & LINUX_O_DIRECTORY) ? -KERNEL_ENOTDIR :
             kernel_vfs_fstat(&description->file, &stat);
+        if (!error) error=check_device(KERNEL_DEVICE_BLOCK,stat.rdev,flags);
         if (!error) error = kernel_block_file_open(description, stat.rdev, (uint32_t)flags);
         if (error) {
             KERNEL_FILES_NOTE(files, open_failures, 1);

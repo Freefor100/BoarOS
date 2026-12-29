@@ -235,8 +235,8 @@ static int release_root(void)
     }
     error = aarch64_virt_tty_stop();
     if (error) return error;
-    if (kernel_mqueue_shutdown() || kernel_ipc_initial_shutdown() || kernel_bpf_shutdown(&root.heap) ||
-        kernel_cgroup_shutdown(&root.heap) || kernel_keys_shutdown(&root.heap) ||
+    if (kernel_mqueue_shutdown() || kernel_ipc_initial_shutdown() || kernel_cgroup_shutdown(&root.heap) ||
+        kernel_bpf_shutdown(&root.heap) || kernel_keys_shutdown(&root.heap) ||
         kernel_hstate_shutdown(root.heap.page_allocator)) return -KERNEL_EBUSY;
     kernel_rtc_shutdown();
     log_status("AArch64 PCI interrupts=", aarch64_virt_pci_interrupts());

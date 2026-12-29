@@ -23,7 +23,8 @@ static int trailing_zero(const union bpf_attribute *a,size_t last)
 static int copy_records(struct kernel_bpf_program *p,struct kernel_mm *mm,uint64_t address,
     uint32_t count,uint32_t size,uint32_t known,void **owner)
 {
-    if(!count)return size || address?-KERNEL_EINVAL:0;
+    /* Loaders may declare the stride before supplying any debug records. */
+    if(!count)return 0;
     if(!p->btf || size<known || size>4096 || count>p->count)return -KERNEL_EINVAL;
     if(kernel_heap_allocate(p->object.heap,(size_t)count*known,owner))return -KERNEL_ENOMEM;
     unsigned char record[64];
@@ -114,12 +115,14 @@ int64_t bpf_program_load(struct kernel_task *task,struct kernel_files *files,
     if(!cap && kernel_bpf_unprivileged_get())return -KERNEL_EPERM;
     if(a->program.type!=BPF_SOCKET_FILTER && a->program.type!=BPF_TRACEPOINT &&
         a->program.type!=BPF_RAW_TRACEPOINT && a->program.type!=BPF_KPROBE &&
-        a->program.type!=BPF_PERF_EVENT)return -KERNEL_EINVAL;
+        a->program.type!=BPF_PERF_EVENT && a->program.type!=BPF_DEVICE_PROGRAM)return -KERNEL_EINVAL;
+    bool device=a->program.type==BPF_DEVICE_PROGRAM;
     if(a->program.type!=BPF_SOCKET_FILTER && (!cap ||
-        !(kernel_credentials_capable(credentials,KERNEL_CAP_PERFMON) ||
+        !(kernel_credentials_capable(credentials,device ? KERNEL_CAP_NET_ADMIN : KERNEL_CAP_PERFMON) ||
         kernel_credentials_capable(credentials,KERNEL_CAP_SYS_ADMIN))))return -KERNEL_EPERM;
     if(!a->program.count || a->program.count>(cap?KERNEL_BPF_COMPLEXITY_LIMIT:4096U))return -KERNEL_E2BIG;
-    if(a->program.ifindex || a->program.attach_type || a->program.attach_btf_id ||
+    if(a->program.ifindex || (a->program.attach_type &&
+        (!device || a->program.attach_type!=BPF_CGROUP_DEVICE)) || a->program.attach_btf_id ||
         a->program.attach_object_fd || a->program.core_count || a->program.core_relocations ||
         a->program.core_record_size || a->program.token_fd || a->program.signature ||
         a->program.signature_size || a->program.keyring || a->program.flags&~3U)return -KERNEL_EINVAL;

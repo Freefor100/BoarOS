@@ -51,7 +51,7 @@ bpftrace 在客机编译 `syscalls.bt`。外部目标先阻塞在 FIFO；原 bpf
 `abi.py` 复用已有 `arch_profiles`、fixture 和客机执行器，把同一个静态
 glibc ELF 运行在固定 Linux 与 BoarOS 上。`bpf_socket`、`bpf_trace`、
 `bpf_test_run`、`bpf_mmap` 分别检查 socket 过滤、tracepoint、TEST_RUN 和
-真实映射／远程 CPU 的状态与释放。`bpf_sampling` 覆盖程序数组替换与循环上限、
+真实映射／远程 CPU 的状态与释放。`bpf_device` 在两级控制组上分别限制设备写入和节点创建，随后并发替换规则，用五层继承检查按需取得的程序引用。对照内核须启用 `CONFIG_CGROUP_BPF`。`bpf_sampling` 覆盖程序数组替换与循环上限、
 用户栈、软件时钟采样、迁核以及采样环满后的丢失记录。
 `bpf_perf_metadata` 检查进程名变更、带文件身份和非零偏移的映射、线程创建、
 新程序映像和任务退出的环形记录，同时验证启停和记录尾部的采样标识。
@@ -64,7 +64,7 @@ make -j2 SMP=1 USER_SMP=1 SMP_CPUS=8 all
 make -j2 LA_SMP=1 LA_SMP_CPUS=8 kernel-la
 python3 -B tests/workloads/bpf/abi.py --arch riscv --cpus 1 2 8 \
   --workload bpf_socket --workload bpf_trace \
-  --workload bpf_test_run --workload bpf_mmap \
+  --workload bpf_test_run --workload bpf_mmap --workload bpf_device \
   --kernel build/riscv-user-smp8/kernel-rv --output build/bpf-api-rv
 ```
 

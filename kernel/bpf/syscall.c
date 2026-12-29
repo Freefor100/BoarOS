@@ -405,6 +405,10 @@ int64_t kernel_bpf_syscall(struct kernel_task *task,uint32_t command,
     case BPF_RAW_TRACEPOINT_OPEN:
         if(zero_tail(&a,sizeof(a.raw)))return -KERNEL_EINVAL;
         return bpf_raw_tracepoint_open(files,mm,&a);
+    case BPF_PROG_ATTACH:case BPF_PROG_DETACH:case BPF_PROG_QUERY:
+        if(zero_tail(&a,command==BPF_PROG_QUERY?sizeof(a.query):sizeof(a.attach)))
+            return -KERNEL_EINVAL;
+        return bpf_device_command(files,mm,command,user_attribute,size,&a);
     case BPF_ENABLE_STATS:return enable_stats(files,&a);
     case BPF_OBJ_GET_INFO_BY_FD:{
         if(zero_tail(&a,sizeof(a.info)))return -KERNEL_EINVAL;

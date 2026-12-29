@@ -15,6 +15,22 @@ struct kernel_bpf_program;
 struct kernel_bpf_classic_insn;
 struct kernel_vfs_mount;
 struct kernel_vfs_path;
+struct kernel_cgroup;
+enum { KERNEL_DEVICE_BLOCK=1, KERNEL_DEVICE_CHAR=2 };
+enum { KERNEL_DEVICE_MKNOD=1, KERNEL_DEVICE_READ=2, KERNEL_DEVICE_WRITE=4 };
+
+#if defined(__riscv) || defined(__loongarch__) || defined(BOAROS_AARCH64_ROOT)
+extern uint32_t kernel_bpf_device_groups;
+static inline int kernel_bpf_device_active(void)
+{ return __atomic_load_n(&kernel_bpf_device_groups,__ATOMIC_ACQUIRE)!=0; }
+int kernel_bpf_device_check(unsigned type,uint64_t device,unsigned access);
+void kernel_bpf_device_release(struct kernel_cgroup *);
+#else
+static inline int kernel_bpf_device_active(void){return 0;}
+static inline int kernel_bpf_device_check(unsigned type,uint64_t device,unsigned access)
+{(void)type;(void)device;(void)access;return 0;}
+static inline void kernel_bpf_device_release(struct kernel_cgroup *g){(void)g;}
+#endif
 
 int64_t kernel_bpf_syscall(struct kernel_task *, uint32_t command,
     uint64_t attribute, uint32_t size);
