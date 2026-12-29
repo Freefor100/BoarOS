@@ -247,6 +247,9 @@ int kernel_socket_getpeer(struct kernel_socket *socket,
 int kernel_socket_listen(struct kernel_socket *socket, int backlog);
 int kernel_socket_connect(struct kernel_socket *socket,
                           const struct kernel_socket_address *address, int nonblocking);
+int kernel_socket_connect_tracked(struct kernel_socket *socket,
+    const struct kernel_socket_address *address, int nonblocking, uint64_t *generation);
+int kernel_socket_wait_connected(struct kernel_socket *, uint64_t target_ns, uint64_t generation);
 int kernel_socket_connection_result(struct kernel_socket *socket);
 int kernel_socket_accept(struct kernel_socket *socket,
                          struct kernel_socket **owner, struct kernel_open_file_description *file);
@@ -298,6 +301,7 @@ enum kernel_socket_option {
     KERNEL_SOCKET_TYPE, KERNEL_SOCKET_ERROR, KERNEL_SOCKET_ACCEPTCONN,
     KERNEL_SOCKET_PASSCRED, KERNEL_SOCKET_OOBINLINE,
     KERNEL_SOCKET_NODELAY, KERNEL_SOCKET_CORK, KERNEL_SOCKET_MAXSEG, KERNEL_SOCKET_V6ONLY,
+    KERNEL_SOCKET_IPV6_ADDRFORM, KERNEL_SOCKET_BIND_ADDRESS_NO_PORT,
     KERNEL_SOCKET_KEEPIDLE, KERNEL_SOCKET_KEEPINTVL, KERNEL_SOCKET_KEEPCNT,
     KERNEL_SOCKET_DONTROUTE, KERNEL_SOCKET_BROADCAST, KERNEL_SOCKET_IPV4_TTL, KERNEL_SOCKET_MULTICAST_TTL,
     KERNEL_SOCKET_IPV6_MULTICAST_HOPS, KERNEL_SOCKET_IPV6_MULTICAST_LOOP, KERNEL_SOCKET_IPV6_MULTICAST_ALL,

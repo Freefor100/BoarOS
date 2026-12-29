@@ -46,6 +46,20 @@ static void addresses(void)
     CHECK(recvfrom(udp, data, sizeof(data), 0, (void *)&peer, &length) == 2);
     CHECK(!memcmp(data, "v6", 2) && peer.sin6_family == AF_INET6 && peer.sin6_port == address.sin6_port);
     CHECK(close(udp) == 0);
+    for (int type=0;type<2;type++) {
+        int fd=socket(AF_INET,type?SOCK_STREAM:SOCK_DGRAM,0);
+        int one=1;
+        CHECK(fd>=0 && !setsockopt(fd,IPPROTO_IP,IP_BIND_ADDRESS_NO_PORT,&one,sizeof(one)));
+        struct sockaddr_in local={.sin_family=AF_INET,.sin_addr={htonl(INADDR_LOOPBACK)}};
+        CHECK(!bind(fd,(void *)&local,sizeof(local)));
+        length=sizeof(local);
+        CHECK(!getsockname(fd,(void *)&local,&length) && !local.sin_port);
+        CHECK(local.sin_addr.s_addr==htonl(INADDR_LOOPBACK));
+        local.sin_port=htons(4321);
+        CHECK(!(type ? listen(fd,1) : connect(fd,(void *)&local,sizeof(local))));
+        CHECK(!getsockname(fd,(void *)&local,&length) && local.sin_port);
+        CHECK(!close(fd));
+    }
     for (unsigned mapped=0; mapped<2; mapped++) {
         int listener=socket(AF_INET6, SOCK_STREAM, 0); CHECK(listener>=0);
         memset(&address, 0, sizeof(address)); address.sin6_family=AF_INET6;
@@ -61,7 +75,13 @@ static void addresses(void)
         length=sizeof(peer); int accepted=accept(listener, (void *)&peer, &length); CHECK(accepted>=0);
         CHECK(length==sizeof(peer) && peer.sin6_family==AF_INET6);
         CHECK(mapped?IN6_IS_ADDR_V4MAPPED(&peer.sin6_addr):IN6_IS_ADDR_LOOPBACK(&peer.sin6_addr));
-        CHECK(write(client, "stream", 6)==6);
+        int family=AF_INET;
+        int converted=setsockopt(accepted,IPPROTO_IPV6,IPV6_ADDRFORM,&family,sizeof(family));
+        CHECK(mapped ? converted==0 : (converted<0 && errno==EADDRNOTAVAIL));
+        length=sizeof(peer);
+        CHECK(!getpeername(accepted,(void *)&peer,&length));
+        CHECK(peer.sin6_family==(mapped ? AF_INET : AF_INET6));
+        CHECK(sendto(client, "stream", 6, MSG_NOSIGNAL,(void *)&peer,0)==6);
         CHECK(recv(accepted,data,2,MSG_PEEK)==2 && !memcmp(data,"st",2));
         CHECK(read(accepted, data, sizeof(data))==6 && !memcmp(data,"stream",6));
         /* A whole inbound segment may be larger than SO_RCVBUF. It must
@@ -78,6 +98,12 @@ static void addresses(void)
             CHECK(n>0);done+=(size_t)n;
         }
         CHECK(!memcmp(sent,got,sizeof(sent)));
+        if (mapped) {
+            struct sockaddr reset={.sa_family=AF_UNSPEC};
+            CHECK(!connect(accepted,&reset,sizeof(reset)));
+            v4.sin_port=0;
+            CHECK(!bind(accepted,(void *)&v4,sizeof(v4)) && !listen(accepted,1));
+        }
         CHECK(close(client)==0 && close(accepted)==0 && close(listener)==0);
     }
     puts("NETWORK PASS addresses: IPv6 UDP/TCP and mapped IPv4 dual-stack accept");

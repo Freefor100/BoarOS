@@ -878,6 +878,26 @@ static void network(void)
     CHECK(op(&r, (struct io_uring_sqe){.opcode=10,.fd=ordinary[0],
         .addr=(uintptr_t)&msg,.len=1,.msg_flags=MSG_DONTWAIT}) == sizeof(rx));
     CHECK(!memcmp(tx,rx,sizeof(tx)));
+    struct sockaddr_un target={.sun_family=AF_UNIX,.sun_path="uring-target"};
+    int peer=socket(AF_UNIX,SOCK_DGRAM,0);
+    CHECK(peer>=0 && !bind(peer,(void *)&target,sizeof(target)));
+    iov.iov_base=tx;
+    msg.msg_name=&target;
+    msg.msg_namelen=sizeof(target);
+    struct io_uring_sqe send={.opcode=IORING_OP_SENDMSG,.fd=ordinary[1],
+        .flags=IOSQE_ASYNC,.addr=(uintptr_t)&msg,.user_data=41};
+    push(&r,&send);
+    send.flags=IOSQE_IO_DRAIN;
+    send.user_data++;
+    push(&r,&send);
+    CHECK(enter(&r,2,2,IORING_ENTER_GETEVENTS)==2);
+    for (int n=0;n<2;n++) {
+        expect(&r,41+n,sizeof(tx));
+        memset(rx,0,sizeof(rx));
+        CHECK(recv(peer,rx,sizeof(rx),MSG_DONTWAIT)==sizeof(rx) && !memcmp(tx,rx,sizeof(tx)));
+    }
+    CHECK(!close(peer) && !unlink(target.sun_path));
+    CHECK(op(&r,send)==-ENOENT);
     CHECK(!close(ordinary[0]) && !close(ordinary[1]));
 
     int listener = op(&r,(struct io_uring_sqe){.opcode=45,.fd=AF_UNIX,

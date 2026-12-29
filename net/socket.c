@@ -198,6 +198,7 @@ struct kernel_socket {
     uint32_t receive_credit;
     uint32_t tcp_drain_data_out;
     uint64_t receive_sequence;
+    uint64_t disconnects;
     struct socket_pending *pending_head;
     struct socket_pending *pending_tail;
     struct kernel_socket_read_request *read_request;
@@ -261,7 +262,8 @@ struct kernel_socket {
     struct kernel_socket_address saved_peer;
     ip_addr_t udp_bind_ip;
     uint8_t explicit_bind;
-    uint8_t explicit_port;
+    uint16_t explicit_port;
+    uint8_t bind_address_no_port;
     uint8_t receive_retry;
     uint8_t write_blocked;
     uint32_t write_retry_ms;
@@ -594,7 +596,7 @@ int kernel_socket_is_seqpacket(const struct kernel_socket *socket)
 int kernel_socket_is_udp(const struct kernel_socket *socket)
 { return socket && socket->domain == KERNEL_SOCKET_DOMAIN_INET && socket->type == SOCKET_DGRAM; }
 int kernel_socket_is_ipv4_raw(const struct kernel_socket *socket)
-{ return socket && socket->family == KERNEL_SOCKET_AF_INET && socket->type == SOCKET_RAW; }
+{ return socket && socket->type == SOCKET_RAW && socket->family == KERNEL_SOCKET_AF_INET; }
 static int udp_has_pending(const struct kernel_socket *socket)
 { return __atomic_load_n(&socket->udp_pending,__ATOMIC_RELAXED)!=NULL; }
 static int socket_prepare_send_locked(struct kernel_socket *socket)
@@ -1267,7 +1269,7 @@ static void socket_schedule(struct kernel_socket *socket, unsigned flags)
 }
 static int udp4_output_socket(const struct kernel_socket *socket)
 {
-    return socket->family == KERNEL_SOCKET_AF_INET && socket->type == SOCKET_DGRAM;
+    return socket->type == SOCKET_DGRAM && kernel_socket_family(socket) == KERNEL_SOCKET_AF_INET;
 }
 
 static void udp4_forget_path(struct kernel_socket *socket)
@@ -1650,7 +1652,13 @@ static int control_prepare(struct kernel_socket *socket,int credentials,
     if(!control) {int error=kernel_socket_control_allocate(socket->heap,0,owner);if(error)return error;control=*owner;}
     const struct kernel_credentials *cred=kernel_credentials_current();
     if(credentials && !control->has_credentials) {
-        int error=kernel_task_identity_get(0,&control->pid);if(error)return error;
+        const struct kernel_file_io_actor *actor=kernel_io_context_current()->file_actor;
+        if (actor && actor->pid) {
+            kernel_task_identity_retain(actor->pid);
+            control->pid=actor->pid;
+        } else {
+            int error=kernel_task_identity_get(0,&control->pid);if(error)return error;
+        }
         control->uid=cred->uid;control->gid=cred->gid;control->has_credentials=1;
     }
     control->unix_count=0;
@@ -1883,6 +1891,9 @@ static struct kernel_socket *unix_find_locked(const struct kernel_socket_address
 }
 static int unix_path_resolve(const unsigned char *name,int create,struct kernel_vfs_path **owner)
 {
+    const struct kernel_file_io_actor *actor=kernel_io_context_current()->file_actor;
+    if (!create && actor && actor->paths)
+        return kernel_vfs_socket_lookup_at(actor->paths->cwd,actor->paths->root,(const char *)name,owner);
     const struct kernel_fs_context *fs;
     struct kernel_task *task=kernel_task_current();
     if(!task || kernel_task_fs_context_borrow(task,&fs)!=KERNEL_TASK_STATUS_OK)return -KERNEL_ENOENT;
@@ -4256,6 +4267,11 @@ static err_t socket_tcp_accepted(void *context, struct tcp_pcb *pcb,
     child->family = listener->family;
     child->protocol = listener->protocol;
     child->v6only = listener->v6only;
+    child->bind_address_no_port = listener->bind_address_no_port;
+    if (listener->explicit_bind) {
+        child->explicit_bind=1;
+        ip_addr_copy(child->udp_bind_ip,listener->udp_bind_ip);
+    }
     child->rx_limit = listener->rx_limit;
     child->tx_limit = listener->tx_limit;
     child->tcp_send_fixed = listener->tcp_send_fixed;
@@ -5245,13 +5261,15 @@ int kernel_socket_bind(struct kernel_socket *socket,
     if (socket->domain != KERNEL_SOCKET_DOMAIN_INET) { kernel_socket_protocol_leave(&scope); return -KERNEL_EINVAL; }
     int result = address_import(socket, address, &local, SOCKET_ADDRESS_BIND);
     if (result != 0) { kernel_socket_protocol_leave(&scope); return result; }
+    struct ip_pcb *pcb=socket_ip_pcb(socket);
+    if (!pcb) { kernel_socket_protocol_leave(&scope); return -KERNEL_EINVAL; }
     if ((socket->udp != 0 && socket->udp->local_port != 0) ||
         (socket->tcp != 0 && socket->tcp->local_port != 0)) { kernel_socket_protocol_leave(&scope); return -KERNEL_EINVAL; }
     if (IP_IS_V6(&local) && ip6_addr_islinklocal(ip_2_ip6(&local))) {
         /* Like IPv6 bind, an explicit address scope selects the bound device;
          * connect checks conflicts, while sendto retains an existing device. */
         SOCKET_ENDPOINT(state,socket);socket->bound_device=ip6_addr_zone(ip_2_ip6(&local));
-        socket_ip_pcb(socket)->netif_idx=socket->bound_device;
+        pcb->netif_idx=socket->bound_device;
     }
     int low_port_denied=!socket->raw && address->port && address->port<1024 &&
         !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_NET_BIND_SERVICE);
@@ -5281,6 +5299,21 @@ int kernel_socket_bind(struct kernel_socket *socket,
         if(!error) {socket->explicit_bind=1;ip_addr_copy(socket->udp_bind_ip,local);}
         kernel_socket_protocol_leave(&scope);return lwip_error(error);
     }
+    if (!address->port && socket->bind_address_no_port) {
+        /* Keep the source address. The first connect, send or listen owns
+         * port allocation and registration in the transport's bind table. */
+        ip_addr_copy(pcb->local_ip,local);
+        ip_addr_copy(socket->udp_bind_ip,local);
+        socket->explicit_bind=1;
+        socket->explicit_port=0;
+        socket->saved_local.port=0;
+        if (IP_IS_V6(&local) && !ip_addr_isany(&local)) {
+            SOCKET_ENDPOINT(state,socket);
+            socket->v6only=1;
+        }
+        kernel_socket_protocol_leave(&scope);
+        return 0;
+    }
     result = port_conflict(socket, &local, address->port, 0);
     if (result != 0) { kernel_socket_protocol_leave(&scope); return result; }
     err_t error = socket->type == SOCKET_DGRAM
@@ -5288,8 +5321,8 @@ int kernel_socket_bind(struct kernel_socket *socket,
         : tcp_bind(socket->tcp, &local, address->port);
     if (error == ERR_OK) {
         socket->explicit_bind = 1;
-        socket->explicit_port = address->port != 0;
-        if (socket->udp != 0) ip_addr_copy(socket->udp_bind_ip, socket->udp->local_ip);
+        socket->explicit_port = address->port;
+        ip_addr_copy(socket->udp_bind_ip, pcb->local_ip);
         if (IP_IS_V6(&local) && !ip_addr_isany(&local)) { KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));socket->v6only = 1; }
     }
     kernel_socket_protocol_leave(&scope);
@@ -5340,7 +5373,11 @@ int kernel_socket_getname(struct kernel_socket *socket,
             struct tcp_pcb_listen *pcb = (struct tcp_pcb_listen *)socket->tcp;
             address_export(socket, &pcb->local_ip, pcb->local_port, address);
         } else {
-            address_export(socket, &socket->tcp->local_ip, socket->tcp->local_port, address);
+            /* After disconnect the last ephemeral port remains observable
+             * through getsockname, but does not reserve the next bind. */
+            uint16_t port=socket->tcp->local_port;
+            if (!port && socket->tcp->state==CLOSED) port=socket->saved_local.port;
+            address_export(socket, &socket->tcp->local_ip, port, address);
         }
     }
     kernel_socket_protocol_leave(&scope);
@@ -5505,12 +5542,18 @@ int kernel_socket_listen(struct kernel_socket *socket, int backlog)
         kernel_socket_protocol_leave(&scope);
         return 0;
     }
+    if (!socket->tcp->local_port) {
+        ip_addr_t ip=socket->tcp->local_ip;
+        error=tcp_bind(socket->tcp,&ip,0);
+        if (error) { kernel_socket_protocol_leave(&scope); return lwip_error(error); }
+    }
     int conflict = port_conflict(socket, local_ip(socket), local_port(socket), 1);
     if (conflict != 0) { kernel_socket_protocol_leave(&scope); return conflict; }
     replacement = tcp_listen_with_backlog_and_err(socket->tcp,(u16_t)limit,&error);
     if (replacement != 0) {
         tcp_arg(replacement, socket);tcp_accept(replacement, socket_tcp_accepted);
         SOCKET_ENDPOINT(state,socket);socket->tcp=replacement;socket->listening=1;
+        socket->pending_error=0;
 #if BOAROS_USER_SMP
         __atomic_store_n(&socket->tcp_unstarted,0,__ATOMIC_RELAXED);
 #endif
@@ -5524,10 +5567,10 @@ int kernel_socket_listen(struct kernel_socket *socket, int backlog)
  * and other controls take the IP guard before inspecting it and recheck
  * tcp_cpu. Hold the shard through publication and the first wire output. */
 static int tcp_open_on_shard(struct kernel_socket *socket,
-                             const struct kernel_socket_address *address)
+                             const struct kernel_socket_address *address,uint64_t *generation)
 {
     unsigned count=__atomic_load_n(&tcp_owner_count,__ATOMIC_ACQUIRE);
-    if (!count || socket->netns_tag || socket->family!=KERNEL_SOCKET_AF_INET ||
+    if (!count || socket->netns_tag || kernel_socket_family(socket)!=KERNEL_SOCKET_AF_INET ||
         address->family!=KERNEL_SOCKET_AF_INET || caller_owns_protocol()) return 0;
     ip_addr_t remote;
     int status=address_import(socket,address,&remote,SOCKET_ADDRESS_CONNECT);
@@ -5555,6 +5598,8 @@ static int tcp_open_on_shard(struct kernel_socket *socket,
             SOCKET_ENDPOINT(state,socket);
             __atomic_store_n(&socket->tcp_unstarted,0,__ATOMIC_RELAXED);
             if (socket->nodelay) tcp_nagle_disable(pcb);
+            if (generation) *generation=socket->disconnects;
+            socket->pending_error=0;
             socket->connecting=1;
         }
         tcp_publish_owner(socket,owner,tcp_pcb_hash(pcb),rearm);
@@ -5567,15 +5612,151 @@ out:
 }
 #endif
 
-int kernel_socket_connect(struct kernel_socket *socket,
-                          const struct kernel_socket_address *address, int nonblocking)
+/* An AF_UNSPEC disconnect keeps the open file and its socket options.
+ * Retire the connected PCB in its original shard. Bind and listen on the
+ * replacement must see an unconnected PCB in the default context. */
+static int tcp_disconnect_socket(struct kernel_socket *socket)
+{
+    struct kernel_socket_protocol_scope base;
+    kernel_socket_protocol_enter(&base);
+    int result=0;
+    struct tcp_pcb *fresh=NULL;
+    int retained=0;
+#if BOAROS_USER_SMP
+    struct kernel_socket_protocol_scope remote;
+    unsigned cpu=tcp_socket_cpu(socket);
+    if (cpu) tcp_control_enter(&base,&remote,cpu);
+#endif
+    if (socket->listening) {result=-KERNEL_EINVAL;goto out;}
+    if (socket->tcp && socket->tcp->state==CLOSED) goto out;
+    fresh=tcp_new_ip_type(socket->family==KERNEL_SOCKET_AF_INET ? IPADDR_TYPE_V4 :
+                          socket->v6only ? IPADDR_TYPE_V6 : IPADDR_TYPE_ANY);
+    if (!fresh) {result=-KERNEL_ENOMEM;goto out;}
+    struct tcp_pcb *old=socket->tcp;
+    struct socket_packet *packets,*retired;
+    {
+        SOCKET_ENDPOINT(endpoint,socket);
+        if (socket->read_request || socket->active_writes) {
+            result=-KERNEL_EBUSY;
+            goto out;
+        }
+        if (old) {
+            fresh->so_options=old->so_options;
+            fresh->tos=old->tos;
+            fresh->boaros_reuseport_uid=old->boaros_reuseport_uid;
+            socket->saved_local.port=old->local_port;
+            /* An explicitly bound port remains owned across disconnect.
+             * Transfer its charge before abort can make it available to
+             * a simultaneous ephemeral connect on another shard. */
+            if (socket->explicit_port) {
+                retained=1;
+                fresh->local_port=old->local_port;
+#if BOAROS_USER_SMP
+                fresh->boaros_counted_port=old->boaros_counted_port;
+                old->boaros_counted_port=0;
+#endif
+            }
+        } else {
+            /* tcp_failed() can retire the transport before AF_UNSPEC. */
+            fresh->boaros_reuseport_uid=socket->diagnostic_uid;
+            if (socket->reuseaddr) ip_set_option(fresh,SOF_REUSEADDR|SOF_SHARED_BIND);
+            if (socket->reuseport) ip_set_option(fresh,SOF_REUSEPORT|SOF_SHARED_BIND);
+            if (socket->keepalive) ip_set_option(fresh,SOF_KEEPALIVE);
+            if (socket->broadcast) ip_set_option(fresh,SOF_BROADCAST);
+            if (socket->dont_route) ip_set_option(fresh,SOF_DONTROUTE);
+        }
+        fresh->netif_idx=socket->bound_device;
+        fresh->boaros_netns=socket->netns_tag;
+        fresh->boaros_reuseport_v6=socket->family==KERNEL_SOCKET_AF_INET6;
+        fresh->boaros_ipv4_mtu_discover=socket->ipv4_mtu_discover;
+        fresh->ttl=socket->ipv4_ttl;
+        fresh->keep_idle=socket->keep_idle;
+        fresh->keep_intvl=socket->keep_intvl;
+        fresh->keep_cnt=socket->keep_cnt;
+        fresh->boaros_cork=socket->cork;
+        if (socket->explicit_bind) ip_addr_copy(fresh->local_ip,socket->udp_bind_ip);
+        if (socket->nodelay) tcp_nagle_disable(fresh);
+        if (socket->tcp_send_fixed) boaros_lwip_tcp_set_send_limit(fresh,socket->tx_limit);
+        if (socket->tcp_recv_fixed) tcp_set_receive_limit(fresh,socket->rx_limit);
+        tcp_arg(fresh,socket);
+        tcp_recv(fresh,tcp_data_received);
+        tcp_sent(fresh,tcp_data_sent);
+        tcp_err(fresh,tcp_failed);
+        packets=socket->packets_head;
+        retired=socket->retired_head;
+        socket->packets_head=socket->packets_tail=NULL;
+        socket->retired_head=socket->retired_tail=NULL;
+        socket->receive_credit=socket->rx_bytes=socket->tx_budget=0;
+        socket->disconnects++;
+        socket->receive_sequence++;
+        socket->error=0;
+        if (old && (old->state==SYN_SENT || old->state==SYN_RCVD || old->state==ESTABLISHED ||
+                    old->state==CLOSE_WAIT || old->state==FIN_WAIT_1 || old->state==FIN_WAIT_2 ||
+                    ((old->state==CLOSING || old->state==LAST_ACK) && old->unsent)))
+            socket->pending_error=-KERNEL_ECONNRESET;
+        socket->read_closed=socket->write_closed=socket->peer_closed=0;
+        socket->connected=socket->connecting=socket->tcp_loopback=0;
+        socket->tcp_recv_consumed=socket->tcp_drain_data_out=0;
+        socket->tcp_send_stalled=socket->tcp_send_pressure=0;
+        socket->tcp=fresh;
+        socket->retired_info=(struct kernel_socket_tcp_info){0};
+        {
+            KERNEL_IRQ_LOCK_SCOPE(state,&socket_state_lock);
+            work_remove_locked(socket_ready_queue(socket),socket);
+            work_remove_locked(&pool_wait,socket);
+            work_remove_locked(&nic_wait,socket);
+            work_remove_locked(&receive_wait,socket);
+            socket->work_flags=socket->receive_retry=0;
+#if BOAROS_USER_SMP
+            __atomic_store_n(&socket->tcp_before_write,0,__ATOMIC_RELAXED);
+            __atomic_store_n(&socket->tcp_prepare_mss,0,__ATOMIC_RELAXED);
+            __atomic_store_n(&socket->tcp_cpu,0,__ATOMIC_RELEASE);
+#endif
+        }
+        wake_socket(socket);
+    }
+    write_retry_disarm(socket);
+    if (old) {
+        tcp_arg(old,NULL);
+        tcp_err(old,NULL);
+        tcp_abort(old);
+    }
+    release_inet_packets(socket,packets);
+    release_inet_packets(socket,retired);
+out:
+    if (fresh && result) {tcp_abort(fresh);fresh=NULL;}
+#if BOAROS_USER_SMP
+    if (cpu) tcp_control_leave(&base,&remote);
+#endif
+    if (fresh) {
+        if (retained) TCP_REG(&tcp_bound_pcbs,fresh);
+        else if (socket->explicit_port) {
+            /* A transport error had already released the old binding. */
+            result=port_conflict(socket,&socket->udp_bind_ip,socket->explicit_port,0);
+            if (!result) result=lwip_error(tcp_bind(fresh,&socket->udp_bind_ip,socket->explicit_port));
+            if (result) {
+                { SOCKET_ENDPOINT(endpoint,socket);socket->tcp=NULL;socket->error=result; }
+                tcp_arg(fresh,NULL);tcp_err(fresh,NULL);tcp_abort(fresh);
+            }
+        }
+#if BOAROS_USER_SMP
+        else __atomic_store_n(&socket->tcp_unstarted,boaros_lwip_parallel_enabled(),__ATOMIC_RELAXED);
+#endif
+    }
+    kernel_socket_protocol_leave(&base);
+    return result;
+}
+
+int kernel_socket_connect_tracked(struct kernel_socket *socket,
+    const struct kernel_socket_address *address,int nonblocking,uint64_t *generation)
 {
     if (socket->domain==KERNEL_SOCKET_DOMAIN_NETLINK || socket->domain==KERNEL_SOCKET_DOMAIN_PACKET)
         return -KERNEL_EOPNOTSUPP;
     if(socket->domain==KERNEL_SOCKET_DOMAIN_UNIX)return unix_connect(socket,address,nonblocking);
+    if (!address->family && socket->type==SOCKET_STREAM) return tcp_disconnect_socket(socket);
 #if BOAROS_USER_SMP
     if (__atomic_load_n(&socket->tcp_unstarted,__ATOMIC_RELAXED)) {
-        int status=tcp_open_on_shard(socket,address);
+        int status=tcp_open_on_shard(socket,address,generation);
         if (status) return status;
     }
 #endif
@@ -5662,7 +5843,12 @@ int kernel_socket_connect(struct kernel_socket *socket,
     }
 #endif
     error = tcp_connect(socket->tcp, &remote, address->port, tcp_connected);
-    if(error==ERR_OK) {KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));socket->connecting=1;}
+    if (error==ERR_OK) {
+        SOCKET_ENDPOINT(state,socket);
+        if (generation) *generation=socket->disconnects;
+        socket->pending_error=0;
+        socket->connecting=1;
+    }
 #if BOAROS_USER_SMP
     /* Port selection and SYN submission are complete. Route the reply to
      * the connection owner before the default input path can receive it. */
@@ -5678,11 +5864,22 @@ int kernel_socket_connect(struct kernel_socket *socket,
     return nonblocking && status ? -KERNEL_EINPROGRESS : status;
 }
 
+int kernel_socket_connect(struct kernel_socket *socket,
+                          const struct kernel_socket_address *address, int nonblocking)
+{
+    return kernel_socket_connect_tracked(socket,address,nonblocking,NULL);
+}
+
+static int connection_result_locked(struct kernel_socket *socket)
+{
+    if(socket->domain==KERNEL_SOCKET_DOMAIN_UNIX)return socket->connected?0:-KERNEL_ECONNREFUSED;
+    return socket->error ? socket->error : socket->connected ? 0 : -KERNEL_EINPROGRESS;
+}
+
 int kernel_socket_connection_result(struct kernel_socket *socket)
 {
     KERNEL_IRQ_LOCK_SCOPE(state,socket_endpoint_lock(socket));
-    if(socket->domain==KERNEL_SOCKET_DOMAIN_UNIX)return socket->connected?0:-KERNEL_ECONNREFUSED;
-    return socket->error ? socket->error : socket->connected ? 0 : -KERNEL_EINPROGRESS;
+    return connection_result_locked(socket);
 }
 
 #if BOAROS_USER_SMP
@@ -5828,14 +6025,23 @@ static void socket_receive_before_wait(struct kernel_socket *socket)
 }
 
 static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
-    uint64_t target_ns, uint32_t flags, struct kernel_socket_read_request *request)
+    uint64_t target_ns, uint32_t flags, struct kernel_socket_read_request *request,
+    const uint64_t *connecting)
 {
     uint64_t deadline = 0;
     int timed = target_ns == 0;
     int assisted = 0;
     for (;;) {
         SOCKET_ENDPOINT(state,socket);
-        int ready = events == KERNEL_POLLIN && !socket->listening
+        int ready=0;
+        if (connecting) {
+            /* A disconnect can be followed by another handshake before the
+             * original waiter runs. Check identity and result under one lock. */
+            if (socket->disconnects!=*connecting) return -KERNEL_EPIPE;
+            int result=connection_result_locked(socket);
+            if (result!=-KERNEL_EINPROGRESS) return result;
+            if (network_is_stopping()) return -KERNEL_EIO;
+        } else ready = events == KERNEL_POLLIN && !socket->listening
             ? socket_receive_ready_locked(socket)
             : socket_poll_locked(socket, events | KERNEL_POLLERR | KERNEL_POLLHUP) != 0;
         if (request && request->peek_offset) {
@@ -5919,13 +6125,18 @@ static int socket_wait_ready(struct kernel_socket *socket, uint32_t events,
 int kernel_socket_wait_ready(struct kernel_socket *socket, uint32_t events,
     uint64_t target_ns, uint32_t flags)
 {
-    return socket_wait_ready(socket, events, target_ns, flags, NULL);
+    return socket_wait_ready(socket, events, target_ns, flags, NULL, NULL);
+}
+
+int kernel_socket_wait_connected(struct kernel_socket *socket,uint64_t target_ns,uint64_t generation)
+{
+    return socket_wait_ready(socket,KERNEL_POLLOUT|KERNEL_POLLERR,target_ns,0,NULL,&generation);
 }
 
 int kernel_socket_wait_read(struct kernel_socket *socket,
     struct kernel_socket_read_request *request, uint64_t target_ns, uint32_t flags)
 {
-    return socket_wait_ready(socket, KERNEL_POLLIN, target_ns, flags, request);
+    return socket_wait_ready(socket, KERNEL_POLLIN, target_ns, flags, request, NULL);
 }
 
 /* 无队首数据时的状态；查询不消费错误，reservation入口负责交付。 */
@@ -7593,7 +7804,7 @@ static int diag_socket_snapshot(struct kernel_socket *s, const struct diag_reque
     const struct tcp_pcb *tcp=s->tcp;
     const struct udp_pcb *udp=s->udp;
     uint32_t inode=__atomic_load_n(&s->diagnostic_inode,__ATOMIC_ACQUIRE);
-    if (s->destroying || !inode || (!tcp && !udp)) return 0;
+    if (s->destroying || !inode || (!tcp && !udp) || s->family!=req->family) return 0;
     uint8_t linux_state=tcp ? linux_tcp_state(tcp->state) : s->connected ? 1 : 7;
     if (!(req->states & (1U<<linux_state))) return 0;
     struct kernel_socket_address local,remote={0};
@@ -7656,7 +7867,7 @@ static int diag_request_encode(struct route_output *out,const struct route_heade
     kernel_socket_protocol_enter(&base);
     int error=0;
     FOR_EACH_INET(s) {
-        if (s->netns_tag!=network_tag || s->family!=req.family ||
+        if (s->netns_tag!=network_tag || kernel_socket_family(s)!=req.family ||
             s->type!=(req.protocol==DIAG_TCP ? SOCKET_STREAM : SOCKET_DGRAM)) continue;
         struct diag_message info;
         struct kernel_socket_tcp_info tcp_info;
@@ -8003,7 +8214,7 @@ static int socket_write_packet_source(struct kernel_open_file_description **pin_
         }
     }
 #if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE
-    if (socket->family == KERNEL_SOCKET_AF_INET && socket->type == SOCKET_DGRAM &&
+    if (udp4_output_socket(socket) &&
         boaros_lwip_parallel_enabled() && !(flags & KERNEL_SOCKET_MSG_MORE) &&
         (!message || (!(message->ipv4_flags & KERNEL_SOCKET_IPV4_CONTROL_PKTINFO) && !message->control)) &&
         count && count <= UDP_LOOPBACK_INLINE_MAX && single_source) {
@@ -9403,7 +9614,7 @@ int kernel_socket_shutdown(struct kernel_socket *socket,int how)
 
 static __attribute__((noinline)) int socket_set_ipv4_recverr(struct kernel_socket *socket, int value)
 {
-    if (!kernel_socket_is_udp(socket) || socket->family!=KERNEL_SOCKET_AF_INET) return -KERNEL_ENOPROTOOPT;
+    if (!kernel_socket_is_udp(socket) || kernel_socket_family(socket)!=KERNEL_SOCKET_AF_INET) return -KERNEL_ENOPROTOOPT;
     struct kernel_socket_protocol_scope protocol;
     kernel_socket_protocol_enter(&protocol);
     struct socket_udp_errors *errors=socket->udp_errors;
@@ -9694,6 +9905,34 @@ static __attribute__((noinline)) int socket_set_option_common(struct kernel_sock
             } else tcp_nagle_enable(socket->tcp);
         }
         break;
+    case KERNEL_SOCKET_BIND_ADDRESS_NO_PORT:
+        if (socket->domain!=KERNEL_SOCKET_DOMAIN_INET) {result=-KERNEL_ENOPROTOOPT;break;}
+        { SOCKET_ENDPOINT(state,socket);socket->bind_address_no_port=value!=0; }
+        break;
+    case KERNEL_SOCKET_IPV6_ADDRFORM:
+        if (socket->family!=KERNEL_SOCKET_AF_INET6) {result=-KERNEL_ENOPROTOOPT;break;}
+        if (value!=KERNEL_SOCKET_AF_INET) {result=-KERNEL_EINVAL;break;}
+        if (socket->udp_pending && IP_IS_V6(&socket->udp_pending->remote)) {result=-KERNEL_EBUSY;break;}
+        if (!socket->connected || !pcb || (socket->tcp && socket->tcp->state!=ESTABLISHED)) {
+            result=-KERNEL_ENOTCONN;break;
+        }
+        if (socket->v6only || !IP_IS_V4(&pcb->remote_ip)) {result=-KERNEL_EADDRNOTAVAIL;break;}
+        if (socket->udp) socket_ipv6_members_release(socket);
+        {
+#if BOAROS_USER_SMP
+            struct kernel_raw_guard udp_guard __attribute__((cleanup(kernel_raw_scope_release)))={0};
+            if (socket->udp) kernel_raw_rwlock_write_acquire(&boaros_lwip_udp_index_lock,&udp_guard);
+#endif
+            SOCKET_ENDPOINT(state,socket);
+            pcb->boaros_reuseport_v6=0;
+            socket->ipv6_multicast_index=0;
+            if (socket->explicit_bind && ip_addr_isany(&socket->udp_bind_ip))
+                ip_addr_set_zero_ip4(&socket->udp_bind_ip);
+            __atomic_store_n(&socket->family,KERNEL_SOCKET_AF_INET,__ATOMIC_RELEASE);
+            address_export(socket,&pcb->remote_ip,socket->udp?socket->udp->remote_port:socket->tcp->remote_port,&socket->saved_peer);
+            address_export(socket,&pcb->local_ip,local_port(socket),&socket->saved_local);
+        }
+        break;
     case KERNEL_SOCKET_V6ONLY:
         if (socket->family != KERNEL_SOCKET_AF_INET6) { result = -KERNEL_ENOPROTOOPT; break; }
         if ((socket->udp != 0 && socket->udp->local_port != 0) ||
@@ -9833,7 +10072,19 @@ int kernel_socket_get_option(struct kernel_socket *socket,
     }
     /* Identity survives a transport control block's retirement. */
     if (option==KERNEL_SOCKET_TYPE) { *value=socket->type;return 0; }
-    if (option==KERNEL_SOCKET_DOMAIN) { *value=socket->family;return 0; }
+    if (option==KERNEL_SOCKET_DOMAIN) { *value=kernel_socket_family(socket);return 0; }
+    if (option==KERNEL_SOCKET_IPV6_ADDRFORM) {
+        if (kernel_socket_family(socket)!=KERNEL_SOCKET_AF_INET6) return -KERNEL_ENOPROTOOPT;
+        struct kernel_socket_protocol_scope protocol;
+        socket_protocol_enter(&protocol,socket);
+        int result=0;
+        if (socket->family!=KERNEL_SOCKET_AF_INET6) result=-KERNEL_ENOPROTOOPT;
+        else if (!socket->connected || (!socket->udp && (!socket->tcp || socket->tcp->state!=ESTABLISHED)))
+            result=-KERNEL_ENOTCONN;
+        else *value=socket->family;
+        kernel_socket_protocol_leave(&protocol);
+        return result;
+    }
     if (option==KERNEL_SOCKET_PROTOCOL) { *value=socket->protocol;return 0; }
     if (option==KERNEL_SOCKET_MAXSEG) {
         if(!kernel_socket_is_tcp(socket))return -KERNEL_ENOPROTOOPT;
@@ -9911,6 +10162,10 @@ int kernel_socket_get_option(struct kernel_socket *socket,
     case KERNEL_SOCKET_NODELAY:
         if (socket->domain != KERNEL_SOCKET_DOMAIN_INET || socket->type != SOCKET_STREAM) result = -KERNEL_ENOPROTOOPT;
         else *value = socket->nodelay;
+        break;
+    case KERNEL_SOCKET_BIND_ADDRESS_NO_PORT:
+        if (socket->domain!=KERNEL_SOCKET_DOMAIN_INET) result=-KERNEL_ENOPROTOOPT;
+        else *value=socket->bind_address_no_port;
         break;
     case KERNEL_SOCKET_V6ONLY:
         if (socket->family != KERNEL_SOCKET_AF_INET6) result = -KERNEL_ENOPROTOOPT;
@@ -10168,12 +10423,13 @@ static void socket_netif_removed(struct netif *n)
 }
 int kernel_socket_ipv6_membership(struct kernel_socket *socket,const uint8_t bytes[16],uint32_t index,int remove)
 {
-    if(socket->family!=KERNEL_SOCKET_AF_INET6)return -KERNEL_ENOPROTOOPT;
+    if(kernel_socket_family(socket)!=KERNEL_SOCKET_AF_INET6)return -KERNEL_ENOPROTOOPT;
     if(socket->type!=SOCKET_DGRAM)return -KERNEL_EPROTO;
     ip6_addr_t group;__builtin_memcpy(group.addr,bytes,16);ip6_addr_clear_zone(&group);
     if(!ip6_addr_ismulticast(&group))return -KERNEL_EINVAL;
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     struct socket_ipv6_member **link=&socket->ipv6_members;unsigned count=0;int result=0;
+    if(socket->family!=KERNEL_SOCKET_AF_INET6) {result=-KERNEL_ENOPROTOOPT;goto out;}
     for(;*link;link=&(*link)->next) {
         struct socket_ipv6_member *m=*link;count++;
         if((!index || index==m->index) && ip6_addr_zoneless_eq(&group,&m->group)) {
@@ -10210,11 +10466,12 @@ out:
 }
 int kernel_socket_set_ipv6_multicast_interface(struct kernel_socket *socket,uint32_t index)
 {
-    if(socket->family!=KERNEL_SOCKET_AF_INET6 || socket->type==SOCKET_STREAM)return -KERNEL_ENOPROTOOPT;
+    if(kernel_socket_family(socket)!=KERNEL_SOCKET_AF_INET6 || socket->type==SOCKET_STREAM)return -KERNEL_ENOPROTOOPT;
     if(index>UINT8_MAX)return -KERNEL_ENODEV;
     struct kernel_socket_protocol_scope scope;kernel_socket_protocol_enter(&scope);
     int result=0;
-    if(index && !kernel_netns_interface(socket->netns_tag,index))result=-KERNEL_ENODEV;
+    if(socket->family!=KERNEL_SOCKET_AF_INET6)result=-KERNEL_ENOPROTOOPT;
+    else if(index && !kernel_netns_interface(socket->netns_tag,index))result=-KERNEL_ENODEV;
     else {SOCKET_ENDPOINT(state,socket);
       if(index && socket->bound_device && index!=socket->bound_device)result=-KERNEL_EINVAL;
       else socket->ipv6_multicast_index=(uint8_t)index;}
@@ -10222,8 +10479,9 @@ int kernel_socket_set_ipv6_multicast_interface(struct kernel_socket *socket,uint
 }
 int kernel_socket_get_ipv6_multicast_interface(struct kernel_socket *socket,uint32_t *index)
 {
+    SOCKET_ENDPOINT(state,socket);
     if(socket->family!=KERNEL_SOCKET_AF_INET6)return -KERNEL_ENOPROTOOPT;
-    SOCKET_ENDPOINT(state,socket);*index=socket->ipv6_multicast_index;return 0;
+    *index=socket->ipv6_multicast_index;return 0;
 }
 
 int kernel_socket_set_multicast_interface(struct kernel_socket *socket,uint32_t index,uint32_t address)
@@ -11369,7 +11627,8 @@ void kernel_socket_network_failed(uint32_t address)
     socket_device_failed = 0;
     kernel_socket_protocol_leave(&saved);
 }
-int kernel_socket_family(const struct kernel_socket *s) {return s->family;}
+int kernel_socket_family(const struct kernel_socket *s)
+{return __atomic_load_n(&s->family,__ATOMIC_RELAXED);}
 const struct kernel_net_namespace *kernel_socket_net_namespace(const struct kernel_socket *s)
 { return s->net_namespace; }
 static void ipv6_withdraw(struct netif *n)

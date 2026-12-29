@@ -1484,6 +1484,23 @@ static void udp_bind_ownership(void)
     CHECK(!kernel_socket_connect(sender,&old,0));
     CHECK(write_buffer(sender,"x",1,0)==1 && receiver->rx_bytes==1 && !sender->rx_bytes);
     kernel_socket_destroy(sender);kernel_socket_destroy(receiver);
+
+    v6=NULL;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET6,SOCKET_DGRAM,0,&v6));
+    CHECK(!kernel_socket_set_option(v6,KERNEL_SOCKET_BIND_ADDRESS_NO_PORT,1));
+    any6.port=0;
+    CHECK(!kernel_socket_bind(v6,&any6) && !v6->udp->local_port);
+    struct kernel_socket_address mapped={.family=KERNEL_SOCKET_AF_INET6,.port=23501,
+        .bytes={[10]=255,255,127,0,0,1}};
+    CHECK(!kernel_socket_connect(v6,&mapped,0) && v6->udp->local_port);
+    int family;
+    CHECK(!kernel_socket_get_option(v6,KERNEL_SOCKET_IPV6_ADDRFORM,&family) && family==KERNEL_SOCKET_AF_INET6);
+    CHECK(!kernel_socket_set_option(v6,KERNEL_SOCKET_IPV6_ADDRFORM,KERNEL_SOCKET_AF_INET));
+    CHECK(!kernel_socket_getpeer(v6,&old) && old.family==KERNEL_SOCKET_AF_INET && old.port==mapped.port);
+    CHECK(old.bytes[0]==127 && old.bytes[3]==1 && !v6->udp->boaros_reuseport_v6);
+    CHECK(!kernel_socket_connect(v6,&unspec,0));
+    CHECK(IP_IS_V4(&v6->udp->local_ip) && ip_addr_isany(&v6->udp->local_ip) && !v6->udp->local_port);
+    kernel_socket_destroy(v6);
 }
 
 static void udp_loopback_worker_wake(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
@@ -2029,6 +2046,34 @@ static void tcp_nonblocking_connect(void)
     (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8, 8, 0});
     CHECK(!kernel_socket_connection_result(client));
     CHECK(!kernel_socket_accept(listener, &server, NULL));
+    struct kernel_socket_address reset={0};
+    uint64_t previous=client->disconnects;
+    struct kernel_socket_address previous_name,disconnected_name;
+    CHECK(!kernel_socket_getname(client,&previous_name));
+    CHECK(!kernel_socket_connect(client,&reset,0));
+    CHECK(!kernel_socket_getname(client,&disconnected_name));
+    CHECK(previous_name.port && previous_name.port==disconnected_name.port && !disconnected_name.bytes[0]);
+    CHECK(!client->connected && !client->connecting && client->tcp->state==CLOSED);
+    CHECK(kernel_socket_wait_connected(client,0,previous)==-KERNEL_EPIPE);
+    int reset_error;
+    CHECK(!kernel_socket_get_option(client,KERNEL_SOCKET_ERROR,&reset_error) && reset_error==KERNEL_ECONNRESET);
+    CHECK(!kernel_socket_get_option(client,KERNEL_SOCKET_ERROR,&reset_error) && !reset_error);
+    kernel_socket_destroy(server);
+    server=NULL;
+    struct kernel_socket_address bound={.family=KERNEL_SOCKET_AF_INET,.port=44523,.bytes={127,0,0,1}};
+    CHECK(!kernel_socket_bind(client,&bound));
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_KEEPALIVE,1));
+    uint64_t next=0;
+    result=kernel_socket_connect_tracked(client,&address,1,&next);
+    CHECK(!result || result==-KERNEL_EINPROGRESS);
+    for (unsigned i=0;i<8 && !client->connected;i++)
+        (void)kernel_socket_service_pending((struct kernel_socket_service_budget){8,8,0});
+    CHECK(client->connected && !kernel_socket_accept(listener,&server,NULL));
+    CHECK(next!=previous && kernel_socket_wait_connected(client,0,previous)==-KERNEL_EPIPE);
+    CHECK(!kernel_socket_wait_connected(client,0,next));
+    CHECK(!kernel_socket_connect(client,&reset,0));
+    CHECK(client->tcp->local_port==bound.port && ip_get_option(client->tcp,SOF_KEEPALIVE));
+    CHECK(kernel_socket_bind(client,&bound)==-KERNEL_EINVAL);
     kernel_socket_destroy(server);
     kernel_socket_destroy(client);
     kernel_socket_destroy(listener);
@@ -2040,6 +2085,9 @@ static void tcp_nonblocking_connect(void)
     int error;
     CHECK(!kernel_socket_get_option(client, KERNEL_SOCKET_ERROR, &error) && error == KERNEL_ECONNREFUSED);
     CHECK(!kernel_socket_get_option(client, KERNEL_SOCKET_ERROR, &error) && error == 0);
+    CHECK(!kernel_socket_set_option(client,KERNEL_SOCKET_KEEPALIVE,1));
+    CHECK(!kernel_socket_connect(client,&reset,0));
+    CHECK(client->tcp && ip_get_option(client->tcp,SOF_KEEPALIVE));
     kernel_socket_destroy(client);
     kernel_socket_network_purge_orphans();
     CHECK(!heap_live);
@@ -2707,6 +2755,34 @@ static void tcp_shard_wire(int hold_dma)
     boaros_lwip_tcp_default_context.local_port=49152;
     CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&other));
     CHECK(!kernel_socket_bind(other,&wildcard) && other->tcp->local_port==49153);
+    kernel_socket_destroy(other);
+    client=NULL;other=NULL;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&client));
+    wildcard.port=49152;
+    CHECK(!kernel_socket_bind(client,&wildcard));
+    /* The explicitly bound SYN starts on the default owner. Capture its
+     * frames through the unbatched device, then disconnect on its shard. */
+    netif->boaros_link_flush=NULL;
+    uint64_t generation=UINT64_MAX;
+    CHECK(kernel_socket_connect_tracked(client,&addr,0,&generation)==-KERNEL_EINPROGRESS);
+    CHECK(tcp_socket_cpu(client)==owner->index && client->tcp->boaros_counted_port==49152);
+    socket_schedule(client,SOCKET_WORK_OUTPUT);
+    CHECK(owner->ready.head==client);
+    struct kernel_socket_address reset={0};
+    CHECK(!kernel_socket_connect(client,&reset,0));
+    CHECK(!tcp_socket_cpu(client) && !owner->ready.head && !owner->context.active);
+    CHECK(client->tcp->boaros_counted_port==49152 && client->tcp->local_port==49152);
+    CHECK(kernel_socket_wait_connected(client,0,generation)==-KERNEL_EPIPE);
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&other));
+    boaros_lwip_tcp_default_context.local_port=UINT16_MAX;
+    wildcard.port=0;
+    CHECK(!kernel_socket_bind(other,&wildcard) && other->tcp->local_port==49153);
+    kernel_socket_destroy(other);
+    kernel_socket_destroy(client);
+    other=NULL;
+    CHECK(!kernel_socket_create(&test_heap,KERNEL_SOCKET_AF_INET,SOCKET_STREAM,0,&other));
+    boaros_lwip_tcp_default_context.local_port=UINT16_MAX;
+    CHECK(!kernel_socket_bind(other,&wildcard) && other->tcp->local_port==49152);
     kernel_socket_destroy(other);
     CHECK(!kernel_wait_queue_close(&owner->work) && !kernel_wait_queue_destroy(&owner->work));
     tcp_owner_count=0;

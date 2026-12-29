@@ -197,7 +197,9 @@
   ```c
   long ret = syscall(SYS_io_uring_enter, ring_fd, to_submit, min_complete, IORING_ENTER_GETEVENTS, NULL, 0UL);
   ```
-- **支持范围与限制**：`flags` 支持 **`IORING_ENTER_GETEVENTS(1)`、`EXT_ARG(8)`、`ABS_TIMER(32)`**（`SQ_WAKEUP`/`REGISTERED_RING` 等返 `-EINVAL`）。内核完整支持 **51 种操作码**（读写/向量/固定缓冲读写、`FSYNC`/`SYNC_FILE_RANGE`、`POLL_*`、`TIMEOUT*`/`LINK_TIMEOUT`、`ASYNC_CANCEL`、`OPENAT*`/`CLOSE`/`STATX`/`FALLOCATE`/`FTRUNCATE`、`RENAMEAT`/`UNLINKAT`/`MKDIRAT`/`SYMLINKAT`/`LINKAT`/`PIPE`、`SET/GET/F*XATTR`、`EPOLL_CTL`、`FADVISE`/`MADVISE`、`SPLICE`/`TEE`、`PROVIDE/REMOVE_BUFFERS`、全部基础套接字 I/O 与连接管理、`FIXED_FD_INSTALL`、`RECV_ZC` 零拷贝接收及 NVMe `URING_CMD`）；其余操作码返 `-EINVAL`。
+- **支持范围与限制**：`flags` 支持 **`IORING_ENTER_GETEVENTS(1)`、`EXT_ARG(8)`、`ABS_TIMER(32)`**（`SQ_WAKEUP`/`REGISTERED_RING` 等返 `-EINVAL`）。内核已接入 **51 种操作码**（读写/向量/固定缓冲读写、`FSYNC`/`SYNC_FILE_RANGE`、`POLL_*`、`TIMEOUT*`/`LINK_TIMEOUT`、`ASYNC_CANCEL`、`OPENAT*`/`CLOSE`/`STATX`/`FALLOCATE`/`FTRUNCATE`、`RENAMEAT`/`UNLINKAT`/`MKDIRAT`/`SYMLINKAT`/`LINKAT`/`PIPE`、`SET/GET/F*XATTR`、`EPOLL_CTL`、`FADVISE`/`MADVISE`、`SPLICE`/`TEE`、`PROVIDE/REMOVE_BUFFERS`、全部基础套接字 I/O 与连接管理、`FIXED_FD_INSTALL`、`RECV_ZC` 零拷贝接收及 NVMe `URING_CMD`）；其余操作码返 `-EINVAL`。
+
+`IORING_OP_SENDMSG` 和 `IORING_OP_RECVMSG` 从 `struct msghdr` 的 `msg_iovlen` 读取缓冲区个数。提交条目的 `len` 可以为零。对于不带辅助控制消息的 Unix 域数据报，`IOSQE_ASYNC` 把发送交给工作线程，`IOSQE_IO_DRAIN` 要求等待之前的请求完成后再发送。目标路径按提交进程的根目录和当前目录解析。接收队列已满时，完成项返回 `-EAGAIN`，程序可在队列腾出空间后重试。
 
 ## `io_uring_register`
 

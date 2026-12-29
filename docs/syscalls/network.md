@@ -38,6 +38,8 @@
   ```c
   int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
   ```
+应用想指定出站地址、让内核稍后选择端口时，可在绑定前调用 `setsockopt(fd, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, &one, sizeof(one))`，其中 `int one = 1`。此时把源端口填成零，`bind()` 会检查并记住源地址，`getsockname()` 仍显示端口零。随后建立连接、首次发送数据报或开始监听时，传输层才分配端口。显式填写非零端口时，绑定阶段就检查冲突并占用端口。
+
 - **支持范围与限制**：`addrlen` 限 `0..128`（最小要求：`UNIX>=2`、`INET>=16`、`INET6>=24`、`NETLINK>=12`、`PACKET>=20`）；`AF_NETLINK` 多播组 `groups != 0` 返回 `-EOPNOTSUPP`。
 
 ## `listen`
@@ -62,6 +64,10 @@
   ```c
   int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
   ```
+对于已连接的网络流套接字，调用者可以把 `struct sockaddr reset = { .sa_family = AF_UNSPEC }` 传给 `connect(fd, &reset, sizeof(reset))`。内核断开原连接、清理旧连接的接收数据，保留套接字和文件描述符。程序随后可用同一描述符重新绑定并监听。
+
+如果另一个线程还在等待旧连接握手，内核会区分断开前后的两次连接，让原等待者收到 `EPIPE`，避免把新连接的成功误报给它。显式绑定的非零端口在断开时仍由原套接字占用。当前实现对监听中的套接字返回 `EINVAL`，对仍有读写请求持有缓冲区的套接字返回 `EBUSY`。
+
 - **支持范围与限制**：为流/顺序包套接字建立连接，为数据报设置默认目标；`AF_INET` 下连接 `0.0.0.0` 自动映射为 `127.0.0.1`；非阻塞模式支持返回 `-EINPROGRESS`。
 
 ## `getsockname`
@@ -106,11 +112,13 @@
   ```
 - **支持的协议层与可写选项**：
   - `SOL_SOCKET(1)`：`SO_REUSEADDR(2)`、`BROADCAST(6)`、`SNDBUF(7)`、`RCVBUF(8)`（写入加倍，非强设上限非网 4 MiB / TCP 256 KiB / UDP 收 212992B / 其他 INET 发 32768B）、`KEEPALIVE(9)`、`OOBINLINE(10)`、`REUSEPORT(15)`、`PASSCRED(16)`、`RCVTIMEO(20)`、`SNDTIMEO(21)`、`BINDTODEVICE(25)`、`ATTACH_FILTER(26，cBPF <= 4096)`、`DETACH_FILTER(27)`、`SNDBUFFORCE(32)`/`RCVBUFFORCE(33)`（需 `CAP_NET_ADMIN`）、`LOCK_FILTER(44)`、`ATTACH_BPF(50，eBPF)`。
-  - `SOL_IP(0)`：`IP_TTL(2)`、`HDRINCL(3，RAW)`、`PKTINFO(8)`、`MTU_DISCOVER(10)`、`RECVERR(11，UDP)`、`RECVTTL(12)`、`MULTICAST_IF(32)`、`MULTICAST_TTL(33)`、`MULTICAST_LOOP(34)`、`ADD/DROP_MEMBERSHIP(35/36)`、`MCAST_JOIN/LEAVE_GROUP(42/45)`、`MULTICAST_ALL(49)`。
+  - `SOL_IP(0)`：`IP_TTL(2)`、`HDRINCL(3，RAW)`、`PKTINFO(8)`、`MTU_DISCOVER(10)`、`RECVERR(11，UDP)`、`RECVTTL(12)`、`IP_BIND_ADDRESS_NO_PORT(24)`、`MULTICAST_IF(32)`、`MULTICAST_TTL(33)`、`MULTICAST_LOOP(34)`、`ADD/DROP_MEMBERSHIP(35/36)`、`MCAST_JOIN/LEAVE_GROUP(42/45)`、`MULTICAST_ALL(49)`。
   - `IPPROTO_TCP(6)`：`TCP_NODELAY(1)`、`MAXSEG(2)`、`CORK(3)`、`KEEPIDLE(4)`、`KEEPINTVL(5)`、`KEEPCNT(6)`。
-  - `IPPROTO_IPV6(41)`：`IPV6_MULTICAST_IF(17)`、`HOPS(18)`、`LOOP(19)`、`ADD/DROP_MEMBERSHIP(20/21)`、`V6ONLY(26)`、`MULTICAST_ALL(29)`。
+  - `IPPROTO_IPV6(41)`：`IPV6_ADDRFORM(1)`、`IPV6_MULTICAST_IF(17)`、`HOPS(18)`、`LOOP(19)`、`ADD/DROP_MEMBERSHIP(20/21)`、`V6ONLY(26)`、`MULTICAST_ALL(29)`。
   - `SOL_PACKET(263)`：`PACKET_RX_RING(5，需 TPACKET_V3)`、`VERSION(10)`、`RESERVE(12)`。
   - 其余选项返 `-ENOPROTOOPT`。
+
+双栈服务可以用一个监听套接字接收两种地址族的连接。例如，对端使用 `127.0.0.1` 时，双栈监听者最初看到的对端地址为 `::ffff:127.0.0.1`。要把已接纳的连接交给只处理第四版网际协议（Internet Protocol version 4，IPv4）的程序，可设置 `int family = AF_INET` 并调用 `setsockopt(fd, IPPROTO_IPV6, IPV6_ADDRFORM, &family, sizeof(family))`。原连接保持通畅，此后 `getsockname()` 和 `getpeername()` 按 `struct sockaddr_in` 返回地址。尚未连接时返回 `ENOTCONN`，对端是原生第六版网际协议（Internet Protocol version 6，IPv6）地址时返回 `EADDRNOTAVAIL`。
 
 ## `getsockopt`
 

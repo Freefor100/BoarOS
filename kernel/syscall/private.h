@@ -6,6 +6,11 @@ int syscall_copy_open_how(struct kernel_mm *, uint64_t user, uint64_t size, uint
 struct uring_sqe;
 struct kernel_files;
 struct kernel_open_file_description;
+struct kernel_uaccess_iov_snapshot;
+struct kernel_socket_address;
+int kernel_io_uring_import_datagram(struct kernel_files *,struct kernel_mm *,
+    const struct uring_sqe *,struct kernel_open_file_description *,
+    struct kernel_uaccess_iov_snapshot *,struct kernel_socket_address *,unsigned char [108]);
 int kernel_io_uring_socket_supported(unsigned);
 int kernel_io_uring_socket_needs_file(unsigned);
 int kernel_io_uring_socket_validate(const struct uring_sqe *);

@@ -331,8 +331,9 @@ static int socket_option(int level, int name, enum kernel_socket_option *option)
         if (name == 4) { *option = KERNEL_SOCKET_KEEPIDLE; return 0; }
         if (name == 5) { *option = KERNEL_SOCKET_KEEPINTVL; return 0; }
         if (name == 6) { *option = KERNEL_SOCKET_KEEPCNT; return 0; }
-    } else if (level == 41 && name == 26) {
-        *option = KERNEL_SOCKET_V6ONLY; return 0;
+    } else if (level == 41) {
+        if (name == 1) { *option = KERNEL_SOCKET_IPV6_ADDRFORM; return 0; }
+        if (name == 26) { *option = KERNEL_SOCKET_V6ONLY; return 0; }
     }
     return -KERNEL_ENOPROTOOPT;
 }
@@ -446,6 +447,7 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
         name == 3 ? KERNEL_SOCKET_IPV4_HDRINCL : name == 8 ? KERNEL_SOCKET_IPV4_PKTINFO :
         name == 10 ? KERNEL_SOCKET_IPV4_MTU_DISCOVER : name == 11 ? KERNEL_SOCKET_IPV4_RECVERR :
         name == 12 ? KERNEL_SOCKET_IPV4_RECVTTL : name == 14 ? KERNEL_SOCKET_IPV4_MTU :
+        name == 24 ? KERNEL_SOCKET_BIND_ADDRESS_NO_PORT :
         name == 34 ? KERNEL_SOCKET_IPV4_MULTICAST_LOOP :
         name == 49 ? KERNEL_SOCKET_IPV4_MULTICAST_ALL : KERNEL_SOCKET_MULTICAST_TTL;
     if (name == 4 && !get) { /* IP_OPTIONS */
@@ -535,7 +537,7 @@ static int ipv4_sockopt(struct kernel_socket *socket, struct kernel_mm *mm,
                     KERNEL_UACCESS_STATUS_OK || copied != sizeof(byte)) return -KERNEL_EFAULT;
             value = byte;
         }
-        if (!length && name != 3 && name != 8 && name != 10 && name != 11 && name != 12)
+        if (!length && name != 3 && name != 8 && name != 10 && name != 11 && name != 12 && name != 24)
             return -KERNEL_EINVAL;
         return kernel_socket_set_option(socket, option, value);
     }
@@ -711,7 +713,7 @@ static int sockopt(struct kernel_socket *socket, struct kernel_files *files, str
     if (level == LINUX_SOL_SOCKET && name == 25)
         return device_sockopt(socket, mm, request, get, length);
     if (level == 0 && ((name >= 2 && name <= 4) || name == 8 || (name >= 10 && name <= 12) ||
-            name == 14 || (name >= 32 && name <= 36) || name == 41 || name == 42 || name == 45 || name == 48 || name == 49))
+            name == 14 || name == 24 || (name >= 32 && name <= 36) || name == 41 || name == 42 || name == 45 || name == 48 || name == 49))
         return ipv4_sockopt(socket, mm, request, get, length);
     if(level==LINUX_SOL_SOCKET && (name==26 || name==27 || name==44 || name==50)) {
         /* Classic-program import/export holds separate heap/program owners
@@ -762,16 +764,15 @@ static int sockopt(struct kernel_socket *socket, struct kernel_files *files, str
     return 0;
 }
 
-static int wait_ready(struct kernel_open_file_description *file,
-                      uint32_t event, uint64_t timeout_ns, uint32_t flags)
+static int wait_connected(struct kernel_socket *socket, uint64_t generation)
 {
+    uint64_t timeout_ns=kernel_socket_send_timeout(socket);
     uint64_t target = 0;
     if (timeout_ns) {
         uint64_t now = kernel_time_monotonic_ns();
         target = UINT64_MAX - now < timeout_ns ? UINT64_MAX : now + timeout_ns;
     }
-    if (kernel_open_file_flags(file) & LINUX_SOCK_NONBLOCK) flags |= KERNEL_SOCKET_MSG_DONTWAIT;
-    return kernel_socket_wait_ready(kernel_open_file_socket(file), event, target, flags);
+    return kernel_socket_wait_connected(socket,target,generation);
 }
 
 static int socket_creation_error(int family, int type, int protocol)
@@ -1433,20 +1434,18 @@ static enum kernel_syscall_status socket_control_or_send_owned(
             result = copy_address_out(mm, request->arguments[1],
                                       request->arguments[2], &peer_address);
         break;
-    case 203: /* connect */
+    case 203: { /* connect */
+        uint64_t generation=0;
+        int nonblocking=force_nonblock || (kernel_open_file_flags(*file_owner)&LINUX_SOCK_NONBLOCK);
         result = copy_address_in(mm, request->arguments[1],
                                  request->arguments[2], &snapshot,
                                  kernel_socket_is_unix(socket), &address);
         if (result == 0)
-            result = kernel_socket_connect(socket, &address,
-                     force_nonblock || (kernel_open_file_flags(*file_owner) & LINUX_SOCK_NONBLOCK) != 0U);
-        if (result == -KERNEL_EINPROGRESS && !force_nonblock &&
-            (kernel_open_file_flags(*file_owner) & LINUX_SOCK_NONBLOCK) == 0U) {
-            result = wait_ready(*file_owner, KERNEL_POLLOUT | KERNEL_POLLERR,
-                                kernel_socket_send_timeout(socket), 0U);
-            if (result == 0) result = kernel_socket_connection_result(socket);
-        }
+            result = kernel_socket_connect_tracked(socket,&address,nonblocking,&generation);
+        if (result == -KERNEL_EINPROGRESS && !nonblocking)
+            result = wait_connected(socket,generation);
         break;
+    }
     case 206: { /* sendto / send */
         uint32_t flags = (uint32_t)request->arguments[3];
         if (force_nonblock) flags |= KERNEL_SOCKET_MSG_DONTWAIT;
@@ -1464,7 +1463,9 @@ static enum kernel_syscall_status socket_control_or_send_owned(
             address_length = (int32_t)request->arguments[5];
             result=copy_address_snapshot(mm,request->arguments[4],request->arguments[5],&snapshot);
             if (result != 0) break;
-            if (!seqpacket && !raw) {
+            /* A connected TCP stream has no per-write destination. Linux
+             * imports the supplied bytes but TCP ignores the address. */
+            if (!seqpacket && !raw && !kernel_socket_is_tcp(socket)) {
                 result=parse_address(&snapshot,address_length,kernel_socket_is_unix(socket),
                     &address,socket,range_size);
                 if (result) break;
@@ -1615,7 +1616,8 @@ int kernel_io_uring_socket_validate(const struct uring_sqe *sqe)
         return -KERNEL_EINVAL;
     switch (sqe->opcode) {
     case URING_SENDMSG: case URING_RECVMSG:
-        return sqe->length != 1 ? -KERNEL_EINVAL : 0;
+        /* msg_iovlen, not sqe->len, describes the vector. */
+        return 0;
     case URING_CONNECT: case URING_BIND:
         return sqe->length || sqe->op_flags ? -KERNEL_EINVAL : 0;
     case URING_SHUTDOWN: case URING_LISTEN:
@@ -1628,6 +1630,38 @@ int kernel_io_uring_socket_validate(const struct uring_sqe *sqe)
     default:
         return 0;
     }
+}
+
+/* SQE and msghdr storage can be reused as soon as submission returns.
+ * Only the payload remains in the submitter's address space until completion. */
+int kernel_io_uring_import_datagram(struct kernel_files *files,struct kernel_mm *mm,
+    const struct uring_sqe *sqe,struct kernel_open_file_description *file,
+    struct kernel_uaccess_iov_snapshot *iov,struct kernel_socket_address *destination,
+    unsigned char path[108])
+{
+    struct kernel_socket *socket=kernel_open_file_socket(file);
+    if (!socket) return -KERNEL_ENOTSOCK;
+    if (!kernel_socket_is_unix(socket) || kernel_socket_is_stream(socket) ||
+        kernel_socket_is_seqpacket(socket)) return -KERNEL_EOPNOTSUPP;
+    if (sqe->op_flags & ~(KERNEL_SOCKET_MSG_DONTWAIT|KERNEL_SOCKET_MSG_NOSIGNAL))
+        return -KERNEL_EOPNOTSUPP;
+    struct linux_msghdr header;
+    size_t copied;
+    if (kernel_copy_from_user(mm,&header,sqe->address,sizeof(header),&copied) ||
+        copied!=sizeof(header)) return -KERNEL_EFAULT;
+    if (header.control_length) return -KERNEL_EOPNOTSUPP;
+    if (header.name && header.name_length) {
+        union linux_sockaddr_storage name;
+        int error=copy_address_in(mm,header.name,header.name_length,&name,1,destination);
+        if (error) return error;
+        if (destination->family!=LINUX_AF_UNIX) return -KERNEL_EINVAL;
+        __builtin_memcpy(path,destination->unix_path,destination->unix_length);
+        destination->unix_path=path;
+    }
+    if (header.iov_count>1024) return -KERNEL_EMSGSIZE;
+    int64_t result;
+    return kernel_uaccess_iov_import(iov,files->heap,mm,header.iov,header.iov_count,&result)
+        ? -KERNEL_EIO : (int)result;
 }
 
 int64_t kernel_io_uring_socket_execute(struct kernel_files *files, struct kernel_mm *mm,

@@ -66,6 +66,7 @@ struct boaros_lwext4_resource_set {
 };
 struct kernel_file_io_actor {
     struct kernel_task *task;
+    const struct kernel_fs_paths *paths;
     uint64_t fsize_limit;
     struct kernel_pid *pid, *tid;
     const unsigned *stopping;

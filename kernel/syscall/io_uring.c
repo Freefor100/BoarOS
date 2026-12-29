@@ -16,6 +16,7 @@
 #include <kernel/pid.h>
 #include <kernel/signal.h>
 #include <kernel/signal_fd.h>
+#include <kernel/socket.h>
 #include <kernel/sync.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
@@ -27,6 +28,7 @@
 #include "../../fs/open_file_internal.h"
 #include "../../fs/uaccess_iov_internal.h"
 #include "../../fs/vfs_notify.h"
+#include "private.h"
 #include <string.h>
 
 /* Linux UAPI, pinned at references/sources.tsv. Offsets for the shared
@@ -53,7 +55,7 @@ enum {
 enum {
     URING_OP_NOP = 0, URING_OP_READV, URING_OP_WRITEV, URING_OP_FSYNC,
     URING_OP_READ_FIXED, URING_OP_WRITE_FIXED,
-    URING_OP_POLL_ADD = 6, URING_OP_POLL_REMOVE = 7, URING_OP_TIMEOUT = 11,
+    URING_OP_POLL_ADD = 6, URING_OP_POLL_REMOVE = 7, URING_OP_SENDMSG = 9, URING_OP_TIMEOUT = 11,
     URING_OP_TIMEOUT_REMOVE = 12, URING_OP_ASYNC_CANCEL = 14, URING_OP_LINK_TIMEOUT,
     URING_OP_READ = 22, URING_OP_WRITE = 23,
     URING_OP_FADVISE = 24, URING_OP_MADVISE, URING_OP_PROVIDE_BUFFERS = 31,
@@ -1784,6 +1786,14 @@ static void append_orders(struct kernel_io_uring *ring,
     }
 }
 
+/* Allocated only for deferred datagrams, in the same block as the vector. */
+struct uring_datagram {
+    struct kernel_uaccess_iov_snapshot iov;
+    struct kernel_fs_paths paths;
+    struct kernel_socket_address destination;
+    unsigned char name[108];
+};
+
 struct uring_file_item {
     struct uring_pending pending;
     struct uring_sqe sqe;
@@ -1861,12 +1871,20 @@ static void release_file_batch(struct kernel_io_uring *ring,struct uring_file_ba
     kernel_heap_release(batch->heap,batch);
 }
 
+static void release_file_vector(struct uring_file_item *item,struct kernel_heap *heap)
+{
+    if (!item->iov) return;
+    if (item->sqe.opcode==URING_OP_SENDMSG)
+        kernel_fs_paths_release(&((struct uring_datagram *)item->iov)->paths);
+    kernel_uaccess_iov_cleanup(item->iov,heap);
+}
+
 static void release_preparing_batch(struct kernel_io_uring *ring,struct uring_file_batch *batch)
 {
     if (!batch) return;
     for (unsigned i=0;i<batch->count;i++) {
         struct uring_file_item *item=&batch->items[i];
-        if (item->iov) kernel_uaccess_iov_cleanup(item->iov,ring->heap);
+        release_file_vector(item,ring->heap);
         if (item->new_spare) kernel_heap_release(ring->heap,item->pending.spare);
     }
     release_file_batch(NULL,batch);
@@ -1879,8 +1897,15 @@ static bool file_opcode(unsigned opcode)
         opcode==URING_OP_READ_FIXED || opcode==URING_OP_WRITE_FIXED || opcode==URING_OP_FSYNC;
 }
 
+static bool worker_opcode(unsigned opcode)
+{
+    return opcode==URING_OP_NOP || opcode==URING_OP_SENDMSG || file_opcode(opcode);
+}
+
 static bool file_operation(const struct uring_submission *entry)
 {
+    if (entry->sqe.opcode==URING_OP_SENDMSG)
+        return entry->may_wait_for_drain || (entry->sqe.flags&(URING_ASYNC|URING_DRAIN));
     return entry->sqe.opcode==URING_OP_NOP || (file_opcode(entry->sqe.opcode) &&
         !(entry->sqe.flags&URING_BUFFER_SELECT) &&
         (entry->error || !entry->file || entry->file->kind==KERNEL_OPEN_FILE_KIND_REGULAR));
@@ -1929,6 +1954,16 @@ static int file_item_result(struct uring_file_item *item,struct uring_file_batch
 {
     const struct uring_sqe *sqe=&item->sqe;
     if (item->error) return item->error;
+    if (sqe->opcode==URING_OP_SENDMSG) {
+        struct uring_datagram *msg=(struct uring_datagram *)item->iov;
+        batch->actor.paths=&msg->paths;
+        int result=kernel_socket_write_datagram(&item->pending.file,&batch->mm,
+            msg->iov.view,msg->iov.count,msg->iov.total,
+            KERNEL_SOCKET_MSG_DONTWAIT|KERNEL_SOCKET_MSG_NOSIGNAL,
+            msg->destination.family ? &msg->destination : NULL,NULL);
+        batch->actor.paths=NULL;
+        return result;
+    }
     if (item->iov || sqe->opcode==URING_OP_READ || sqe->opcode==URING_OP_WRITE) {
         struct kernel_uaccess_iovec scalar={sqe->address,sqe->length};
         const struct kernel_uaccess_iov_snapshot *iov=item->iov;
@@ -2062,7 +2097,7 @@ static void file_worker(void *context)
             (opcode==URING_OP_READ || opcode==URING_OP_WRITE ||
              opcode==URING_OP_READ_FIXED || opcode==URING_OP_WRITE_FIXED) &&
                 (uint32_t)result<item->sqe.length);
-        if (item->iov) kernel_uaccess_iov_cleanup(item->iov,ring->heap);
+        release_file_vector(item,ring->heap);
         put_buffers(item->buffers);
         retire_operand(ring,&item->pending.file);
         batch->cancel_next=!!(item->sqe.flags&(URING_LINK|URING_HARDLINK)) &&
@@ -2208,8 +2243,10 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
     /* Scalar operands already fit in the SQE. Only vectors need a
      * snapshot, stored after the items in this same allocation. */
     size_t bytes=sizeof(*batch)+count*sizeof(*batch->items);
-    for (unsigned i=0;i<count;i++)
+    for (unsigned i=0;i<count;i++) {
         if (file_vector(entries[i].sqe.opcode)) bytes+=sizeof(struct kernel_uaccess_iov_snapshot);
+        else if (entries[i].sqe.opcode==URING_OP_SENDMSG) bytes+=sizeof(struct uring_datagram);
+    }
     bool reusable=count==URING_FILE_BATCH && bytes==sizeof(*batch)+URING_FILE_BATCH*sizeof(*batch->items);
     if (reusable) {
         KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
@@ -2222,7 +2259,7 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
     if (batch) memset(batch,0,bytes);
     else if (kernel_heap_allocate_zeroed(ring->heap,1,bytes,(void **)&batch)) return -KERNEL_ENOMEM;
     batch->reusable=reusable;
-    struct kernel_uaccess_iov_snapshot *vectors=(void *)(batch->items+count);
+    unsigned char *vectors=(void *)(batch->items+count);
     batch->heap=ring->heap;
     batch->count=count;
     call->preparing_batch=batch;
@@ -2267,8 +2304,23 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
         }
         item->error=entry->error;
         if (!item->error && !file_operation(entry)) item->error=-KERNEL_EOPNOTSUPP;
-        if (!item->error) {
-            if (file_vector(item->sqe.opcode)) item->iov=vectors++;
+        if (!item->error && item->sqe.opcode==URING_OP_SENDMSG) {
+            struct uring_datagram *msg=(void *)vectors;
+            vectors+=sizeof(*msg);
+            item->iov=&msg->iov;
+            item->error=kernel_io_uring_import_datagram(call->files,mm,&item->sqe,
+                entry->file,item->iov,&msg->destination,msg->name);
+            if (!item->error && msg->destination.family && msg->name[0]) {
+                const struct kernel_fs_context *fs;
+                if (kernel_task_fs_context_borrow(batch->actor.task,&fs))
+                    item->error=-KERNEL_EIO;
+                else msg->paths=kernel_fs_context_snapshot(fs);
+            }
+        } else if (!item->error) {
+            if (file_vector(item->sqe.opcode)) {
+                item->iov=(void *)vectors;
+                vectors+=sizeof(*item->iov);
+            }
             if (!i && ready_iov) {
                 item->iov->view=item->iov->local;
                 item->iov->count=ready_iov->count;
@@ -2511,7 +2563,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             entry->credentials = NULL;
             entry->buffers = NULL;
             memcpy(&entry->sqe, slot, sizeof(entry->sqe));
-            if (entry->sqe.opcode != URING_OP_NOP && !file_opcode(entry->sqe.opcode)) {
+            if (!worker_opcode(entry->sqe.opcode)) {
                 KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
                 if (ring->drain) {
                     resource_error=-KERNEL_EAGAIN;
@@ -2541,7 +2593,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             if (!entry->error && (entry->sqe.flags&URING_DRAIN) && ring->drain_disabled)
                 entry->error=-KERNEL_EOPNOTSUPP;
             if (!entry->error && (entry->sqe.flags&(URING_ASYNC|URING_DRAIN)) &&
-                entry->sqe.opcode!=URING_OP_NOP && !file_opcode(entry->sqe.opcode))
+                !worker_opcode(entry->sqe.opcode))
                 entry->error=-KERNEL_EOPNOTSUPP;
             entry->order.previous=NULL;
             entry->order.drain=(entry->sqe.flags & URING_DRAIN) && !entry->error;
