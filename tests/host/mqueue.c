@@ -390,6 +390,53 @@ static void scheduler_wait_order(void)
     current(0);removeq(q);puts("mqueue waiter order uses normal nice and effective RT rank");
 }
 
+static void namespace_capacity(void)
+{
+    struct kernel_namespace *ns=NULL;
+    struct kernel_ipc_limits *settings=NULL;
+    assert(!kernel_ipc_namespace_create(&heap,&ns));
+    host_ipc_namespace=ns;
+    assert(!kernel_ipc_limits_open(ns,&settings));
+    struct kernel_mqueue_tree *tree=kernel_mqueue_namespace_tree(ns,1);
+    struct kernel_mqueue *q=NULL,*extra=NULL;
+    int made;
+    assert(!kernel_mqueue_create_name(tree,cpu.current,"initial",0600,NULL,1,&q,&made)&&made);
+    assert(q->maxmsg==10 && q->msgsize==8192);
+    assert(kernel_ipc_limit_set(settings,KERNEL_MQ_LIMIT_MSG,0)==-KERNEL_EINVAL);
+    assert(kernel_ipc_limit_set(settings,KERNEL_MQ_LIMIT_MSGSIZE,127)==-KERNEL_EINVAL);
+    assert(kernel_ipc_limit_set(settings,KERNEL_MQ_DEFAULT_MSG,65537)==-KERNEL_EINVAL);
+    assert(kernel_ipc_limit_set(settings,KERNEL_MQ_DEFAULT_MSGSIZE,16777217)==-KERNEL_EINVAL);
+    assert(!kernel_ipc_limit_set(settings,KERNEL_MQ_LIMIT_MSG,3));
+    assert(!kernel_ipc_limit_set(settings,KERNEL_MQ_LIMIT_MSGSIZE,512));
+    assert(!kernel_ipc_limit_set(settings,KERNEL_MQ_DEFAULT_MSG,5));
+    assert(!kernel_ipc_limit_set(settings,KERNEL_MQ_DEFAULT_MSGSIZE,256));
+    assert(q->maxmsg==10 && q->msgsize==8192);
+    removeq(q);
+    assert(!kernel_mqueue_create_name(tree,cpu.current,"clamp",0600,NULL,1,&q,&made)&&made);
+    assert(q->maxmsg==3 && q->msgsize==256 && account.mqueue_bytes==3*(256+96));
+    struct kernel_mq_attr attr={.maxmsg=4,.msgsize=512};
+    assert(kernel_mqueue_create_name(tree,cpu.current,"full",0600,&attr,1,&extra,&made)==-KERNEL_EINVAL);
+    attr.maxmsg=3;attr.msgsize=513;
+    assert(kernel_mqueue_create_name(tree,cpu.current,"long",0600,&attr,1,&extra,&made)==-KERNEL_EINVAL);
+    privileged=1;
+    extra=make("override",4,513);
+    privileged=0;
+    removeq(extra);removeq(q);
+    assert(!kernel_ipc_limit_set(settings,KERNEL_MQ_LIMIT_MSG,12));
+    assert(!kernel_ipc_limit_set(settings,KERNEL_MQ_LIMIT_MSGSIZE,9000));
+    assert(!kernel_ipc_limit_set(settings,KERNEL_MQ_DEFAULT_MSGSIZE,9500));
+    assert(!kernel_mqueue_create_name(tree,cpu.current,"higher",0600,NULL,1,&q,&made)&&made);
+    assert(q->maxmsg==5 && q->msgsize==9000);
+    removeq(q);
+    q=make("explicit",12,9000);
+    removeq(q);
+    kernel_ipc_limits_put(settings);
+    host_ipc_namespace=NULL;
+    kernel_namespace_put(ns);
+    assert(!account.mqueue_bytes);
+    puts("mqueue namespace defaults, clamping, admission and charge release PASS");
+}
+
 static void ipc_namespace_lifetime(void)
 {
     unsigned before=allocations;struct kernel_namespace *left=0,*right=0;
@@ -431,6 +478,7 @@ int main(void)
         tasks[i].identities[KERNEL_PID_TGID].identity=&identities[i].id;
         kernel_wait_record_init(&tasks[i].wait);kernel_wait_node_init(&tasks[i].default_wait_node,&tasks[i]);}
     current(0);directory_cursor();scheduler_wait_order();priority_and_lifetime();notifications();handoff_and_timeout();fault_and_quota();namespace_metadata();abandoned_owners_and_allocations();
+    namespace_capacity();
     ipc_namespace_lifetime();
     assert(!allocations&&!kernel_ipc_namespace_state(kernel_ipc_initial())->mq&&!account.mqueue_bytes&&account.references==1);
     for(unsigned i=0;i<3;i++)assert(identities[i].id.references==1&&!tasks[i].mqueue_request);

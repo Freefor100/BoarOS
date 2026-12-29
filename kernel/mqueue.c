@@ -91,7 +91,7 @@ RB_HEAD(mq_names, kernel_mqueue);
 RB_HEAD(mq_inodes, kernel_mqueue);
 struct kernel_mqueue_tree {
     uint32_t references,owners;
-    struct kernel_namespace *namespace; /* Weak: mounts and queues must not retain an IPC namespace. */
+    struct kernel_ipc_namespace *namespace; /* Weak: mounts and queues must not retain an IPC namespace. */
     struct kernel_raw_lock lock;
     struct mq_names names;
     struct mq_inodes inodes;
@@ -170,7 +170,7 @@ struct kernel_mqueue_tree *kernel_mqueue_namespace_tree(struct kernel_namespace 
     if(tree||!create)return tree;
     struct kernel_mqueue_tree *candidate=mq_allocate(sizeof(*candidate));
     if(!candidate)return 0;
-    candidate->namespace=base;candidate->device_id=base->id;
+    candidate->namespace=ns;candidate->device_id=base->id;
     candidate->references=candidate->owners=1;candidate->next_inode=2;
     candidate->root_mode=KERNEL_VFS_S_IFDIR|01777;
     candidate->root_atime=candidate->root_mtime=candidate->root_ctime=mq_now();
@@ -339,6 +339,25 @@ int kernel_mqueue_root_set_owner(struct kernel_mqueue_tree *tree,uint32_t uid,ui
     if(gid!=UINT32_MAX)tree->root_gid=gid;
     tree->root_ctime=mq_now();return 0;
 }
+/* Resolve the attributes only for a new queue, while the tree lock still
+ * pins the namespace. The charge and the published object use this pair. */
+static int mq_creation_attributes(const struct kernel_ipc_namespace *ns,
+    const struct kernel_mq_attr *attr,int privileged,uint64_t *count,uint64_t *size)
+{
+    uint64_t messages=attr && privileged ? KERNEL_MQ_HARD_MSG : kernel_ipc_limit(ns,KERNEL_MQ_LIMIT_MSG);
+    uint64_t bytes=attr && privileged ? KERNEL_MQ_HARD_MSGSIZE : kernel_ipc_limit(ns,KERNEL_MQ_LIMIT_MSGSIZE);
+    if (attr) {
+        *count=attr->maxmsg;
+        *size=attr->msgsize;
+        return !*count || *count>messages || !*size || *size>bytes ? -KERNEL_EINVAL : 0;
+    }
+    *count=kernel_ipc_limit(ns,KERNEL_MQ_DEFAULT_MSG);
+    *size=kernel_ipc_limit(ns,KERNEL_MQ_DEFAULT_MSGSIZE);
+    if (*count>messages) *count=messages;
+    if (*size>bytes) *size=bytes;
+    return 0;
+}
+
 int kernel_mqueue_create_name(struct kernel_mqueue_tree *tree,struct kernel_task *task,const char *name,uint32_t mode,
     const struct kernel_mq_attr *attr,int exclusive,struct kernel_mqueue **out,int *created)
 {
@@ -352,6 +371,7 @@ int kernel_mqueue_create_name(struct kernel_mqueue_tree *tree,struct kernel_task
     const struct kernel_credentials *c=kernel_credentials_current();
     int privileged=kernel_credentials_capable(c,KERNEL_CAP_SYS_RESOURCE);
     int result=0;
+    uint64_t count=0,size=0;
     for(;;){
         struct kernel_mqueue *found=0;
         { KERNEL_RAW_SCOPE(g,&tree->lock);
@@ -361,9 +381,12 @@ int kernel_mqueue_create_name(struct kernel_mqueue_tree *tree,struct kernel_task
           found=*name_slot;
           if(found){kernel_mqueue_get(found);}
           else if((result=kernel_vfs_dac_permission(tree->root_mode,tree->root_uid,tree->root_gid,3,c))){}
-          else if(!privileged && tree->queues>=kernel_ipc_limit(
-              kernel_ipc_namespace_state(tree->namespace),KERNEL_MQ_LIMIT_QUEUES))result=-KERNEL_ENOSPC;
-          else if(!candidate)result=1;
+          else if(!privileged && tree->queues>=kernel_ipc_limit(tree->namespace,KERNEL_MQ_LIMIT_QUEUES))
+              result=-KERNEL_ENOSPC;
+          else if(!candidate) {
+              result=mq_creation_attributes(tree->namespace,attr,privileged,&count,&size);
+              if (!result) result=1;
+          }
           else {
               if(tree->next_inode==UINT64_MAX)__builtin_trap();
               candidate->inode=tree->next_inode++;
@@ -379,13 +402,9 @@ int kernel_mqueue_create_name(struct kernel_mqueue_tree *tree,struct kernel_task
         }
         if(found){if(exclusive){kernel_mqueue_put(found);result=-KERNEL_EEXIST;}else{*out=found;result=0;}break;}
         if(result!=1)break;
-        int64_t count=attr?attr->maxmsg:10,size=attr?attr->msgsize:8192;
-        if(count<=0||size<=0||count>(privileged?65536:10)||size>(privileged?16777216:8192)){
-            result=-KERNEL_EINVAL;break;
-        }
         candidate=mq_allocate(sizeof(*candidate)+n+1);if(!candidate){result=-KERNEL_ENOMEM;break;}
-        candidate->references=1;candidate->tree=tree;__atomic_fetch_add(&tree->references,1,__ATOMIC_RELAXED);candidate->maxmsg=(uint64_t)count;candidate->msgsize=(uint64_t)size;
-        candidate->charge=(uint64_t)count*((uint64_t)size+48)+((uint64_t)count<MQ_PRIO_MAX?(uint64_t)count:MQ_PRIO_MAX)*48;
+        candidate->references=1;candidate->tree=tree;__atomic_fetch_add(&tree->references,1,__ATOMIC_RELAXED);candidate->maxmsg=count;candidate->msgsize=size;
+        candidate->charge=count*(size+48)+(count<MQ_PRIO_MAX?count:MQ_PRIO_MAX)*48;
         struct kernel_rlimit64 limit;
         if(kernel_task_get_rlimit(task,KERNEL_RLIMIT_MSGQUEUE,&limit))__builtin_trap();
         result=kernel_uid_account_mqueue_charge(c->account,candidate->charge,limit.current);

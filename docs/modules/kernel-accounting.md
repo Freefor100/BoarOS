@@ -58,14 +58,14 @@ RV64 与 LA64 均在系统调用 165 提供 `getrusage`，支持 `RUSAGE_SELF(0)
 
 > 注：Linux 规范中固定保留为零的 `ru_ixrss`/`ru_idrss`/`ru_isrss`/`ru_nswap`/`ru_msgsnd`/`ru_msgrcv`/`ru_nsignals` 字段始终输出 `0`。
 
-### 3.2 16 项资源限额默认配额与 `RLIMIT_NPROC`
+### 3.2 进程资源限额
 
-`kernel_resource_limits_create()` 为初始线程组建立全部 16 项 `RLIMIT_*` 配额：
+同一进程的线程共享一份[资源限额](../../kernel/rlimit.c)。创建子进程时，子进程取得当前限额的副本。应用通过 [`prlimit64()`](../syscalls/process.md#prlimit64) 查询和修改限额。软限额决定何时限制资源申请，硬限额决定普通进程能把软限额提高到多少。初始值如下。
 
 | 资源项 | 默认软限额（`current`） | 默认硬限额（`maximum`） |
 | :--- | :--- | :--- |
 | `RLIMIT_STACK` | `8 MiB`（`0x800000`） | `RLIM_INFINITY` |
-| `RLIMIT_NOFILE` | `1,024` | `1,024` |
+| `RLIMIT_NOFILE` | `1,024` | `8,192` |
 | `RLIMIT_NPROC` | `4,096` | `4,096` |
 | `RLIMIT_SIGPENDING` | `4,096` | `4,096` |
 | `RLIMIT_MEMLOCK` | `8 MiB` | `8 MiB` |
@@ -74,7 +74,11 @@ RV64 与 LA64 均在系统调用 165 提供 `getrusage`，支持 `RUSAGE_SELF(0)
 | `RLIMIT_NICE` / `RLIMIT_RTPRIO` | `0` | `0` |
 | 其余项（`CPU`/`FSIZE`/`DATA`/`RSS`/`AS`/`LOCKS`/`RTTIME`） | `RLIM_INFINITY` | `RLIM_INFINITY` |
 
-`RLIMIT_NPROC` 按真实 UID 账户记账：派生新任务前通过 `kernel_nproc_acquire()` 预扣名额（超级用户或具备 `CAP_SYS_RESOURCE`/`CAP_SYS_ADMIN` 不受限）；若调用 `setuid` 切换真实 UID 导致目标账户超限，`setuid` 本身仍成功但打上 `KERNEL_RESOURCE_NPROC_EXCEEDED` 标记，随后在 `execve` 时由 `kernel_nproc_exec()` 拦截并返回 `-EAGAIN`。
+`RLIMIT_NOFILE` 限制新分配的文件描述符编号。把软限额降至 64 后，已有的 64 号及更高编号仍能使用，新打开的文件必须从 0 至 63 中取得空位。全部占满时，`open()` 返回错误 `EMFILE`。
+
+`RLIMIT_NPROC` 按真实用户标识符（User Identifier，UID）统计线程数。同一用户启动的多个进程共用这份计数。新建线程或进程前，内核检查创建者的软限额并预扣名额。真实用户为根用户或拥有 `CAP_SYS_RESOURCE`、`CAP_SYS_ADMIN` 任一能力时，可越过该限额。若 `setuid()` 把任务转入已超限的账户，身份变更仍然生效。下一次执行 `execve()` 时，如果该账户仍超限，内核返回 `EAGAIN`。
+
+两个历史限额保留读写接口。`RLIMIT_RSS` 的软限额也出现在 `/proc/<pid>/stat` 的第 25 个字段，但内核不会据此回收驻留页。要限制实际驻留内存，请使用[控制组的内存限制](kernel-mm.md#超过软上限时谁承担回收和等待)。`RLIMIT_LOCKS` 不参与文件锁数量检查。
 
 ---
 

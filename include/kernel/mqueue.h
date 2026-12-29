@@ -2,6 +2,8 @@
 #define BOAROS_KERNEL_MQUEUE_H
 #include <stddef.h>
 #include <stdint.h>
+#define KERNEL_MQ_HARD_MSG 65536U
+#define KERNEL_MQ_HARD_MSGSIZE (16U * 1024U * 1024U)
 struct kernel_namespace;
 struct kernel_mqueue_tree;
 struct kernel_heap;

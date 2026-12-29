@@ -139,8 +139,9 @@
 #define PROC_PIPE_SOFT_INODE (PROC_OVERCOMMIT_HUGE_INODE + 1U)
 #define PROC_PIPE_HARD_INODE (PROC_PIPE_SOFT_INODE + 1U)
 #define PROC_MQUEUE_INODE (PROC_PIPE_HARD_INODE + 1U)
-#define PROC_MQUEUE_MAX_INODE (PROC_MQUEUE_INODE + 1U)
-#define PROC_MSG_MAX_INODE (PROC_MQUEUE_MAX_INODE + 1U)
+#define PROC_MQUEUE_FIRST_INODE (PROC_MQUEUE_INODE + 1U)
+#define PROC_MQUEUE_LIMIT_COUNT (KERNEL_MQ_DEFAULT_MSGSIZE - KERNEL_MQ_LIMIT_QUEUES + 1U)
+#define PROC_MSG_MAX_INODE (PROC_MQUEUE_FIRST_INODE + PROC_MQUEUE_LIMIT_COUNT)
 #define PROC_MSG_MNB_INODE (PROC_MSG_MAX_INODE + 1U)
 #define PROC_MSG_MNI_INODE (PROC_MSG_MNB_INODE + 1U)
 #define PROC_SEM_LIMIT_INODE (PROC_MSG_MNI_INODE + 1U)
@@ -271,16 +272,24 @@ static int proc_is_inotify_limit(uint64_t inode)
     return inode - PROC_INOTIFY_LIMIT_FIRST_INODE < KERNEL_INOTIFY_LIMIT_COUNT;
 }
 
+static const char *const proc_mqueue_limit_names[PROC_MQUEUE_LIMIT_COUNT] = {
+    [0] = "queues_max",
+    [KERNEL_MQ_LIMIT_MSG - KERNEL_MQ_LIMIT_QUEUES] = "msg_max",
+    [KERNEL_MQ_LIMIT_MSGSIZE - KERNEL_MQ_LIMIT_QUEUES] = "msgsize_max",
+    [KERNEL_MQ_DEFAULT_MSG - KERNEL_MQ_LIMIT_QUEUES] = "msg_default",
+    [KERNEL_MQ_DEFAULT_MSGSIZE - KERNEL_MQ_LIMIT_QUEUES] = "msgsize_default",
+};
+
 static int proc_is_ipc_limit(uint64_t inode)
 {
     return inode - PROC_IPC_LIMIT_FIRST_INODE <= KERNEL_SHM_LIMIT_MNI ||
-        (inode >= PROC_MQUEUE_MAX_INODE && inode <= PROC_SEM_LIMIT_INODE);
+        (inode >= PROC_MQUEUE_FIRST_INODE && inode <= PROC_SEM_LIMIT_INODE);
 }
 
 static enum kernel_ipc_limit proc_ipc_field(uint64_t inode)
 {
-    if (inode == PROC_MQUEUE_MAX_INODE) return KERNEL_MQ_LIMIT_QUEUES;
     if (inode >= PROC_MSG_MAX_INODE) return KERNEL_MSG_LIMIT_MAX + inode - PROC_MSG_MAX_INODE;
+    if (inode >= PROC_MQUEUE_FIRST_INODE) return KERNEL_MQ_LIMIT_QUEUES + inode - PROC_MQUEUE_FIRST_INODE;
     return inode - PROC_IPC_LIMIT_FIRST_INODE;
 }
 
@@ -854,10 +863,14 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
     }
 #endif
     if (parent==PROC_MQUEUE_INODE) {
-        if (length!=10 || memcmp(name,"queues_max",10)) return -KERNEL_ENOENT;
-        *inode=PROC_MQUEUE_MAX_INODE;
-        *mode=KERNEL_VFS_S_IFREG|0644U;
-        return 0;
+        for (unsigned i=0;i<PROC_MQUEUE_LIMIT_COUNT;i++) {
+            const char *key=proc_mqueue_limit_names[i];
+            if (strlen(key)!=length || memcmp(name,key,length)) continue;
+            *inode=PROC_MQUEUE_FIRST_INODE+i;
+            *mode=KERNEL_VFS_S_IFREG|0644U;
+            return 0;
+        }
+        return -KERNEL_ENOENT;
     }
     if (parent==PROC_FAN_INODE || parent==PROC_SYS_USER_INODE) {
         bool local=parent==PROC_SYS_USER_INODE;
@@ -1558,14 +1571,14 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
     if (proc_net_control_directory(directory))
         return proc_net_control_readdir(directory,position,name,name_size,next_position,inode,type);
     if (directory==PROC_MQUEUE_INODE) {
-        static const char *const names[]={".","..","queues_max"};
-        static const uint64_t ids[]={PROC_MQUEUE_INODE,PROC_FS_INODE,PROC_MQUEUE_MAX_INODE};
-        if (position>=3) return 0;
-        size_t length=strlen(names[position])+1;
+        if (position>=2U+PROC_MQUEUE_LIMIT_COUNT) return 0;
+        const char *key=position<2 ? (position?"..":".") : proc_mqueue_limit_names[position-2U];
+        size_t length=strlen(key)+1;
         if (name_size<length) return -KERNEL_ERANGE;
-        memcpy(name,names[position],length);
+        memcpy(name,key,length);
         *next_position=position+1;
-        *inode=ids[position];
+        *inode=position<2 ? (position?PROC_FS_INODE:PROC_MQUEUE_INODE) :
+            PROC_MQUEUE_FIRST_INODE+position-2U;
         *type=position<2 ? 4U : 8U;
         return 1;
     }

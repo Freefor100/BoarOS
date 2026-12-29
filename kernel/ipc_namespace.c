@@ -4,6 +4,7 @@
 #include <kernel/shm.h>
 #include <kernel/sem.h>
 #include <kernel/msg.h>
+#include <kernel/mqueue.h>
 #include "ipc_slots.h"
 #include <string.h>
 /* An open sysctl retains this small record instead of owning the namespace. */
@@ -27,6 +28,10 @@ static const uint64_t ipc_defaults[KERNEL_IPC_LIMIT_COUNT] = {
     [KERNEL_SEM_LIMIT_OPM] = KERNEL_SEMOPM,
     [KERNEL_SEM_LIMIT_MNI] = KERNEL_SEMMNI,
     [KERNEL_MQ_LIMIT_QUEUES] = 256,
+    [KERNEL_MQ_LIMIT_MSG] = 10,
+    [KERNEL_MQ_LIMIT_MSGSIZE] = 8192,
+    [KERNEL_MQ_DEFAULT_MSG] = 10,
+    [KERNEL_MQ_DEFAULT_MSGSIZE] = 8192,
 };
 
 void kernel_ipc_limits_put(struct kernel_ipc_limits *limits)
@@ -88,6 +93,10 @@ int kernel_ipc_limit_set(struct kernel_ipc_limits *limits, enum kernel_ipc_limit
         return -KERNEL_EINVAL;
     if (which == KERNEL_MSG_LIMIT_MNI && value > IPC_SLOT_LIMIT) return -KERNEL_EINVAL;
     if (which == KERNEL_SEM_LIMIT_MNI && value > IPC_SLOT_LIMIT) return -KERNEL_ERANGE;
+    if ((which == KERNEL_MQ_LIMIT_MSG || which == KERNEL_MQ_DEFAULT_MSG) &&
+        (!value || value > KERNEL_MQ_HARD_MSG)) return -KERNEL_EINVAL;
+    if ((which == KERNEL_MQ_LIMIT_MSGSIZE || which == KERNEL_MQ_DEFAULT_MSGSIZE) &&
+        (value < 128 || value > KERNEL_MQ_HARD_MSGSIZE)) return -KERNEL_EINVAL;
     __atomic_store_n(&limits->values[which], value, __ATOMIC_RELAXED);
     return 0;
 }

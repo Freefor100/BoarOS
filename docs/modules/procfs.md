@@ -25,7 +25,7 @@
 | `/proc/sys/kernel/*` | 控制文件（`0644`） | `sched_rt_period_us`、`sched_rt_runtime_us`、`sched_rr_timeslice_ms`、`unprivileged_bpf_disabled`、`hostname`、`domainname` |
 | `/proc/sys/kernel/{pid_max,threads-max}` | 只读快照（`0444`） | `pid_max` 是进程号的排他上界。每个线程都须占用初始命名空间中的一个非零编号，因此 `threads-max` 取该编号表的容量，即 `pid_max - 1`。当前可创建的线程数还受已用编号、内存和账户额度限制。 |
 | `/proc/sys/kernel/{msgmni,msgmax,msgmnb,sem}` | 控制文件（`0644`） | 前三项设置 System V 消息队列数、单条消息正文字节数和新队列的默认容量。`sem` 从左到右设置每个集合的信号量数、信号量总数、单次操作数、集合数的上限。 |
-| `/proc/sys/fs/mqueue/queues_max` | 控制文件（`0644`） | 当前进程间通信命名空间内存活的可移植操作系统接口（Portable Operating System Interface，POSIX）消息队列数上限。已删除名称但仍有引用的队列继续计数。 |
+| `/proc/sys/fs/mqueue/` | 五个控制文件（`0644`） | 可移植操作系统接口（Portable Operating System Interface，POSIX）消息队列按进程间通信命名空间分别配置。`queues_max` 限制存活队列总数。`msg_max` 和 `msgsize_max` 限制单队列消息条数和单条消息字节数。`msg_default` 和 `msgsize_default` 指定创建时未提供属性的[队列容量](posix-mqueue.md#22-容量上限与-rlimit_msgqueue-计费)。 |
 | `/proc/sys/kernel/{shmmax,shmall,shmmni}` | 控制文件（`0644`） | 当前进程间通信命名空间的 System V 共享内存单段字节数、总基础页面数与段数上限。打开的文件描述符保留原配置，命名空间销毁后访问返回 `ENOENT`。 |
 | `/proc/sys/kernel/keys/{maxkeys,maxbytes,root_maxkeys,root_maxbytes}` | 控制文件（`0644`） | 按真实用户标识执行的密钥数量和计费字节上限，分别配置普通用户和用户标识为 0 的账户。 |
 | `/proc/key-users` | 只读快照（`0444`） | 按用户标识列出账户引用数、密钥总数与已实例化数、计入额度的密钥数和字节数及各自上限。数据分批从密钥服务的额度账本复制，格式化在锁外完成。 |

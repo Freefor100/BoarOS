@@ -21,10 +21,10 @@
   - `oflag`：
     - 访问模式：`O_RDONLY(0)`、`O_WRONLY(1)`、`O_RDWR(2)`（传 `3` 返回 `-EINVAL`）；
     - 创建/行为标志：`O_CREAT(0100)`、`O_EXCL(0200)`、`O_NONBLOCK(04000)`。
-  - `mode` / `attr`：仅当带 `O_CREAT` 且队列不存在时使用；`attr == NULL` 采用默认值 `mq_maxmsg = 10`、`mq_msgsize = 8192`。
+  - 新建队列时，`mode` 指定权限，`attr` 指定队列容量。例如 `mq_open("/jobs", O_CREAT | O_RDWR, 0600, NULL)` 未指定属性，内核从当前命名空间的 `/proc/sys/fs/mqueue/` 读取 `msg_default` 和 `msgsize_default`（初始值为 10 条和 8,192 字节），分别与 `msg_max` 和 `msgsize_max` 取较小值。
 - **BoarOS 支持范围与限制**：
   - 每个 IPC 命名空间的 `/proc/sys/fs/mqueue/queues_max` 限制存活队列总数，默认值为 `256`。普通调用者达到上限后新建队列返回 `-ENOSPC`，具有 `CAP_SYS_RESOURCE` 的调用者可以越过该上限。已删除名称但仍由打开文件持有的队列继续计数，直至最后一个引用释放。
-  - 非特权创建限制 `1 <= mq_maxmsg <= 10` 且 `1 <= mq_msgsize <= 8192`；具备 `CAP_SYS_RESOURCE` 上限提升至 `mq_maxmsg <= 65536`、`mq_msgsize <= 16777216`，否则 `-EINVAL`。队列内存配额计入创建者 **`RLIMIT_MSGQUEUE`**（超限返 `-EMFILE` / `-ENOMEM`）。返回的文件描述符自动携带 `FD_CLOEXEC`。
+  - 显式指定属性时，两项都必须为正。普通调用者设定的数值不能超过 `msg_max` 和 `msgsize_max`（初始值为 10 条和 8,192 字节）。具有 `CAP_SYS_RESOURCE` 能力时，上限为 65,536 条和 16,777,216 字节。参数超限返回 `EINVAL`，创建者的[队列字节配额](../modules/posix-mqueue.md#22-容量上限与-rlimit_msgqueue-计费)不足返回 `EMFILE`，内核分配内存失败返回 `ENOMEM`。返回的文件描述符自动携带 `FD_CLOEXEC`。
 
 ### `mq_unlink`
 

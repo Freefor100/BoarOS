@@ -153,6 +153,17 @@ int main(void)
         position = next_position;
     }
     assert(!proc_dir_entry(&file, position, &next_position, &inode, &type, name, sizeof(name)));
+    assert(!proc_lookup(&instance,PROC_FS_INODE,"mqueue",6,&directory.inode,&mode));
+    const char *const controls[]={"queues_max","msg_max","msgsize_max","msg_default","msgsize_default"};
+    for(unsigned i=0;i<sizeof(controls)/sizeof(*controls);i++) {
+        uint64_t target;
+        assert(proc_dir_entry(&file,i+2,&next_position,&inode,&type,name,sizeof(name))==1);
+        assert(next_position==i+3 && !strcmp(name,controls[i]) && type==8);
+        assert(!proc_lookup(&instance,directory.inode,name,strlen(name),&target,&mode));
+        assert(target==inode && mode==(KERNEL_VFS_S_IFREG|0644));
+        assert(proc_is_ipc_limit(inode) && proc_ipc_field(inode)==KERNEL_MQ_LIMIT_QUEUES+i);
+    }
+    assert(!proc_dir_entry(&file,next_position,&next_position,&inode,&type,name,sizeof(name)));
     directory.inode = PROC_ROOT_INODE;
     position=2;
     do {

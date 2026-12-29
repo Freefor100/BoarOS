@@ -83,9 +83,30 @@ static void limits_child(void)
     set_limit("/ipc-proc/sys/kernel/sem","2 4 2 1\n");
     ERROR(semget(IPC_PRIVATE,1,0600),ENOSPC);
     CHECK(!semop(a,v,2)&&!semctl(a,0,IPC_RMID)&&!semctl(b,0,IPC_RMID));
-    const char *path="/ipc-proc/sys/fs/mqueue/queues_max";
-    set_limit(path,"1");
-    CHECK(!setuid(65534));ERROR(open(path,O_WRONLY),EACCES);
+#define MQ_SYS "/ipc-proc/sys/fs/mqueue/"
+    set_limit(MQ_SYS "queues_max","1");
+    set_limit(MQ_SYS "msg_max","3");
+    set_limit(MQ_SYS "msg_default","7");
+    set_limit(MQ_SYS "msgsize_max","512");
+    set_limit(MQ_SYS "msgsize_default","256");
+    mqd_t defaults=mq_open("/defaults",O_CREAT|O_RDWR|O_EXCL,0600,NULL);
+    struct mq_attr after;
+    CHECK(defaults!=(mqd_t)-1&&!mq_getattr(defaults,&after));
+    CHECK(after.mq_maxmsg==3&&after.mq_msgsize==256);
+    set_limit(MQ_SYS "msg_max","12");
+    set_limit(MQ_SYS "msgsize_max","128");
+    CHECK(!mq_getattr(defaults,&after)&&after.mq_maxmsg==3&&after.mq_msgsize==256);
+    CHECK(!mq_unlink("/defaults")&&!mq_close(defaults));
+    CHECK(!setuid(65534));ERROR(open(MQ_SYS "queues_max",O_WRONLY),EACCES);
+    ERROR(open(MQ_SYS "msg_max",O_WRONLY),EACCES);
+#undef MQ_SYS
+    struct mq_attr over={.mq_maxmsg=13,.mq_msgsize=128};
+    ERROR(mq_open("/over",O_CREAT|O_RDWR|O_EXCL,0600,&over),EINVAL);
+    over.mq_maxmsg=12;over.mq_msgsize=129;
+    ERROR(mq_open("/over",O_CREAT|O_RDWR|O_EXCL,0600,&over),EINVAL);
+    over.mq_msgsize=128;
+    defaults=mq_open("/raised",O_CREAT|O_RDWR|O_EXCL,0600,&over);
+    CHECK(defaults!=(mqd_t)-1&&!mq_unlink("/raised")&&!mq_close(defaults));
     struct mq_attr attr={.mq_maxmsg=1,.mq_msgsize=1};
     mqd_t first=mq_open("/one",O_CREAT|O_RDWR|O_EXCL,0600,&attr);
     CHECK(first!=(mqd_t)-1&&!mq_unlink("/one"));

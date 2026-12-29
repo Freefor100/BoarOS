@@ -35,11 +35,15 @@ BoarOS 在 RV64 与 LA64 上实现了完整的 asm-generic 系统调用族 `mq_o
 | 约束维度 | 普通调用者上限 | 具备 `CAP_SYS_RESOURCE` 上限 |
 | :--- | :--- | :--- |
 | 单 IPC 命名空间存活队列数 | `/proc/sys/fs/mqueue/queues_max`，默认 `256`，达到上限后新建返回 `-ENOSPC` | 可越过数量上限，队列仍计入总数 |
-| 单队列消息条数（`mq_maxmsg`） | 默认 `10`，上限 `10` | 上限 `65,536` |
-| 单条消息字节数（`mq_msgsize`） | 默认 `8,192` B，上限 `8,192` B | 上限 `16 MiB`（`16,777,216` B） |
+| 单队列消息条数（`mq_maxmsg`） | `msg_max`，初始为 10 条 | 上限 65,536 条 |
+| 单条消息字节数（`mq_msgsize`） | `msgsize_max`，初始为 8,192 字节 | 上限 16,777,216 字节 |
 | 消息优先级（`msg_prio`） | `0` ～ `32,767`（`MQ_PRIO_MAX = 32768`） | 同左 |
 
-新建队列时（打开已有队列不重复计费），内核向**创建者的真实 UID 账户**收取与 Linux 64 位一致的字节配额（默认 `RLIMIT_MSGQUEUE = 819,200` 字节，超限返回 `-EMFILE`）：
+每个进程间通信（Inter-Process Communication，IPC）命名空间都在 `/proc/sys/fs/mqueue/` 下提供独立配置。管理员可将 `msg_max` 和 `msg_default` 设置为 1 至 65,536 条，将 `msgsize_max` 和 `msgsize_default` 设置为 128 至 16,777,216 字节。这里的 128 字节是配置文件允许的最小值。应用显式创建的队列仍可只容纳单字节消息。
+
+例如，管理员将 `msg_default` 设为 10，将 `msg_max` 降到 3。此时调用 `mq_open("/jobs", O_CREAT | O_RDWR, 0600, NULL)` 新建的队列最多容纳 3 条消息。即使调用者具有资源管理能力，省略属性时也取默认值和上限中的较小值。单条消息的容量同理。之后调高上限，已经建立的队列仍保持原有容量。
+
+新建队列时，内核按实际选定的容量向创建者的真实用户标识符（User Identifier，UID）账户计费。打开已有队列不重复计费。默认的 `RLIMIT_MSGQUEUE` 为 819,200 字节，超限时 `mq_open()` 返回错误 `EMFILE`。64 位系统的计费公式如下。
 
 $$\text{charge} = \text{maxmsg} \times (\text{msgsize} + 48) + \min(\text{maxmsg},\ 32768) \times 48$$
 
