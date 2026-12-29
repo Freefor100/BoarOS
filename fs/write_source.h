@@ -45,7 +45,22 @@ static inline bool memory_file_copy_ready(struct kernel_mm *mm, uint64_t user,
 #endif
 
 /* 两种实际写入来源共用最终页填入；data仅在当前片段pin存活时借用用户RAM。 */
+/* Only the no-fault pin path may sample input before write admission. */
+#if BOAROS_USER_SMP && !defined(BOAROS_ARCH_AARCH64)
+#define CACHE_WRITE_PREFILL 1
+struct kernel_cache_write_batch {
+    struct kernel_page_cache *cache;
+    void *entries[KERNEL_MM_USER_READ_BATCH];
+    unsigned count;
+};
+#else
+#define CACHE_WRITE_PREFILL 0
+#endif
+
 struct kernel_vfs_write_source {
+#if CACHE_WRITE_PREFILL
+    struct kernel_cache_write_batch *prefill;
+#endif
     const unsigned char *data;
     struct kernel_mm *mm;
     struct kernel_uaccess_iov_cursor user;
@@ -58,6 +73,16 @@ struct kernel_vfs_write_source {
     size_t cached_offset;
     const struct kernel_mm_long_pin *pinned;
 };
+
+#if CACHE_WRITE_PREFILL
+void kernel_page_cache_prefill(struct kernel_vfs_node *, uint64_t, size_t,
+    struct kernel_vfs_write_source *, struct kernel_cache_write_batch *);
+void kernel_page_cache_discard_prefill(struct kernel_cache_write_batch *);
+static inline void release_prefill(struct kernel_cache_write_batch *batch)
+{
+    if (batch->cache) kernel_page_cache_discard_prefill(batch);
+}
+#endif
 
 static inline size_t kernel_vfs_write_source_span(
     struct kernel_vfs_write_source *source, size_t limit)

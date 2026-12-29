@@ -6985,10 +6985,27 @@ int kernel_vfs_write_user_mode(struct kernel_vfs_file *file,struct kernel_mm *mm
         !mm || !iov || !result) return -KERNEL_EINVAL;
     *result=(struct kernel_vfs_user_write_result){.end_offset=offset};
     KERNEL_LOCK_SCOPE(operation);
+    struct kernel_vfs_write_source source={.mm=mm,.user={iov,iov_count,0,0},.direct=direct,.operation=&operation};
+#if CACHE_WRITE_PREFILL
+    /* A contended explicit range can prepare private pages before it queues.
+     * Permission checks, space reservation, EOF and visibility stay under
+     * the ordinary writer, including the partial and faulting paths. */
+    struct kernel_cache_write_batch batch __attribute__((cleanup(release_prefill)));
+    batch.cache = NULL;
+    struct kernel_vfs_node *node = file->private_data;
+    if (count >= 2 * BOAROS_PAGE_SIZE && !append && !direct && iov_count == 1 &&
+        !(offset & BOAROS_PAGE_MASK) && file->write_lease &&
+        (file->mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFREG &&
+        __atomic_load_n(&node->write_operation.lock.writer,__ATOMIC_ACQUIRE) &&
+        node->instance->ops->reserve_write && !node->instance->ops->copy_up &&
+        !node->memory && !kernel_vfs_mount_is_readonly(file->mount) &&
+        offset < node->max_size && count <= node->max_size-offset &&
+        (!limit || (offset < limit->maximum && count <= limit->maximum-offset)))
+        kernel_page_cache_prefill(node,offset,count,&source,&batch);
+#endif
     kernel_vfs_file_write_lock(file,&operation);
     if ((file->mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFREG) return -KERNEL_EINVAL;
     VFS_TEMPORARY_WRITER(writer,file);
-    struct kernel_vfs_write_source source={.mm=mm,.user={iov,iov_count,0,0},.direct=direct,.operation=&operation};
     int error=vfs_write_source_locked(file,offset,append?&offset:NULL,&source,count,limit,&result->written);
     result->end_offset=offset+result->written;
     result->access=source.access;
@@ -10224,6 +10241,12 @@ static void prepare_node(struct kernel_vfs_instance *instance, struct kernel_vfs
     node->namespace_lock.metadata.rank=KERNEL_RAW_RANK_DIRECTORY_PERMISSION;
     kernel_rwlock_init_zeroed(&node->io_lock, layered ? 15 : 30, (uintptr_t)node);
 #if BOAROS_MAX_CPUS > 1
+#if CACHE_WRITE_PREFILL && BOAROS_PAGE_SHIFT == 12
+    /* A large write takes several page-cache locks. Wake the head of the
+     * writer queue on an idle CPU while the current owner publishes. */
+    node->write_operation.lock.pipeline_writers =
+        (node->mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFREG && instance->ops->reserve_write;
+#endif
     node->namespace_lock.pipeline_writers =
         (node->mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR && instance->ops->owns_dentry_names;
     kernel_raw_lock_init(&node->cache_index_lock, KERNEL_RAW_RANK_CACHE_INDEX);

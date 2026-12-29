@@ -27,6 +27,11 @@
 #endif
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"VECTORS2 FAIL line=%d %s errno=%d\n",__LINE__,#x,errno);exit(1); } } while (0)
 static unsigned cases;
+static int wide_faults;
+/* Cross into the protected page by one byte in the common comparison.
+ * The separate stress run keeps the same prefix and a longer faulting tail. */
+static size_t fault_request(size_t readable,size_t full)
+{ return wide_faults ? full : readable+1; }
 static volatile sig_atomic_t pipes,limits;
 static void handler(int sig) { if (sig==SIGPIPE) pipes++;else limits++; }
 static void pass(const char *name) { printf("VECTORS2 CASE %s PASS\n",name);cases++; }
@@ -102,7 +107,7 @@ static void append_ready_source(void)
     for (size_t i = 0; i < sizeof(skew) / sizeof(skew[0]); i++)
         CHECK(write(fd, input + skew[i], page) == (ssize_t)page);
     CHECK(!mprotect(input + page, page, PROT_NONE));
-    CHECK(write(fd, input + page - 33, page) == 33);
+    CHECK(write(fd, input + page - 33, fault_request(33,page)) == 33);
     errno = 0;
     CHECK(write(fd, input + page, page) == -1 && errno == EFAULT);
     CHECK(!mprotect(input + page, page, PROT_READ));
@@ -220,6 +225,71 @@ static void concurrent_append(int fd)
     for(unsigned i=0;i<n;i++) CHECK(seen[actors[i].cpu]==16);
     pass("caller-cpus-atomic-append");
 }
+
+struct range_actor {
+    struct actor thread;
+    size_t page;
+    unsigned lane, lanes;
+};
+
+static void *range_worker(void *arg)
+{
+    struct range_actor *a=arg;
+    size_t length=16*a->page;
+    unsigned char *src=mmap(NULL,length+a->page,PROT_READ|PROT_WRITE,
+        MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(src!=MAP_FAILED);
+    memset(src,a->lane+1,length+a->page);
+    cpu_set_t set;CPU_ZERO(&set);CPU_SET(a->thread.cpu,&set);
+    CHECK(!pthread_setaffinity_np(pthread_self(),sizeof(set),&set));
+    /* A skewed input needs a seventeenth page. One writer can only supply
+     * the prefix. The other lanes extend the file past its unwritten tail. */
+    if (!a->lane) CHECK(!mprotect(src+length,a->page,PROT_NONE));
+    struct iovec data={src+31,length};
+    int wait=pthread_barrier_wait(a->thread.gate);
+    CHECK(!wait || wait==PTHREAD_BARRIER_SERIAL_THREAD);
+    CHECK(call(1,a->thread.fd,&data,1,a->lane*length,0)==(ssize_t)(length-(a->lane ? 0 : 31)));
+    if (!a->lane) CHECK(!mprotect(src+length,a->page,PROT_READ));
+    /* Every contender now writes the same initially absent range. Later
+     * writers must update the pages that won publication. */
+    wait=pthread_barrier_wait(a->thread.gate);
+    CHECK(!wait || wait==PTHREAD_BARRIER_SERIAL_THREAD);
+    CHECK(call(1,a->thread.fd,&data,1,a->lanes*length,RWF_DSYNC)==(ssize_t)length);
+    CHECK(!munmap(src,length+a->page));
+    return NULL;
+}
+
+static void concurrent_ranges(int fd)
+{
+    cpu_set_t set;CHECK(!sched_getaffinity(0,sizeof(set),&set));
+    size_t page=sysconf(_SC_PAGESIZE),length=16*page;
+    struct range_actor actors[4];pthread_t workers[4];pthread_barrier_t gate;
+    unsigned n=0;
+    for (int i=0;i<CPU_SETSIZE && n<4;i++) if (CPU_ISSET(i,&set)) {
+        actors[n]=(struct range_actor){{fd,i,&gate},page,n,0};
+        n++;
+    }
+    CHECK(n && !ftruncate(fd,0) && lseek(fd,0,SEEK_SET)==0);
+    CHECK(!pthread_barrier_init(&gate,NULL,n));
+    for (unsigned i=0;i<n;i++) {
+        actors[i].lanes=n;
+        CHECK(!pthread_create(&workers[i],NULL,range_worker,&actors[i]));
+    }
+    for (unsigned i=0;i<n;i++) CHECK(!pthread_join(workers[i],NULL));
+    CHECK(!pthread_barrier_destroy(&gate) && !fsync(fd) && lseek(fd,0,SEEK_CUR)==0);
+    CHECK(!posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED));
+    unsigned char *out=malloc(length);CHECK(out);
+    for (unsigned i=0;i<=n;i++) {
+        CHECK(pread(fd,out,length,i*length)==(ssize_t)length);
+        unsigned value=i<n ? i+1 : out[0];
+        CHECK(value && value<=n);
+        for (size_t j=0;j<length;j++) CHECK(out[j]==(!i && j>=length-31 ? 0 : value));
+    }
+    free(out);
+    CHECK(!ftruncate(fd,0));
+    pass("parallel-pwrite-fault-overlap");
+}
+
 static void local_user_copy(int fd)
 {
     size_t page=(size_t)sysconf(_SC_PAGESIZE),size=2*page;
@@ -236,7 +306,7 @@ static void local_user_copy(int fd)
     CHECK(pread(fd,output,size,0)==(ssize_t)size && !memcmp(input+skew,output,size));
     for (size_t i=0;i<size;i++) input[skew+i]++;
     CHECK(!mprotect(input+2*page,page,PROT_NONE));
-    CHECK(pwrite(fd,input+skew,size,0)==(ssize_t)(size-skew));
+    CHECK(pwrite(fd,input+skew,fault_request(size-skew,size),0)==(ssize_t)(size-skew));
     CHECK(!mprotect(input+2*page,page,PROT_READ|PROT_WRITE));
     CHECK(!fsync(fd) && pread(fd,output,size,0)==(ssize_t)size &&
         !memcmp(input+skew,output,size-skew));
@@ -248,7 +318,7 @@ static void local_user_copy(int fd)
     CHECK(pread(fd,output,batch,0)==(ssize_t)batch && !memcmp(input+skew,output,batch));
     for (size_t i=0;i<batch;i++) input[skew+i]++;
     CHECK(!mprotect(input+batch,page,PROT_NONE));
-    CHECK(pwrite(fd,input+skew,batch,0)==(ssize_t)(batch-skew));
+    CHECK(pwrite(fd,input+skew,fault_request(batch-skew,batch),0)==(ssize_t)(batch-skew));
     CHECK(!mprotect(input+batch,page,PROT_READ|PROT_WRITE));
     CHECK(pread(fd,output,batch,0)==(ssize_t)batch && !memcmp(input+skew,output,batch-skew));
     for (size_t i=batch-skew;i<batch;i++) CHECK(output[i]==(unsigned char)(input[skew+i]-1));
@@ -277,7 +347,7 @@ static void local_user_copy(int fd)
         unsigned char *dest = output + page - prefix;
         size_t from = 1 + (prefix % 7);
         memset(dest - 1, 0xa5, prefix + 1);
-        CHECK(pread(fd,dest,128,from) == (ssize_t)prefix);
+        CHECK(pread(fd,dest,fault_request(prefix,128),from) == (ssize_t)prefix);
         CHECK(dest[-1] == 0xa5 && !memcmp(dest,input+from,prefix));
     }
     /* Exercise every word boundary of a short copy in both directions. */
@@ -375,12 +445,15 @@ static void local_user_copy(int fd)
     CHECK(!ftruncate(fd,0));
     pass("local-copy-fault-prefix-cow-string");
 }
-int main(void)
+int main(int argc,char **argv)
 {
     setvbuf(stdout,NULL,_IONBF,0);
+    CHECK(argc==1 || (argc==2 && !strcmp(argv[1],"--wide-faults")));
+    wide_faults=argc==2;
     int fd=open("/vectors-v2.data",O_RDWR|O_CREAT|O_TRUNC,0600);CHECK(fd>=0);
     append_ready_source();
     local_user_copy(fd);positions(fd);options(fd);vectors_faults(fd);signals_and_seals(fd);concurrent_append(fd);
+    concurrent_ranges(fd);
     CHECK(!fsync(fd) && !close(fd) && !unlink("/vectors-v2.data"));
     printf("VECTORS2 PASS cases=%u\n",cases);return 0;
 }

@@ -14,6 +14,9 @@
 #include <kernel/errno.h>
 #include <kernel/page.h>
 #include <kernel/task.h>
+#if CACHE_WRITE_PREFILL
+#include <kernel/task_state.h>
+#endif
 #include <kernel/accounting.h>
 #include <kernel/time.h>
 #include <kernel/page_cache.h>
@@ -223,6 +226,9 @@ struct kernel_page_cache_record {
     uint32_t read_requests, reads_running;
     /* Atomic lifetime: final unwind returns without reacquiring metadata. */
     uint32_t request_borrows;
+#if CACHE_WRITE_PREFILL
+    unsigned prefill_batches;
+#endif
     uint64_t requests_queued, requests_completed, entry_borrows;
     uint64_t deferred_snapshots;
     uint64_t executions_queued, executions_completed;
@@ -5899,15 +5905,16 @@ static inline unsigned cached_user_batch(const struct kernel_vfs_write_source *s
     if (limit > available) limit = available;
     size_t pages = limit / BOAROS_PAGE_SIZE;
     unsigned maximum = KERNEL_MM_USER_READ_BATCH;
-#if !defined(__loongarch__) || BOAROS_MAX_CPUS > 1
+#if !BOAROS_USER_SMP && !defined(__loongarch__)
     maximum -= !!(*address & BOAROS_PAGE_MASK);
 #endif
     return pages > maximum ? maximum : (unsigned)pages;
 }
 
 #if BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1
+enum { WRITE_INPUT_PAGES = KERNEL_MM_USER_READ_BATCH + BOAROS_USER_SMP };
 struct cached_write_workspace {
-    struct kernel_mm_user_pin pins[KERNEL_MM_USER_READ_BATCH];
+    struct kernel_mm_user_pin pins[WRITE_INPUT_PAGES];
     union {
         struct kernel_page_cache_write_borrow writers[KERNEL_MM_USER_READ_BATCH];
         void *append[KERNEL_MM_USER_READ_BATCH];
@@ -5915,6 +5922,29 @@ struct cached_write_workspace {
 };
 _Static_assert(sizeof(struct cached_write_workspace) <= BOAROS_PAGE_SIZE,
     "write descriptors fit in the task I/O page");
+
+/* An unaligned input spans one more page than its full-page output.
+ * Keep the ordinary pin bound. If the extra page isn't ready, the original
+ * partial prefix and the fault-capable tail are still valid. */
+static inline unsigned pin_write_input(struct kernel_mm *mm, uint64_t first,
+    unsigned count, struct kernel_mm_user_pin *pins)
+{
+    unsigned limit = KERNEL_MM_USER_READ_BATCH;
+    if (count <= limit) return kernel_mm_try_pin_user_read_batch(mm, first, count, pins);
+    unsigned held = kernel_mm_try_pin_user_read_batch(mm, first, limit, pins);
+    if (held == limit)
+        held += kernel_mm_try_pin_user_read_batch(mm, first + limit * BOAROS_PAGE_SIZE, 1, pins + limit);
+    return held;
+}
+
+static inline void unpin_write_input(struct kernel_mm_user_pin *pins, unsigned count)
+{
+    if (count > KERNEL_MM_USER_READ_BATCH) {
+        kernel_mm_unpin_user_read_batch(pins + KERNEL_MM_USER_READ_BATCH, 1);
+        --count;
+    }
+    kernel_mm_unpin_user_read_batch(pins, count);
+}
 
 /* One offset applies to the entire contiguous source. Consecutive destination
  * pages borrow the shared boundary page once and still copy in file order. */
@@ -5962,8 +5992,73 @@ static __attribute__((noinline)) unsigned copy_cached_user_ready(
 }
 #endif
 
-/* Full pages need no old data. The write-operation owner keeps EOF fixed;
- * extending across a partial last page still requires resize preparation. */
+/* Only the real writer can insert these pages. An earlier writer or a
+ * concurrent reader may have populated the range during preparation. Stop
+ * at the first existing page and return every unused candidate. */
+static size_t publish_uncached_batch(struct kernel_page_cache *cache,
+    struct kernel_vfs_node *node, uint64_t offset, struct kernel_vfs_write_source *source,
+    size_t limit, struct file_write_reservation *ticket, void **entries, unsigned complete)
+{
+    uint64_t first = offset >> BOAROS_PAGE_SHIFT;
+    unsigned extra = !!((source->user.iov->base + source->user.offset) & BOAROS_PAGE_MASK);
+    unsigned published = 0;
+    if (complete) {
+        KERNEL_LOCK_SCOPE(io);
+        kernel_vfs_node_lock(node, &io, 1);
+        uint64_t eof = kernel_vfs_node_size(node);
+        if (offset == eof || (ticket->owner && !(eof & BOAROS_PAGE_MASK))) {
+            {
+                CACHE_SCOPE(guard, cache);
+                {
+                    CACHE_INDEX_SCOPE(index, node);
+#if BOAROS_MAX_CPUS > 1
+                    if (!node->cache_index_closed)
+#endif
+                    {
+                        struct kernel_page_cache_entry *last = node->cache_pages.last;
+                        struct kernel_page_cache_entry *next = last && last->page_index >= first ?
+                            index_at_or_after(node, first) : NULL;
+                        for (; published < complete; published++) {
+                            if (next && next->page_index == first + published) break;
+                            struct kernel_page_cache_entry *entry = entries[published];
+                            prepare_entry_publication(entry, KERNEL_PAGE_CACHE_STATUS_OK);
+                            if (cache_page_insert(&node->cache_pages, entry))
+                                __builtin_trap();
+                        }
+                    }
+                }
+                for (unsigned i = 0; i < published; i++)
+                    account_entry_publication(cache, entries[i],true);
+                if (published) {
+                    {
+                        CACHE_INDEX_SCOPE(index, node);
+                        for (unsigned i = 0; i < published; i++)
+                            dirty_mark_entry_indexed(entries[i],0,BOAROS_PAGE_SIZE,false,true);
+                    }
+                    dirty_charge(cache->record, node, published);
+                    dirty_notify_forced(cache->record);
+                }
+            }
+            if (published) {
+                size_t length = (size_t)published * BOAROS_PAGE_SIZE;
+                kernel_vfs_node_written(node, offset + length);
+                if (length == limit && ticket->owner && node->instance->ops->finish_full_reservation)
+                    node->instance->ops->finish_full_reservation(ticket);
+            }
+        }
+    }
+    for (unsigned i = published; i < complete; i++)
+        (void)abandon_entry(cache, entries[i], KERNEL_PAGE_CACHE_STATUS_OK);
+    size_t bytes = (size_t)published * BOAROS_PAGE_SIZE;
+    if (published) source->data = NULL;
+    source->user.offset += bytes;
+    source->chunks += published * (1 + extra);
+    return bytes;
+}
+
+/* A NULL ticket requests private preparation only. The caller does not
+ * hold the write operation in that case and cannot publish or advance the
+ * user cursor. A real ticket follows admission, even for an overwrite. */
 static __attribute__((noinline)) size_t copy_uncached_write_batch(
     struct kernel_page_cache *cache, struct kernel_vfs_node *node, uint64_t offset,
     struct kernel_vfs_write_source *source, size_t limit,
@@ -5972,11 +6067,24 @@ static __attribute__((noinline)) size_t copy_uncached_write_batch(
     uint64_t address;
     unsigned count = cached_user_batch(source, offset, limit, &address);
     if (count < 2) return 0;
-    size_t skew = address & BOAROS_PAGE_MASK;
-    unsigned extra = skew != 0;
+#if CACHE_WRITE_PREFILL
+    if (source->prefill && source->prefill->count && ticket) {
+        struct kernel_cache_write_batch *batch = source->prefill;
+        struct kernel_page_cache_entry *entry = batch->entries[0];
+        if (!source->user.offset && entry->node == node &&
+            entry->page_index == (offset >> BOAROS_PAGE_SHIFT) && count >= batch->count &&
+            !kernel_file_mapping_has_mappings(node) && !kernel_memory_control_active()) {
+            unsigned ready = batch->count;
+            batch->count = 0;
+            return publish_uncached_batch(cache,node,offset,source,limit,ticket,batch->entries,ready);
+        }
+    }
+#endif
 #if defined(BOAROS_ARCH_AARCH64) && ARCH_UACCESS_NATIVE && BOAROS_MAX_CPUS > 1
     void *entries[KERNEL_MM_USER_READ_BATCH];
 #else
+    size_t skew = address & BOAROS_PAGE_MASK;
+    unsigned extra = skew != 0;
     struct kernel_task_io_buffer scratch = {0};
     struct kernel_mm_user_pin pair_pins[3];
     void *pair_entries[2];
@@ -6034,74 +6142,73 @@ static __attribute__((noinline)) size_t copy_uncached_write_batch(
 #endif
     if (built && !complete) {
         unsigned request = built + extra;
-        if (request > KERNEL_MM_USER_READ_BATCH) request = KERNEL_MM_USER_READ_BATCH;
+        if (request > WRITE_INPUT_PAGES) request = WRITE_INPUT_PAGES;
         memset(pins, 0, request * sizeof(*pins));
-        unsigned pinned = kernel_mm_try_pin_user_read_batch(source->mm, address - skew, request, pins);
+        unsigned pinned = pin_write_input(source->mm, address - skew, request, pins);
         complete = pinned > extra ? pinned - extra : 0;
+#if CACHE_WRITE_PREFILL
+        if (!ticket && kernel_file_mapping_has_mappings(node)) complete = 0;
+#endif
         for (unsigned i = 0; i < complete; i++) {
             struct kernel_page_cache_entry *entry = entries[i];
             copy_cached_user_page(&copy, entry->data, pins + i, skew);
         }
-        kernel_mm_unpin_user_read_batch(pins, pinned);
+        unpin_write_input(pins, pinned);
     }
 #endif
-    unsigned published = 0;
-    if (complete) {
-        KERNEL_LOCK_SCOPE(io);
-        kernel_vfs_node_lock(node, &io, 1);
-        uint64_t eof = kernel_vfs_node_size(node);
-        if (offset == eof || (ticket->owner && !(eof & BOAROS_PAGE_MASK))) {
-            {
-                CACHE_SCOPE(guard, cache);
-                {
-                    CACHE_INDEX_SCOPE(index, node);
-#if BOAROS_MAX_CPUS > 1
-                    if (!node->cache_index_closed)
-#endif
-                    {
-                        struct kernel_page_cache_entry *last = node->cache_pages.last;
-                        struct kernel_page_cache_entry *next = last && last->page_index >= first ?
-                            index_at_or_after(node, first) : NULL;
-                        for (; published < complete; published++) {
-                            if (next && next->page_index == first + published) break;
-                            struct kernel_page_cache_entry *entry = entries[published];
-                            prepare_entry_publication(entry, KERNEL_PAGE_CACHE_STATUS_OK);
-                            if (cache_page_insert(&node->cache_pages, entry))
-                                __builtin_trap();
-                        }
-                    }
-                }
-                for (unsigned i = 0; i < published; i++)
-                    account_entry_publication(cache, entries[i],true);
-                if (published) {
-                    {
-                        CACHE_INDEX_SCOPE(index, node);
-                        for (unsigned i = 0; i < published; i++)
-                            dirty_mark_entry_indexed(entries[i],0,BOAROS_PAGE_SIZE,false,true);
-                    }
-                    dirty_charge(cache->record, node, published);
-                    dirty_notify_forced(cache->record);
-                }
-            }
-            if (published) {
-                size_t length = (size_t)published * BOAROS_PAGE_SIZE;
-                kernel_vfs_node_written(node, offset + length);
-                if (length == limit && ticket->owner && node->instance->ops->finish_full_reservation)
-                    node->instance->ops->finish_full_reservation(ticket);
-            }
-        }
-    }
-    for (unsigned i = published; i < built; i++)
+    size_t bytes = 0;
+    for (unsigned i = complete; i < built; i++)
         (void)abandon_entry(cache, entries[i], KERNEL_PAGE_CACHE_STATUS_OK);
+
+#if CACHE_WRITE_PREFILL
+    if (!ticket) {
+        source->prefill->count = complete;
+        for (unsigned i = 0; i < complete; i++) source->prefill->entries[i] = entries[i];
+    } else
+#endif
+    if (complete) bytes = publish_uncached_batch(cache,node,offset,source,limit,ticket,entries,complete);
 #if !defined(BOAROS_ARCH_AARCH64) || !ARCH_UACCESS_NATIVE || BOAROS_MAX_CPUS == 1
     if (scratch.allocator) kernel_task_io_buffer_release(&scratch);
 #endif
-    size_t bytes = (size_t)published * BOAROS_PAGE_SIZE;
-    if (published) source->data = NULL;
-    source->user.offset += bytes;
-    source->chunks += published * (1 + extra);
     return bytes;
 }
+
+#if CACHE_WRITE_PREFILL
+void kernel_page_cache_prefill(struct kernel_vfs_node *node, uint64_t offset, size_t size,
+    struct kernel_vfs_write_source *source, struct kernel_cache_write_batch *batch)
+{
+    struct kernel_page_cache *cache = node->instance->page_cache;
+    unsigned cpus = kernel_cpu_get_boot_count();
+    struct kernel_task *task = kernel_task_current();
+    if (cpus < 2 || !cache || (task && task->io_buffer) || kernel_memory_control_active() ||
+        kernel_file_mapping_has_mappings(node) || node_pressure(node,cache->record,0) ||
+        physical_page_available(cache->allocator) <= cache->record->low + KERNEL_MM_USER_READ_BATCH)
+        return;
+    {
+        CACHE_INDEX_SCOPE(index,node);
+        if (node->cache_index_closed || index_find(node,offset >> BOAROS_PAGE_SHIFT)) return;
+    }
+    /* Bound unpublished pages even if many writers queue on one inode.
+     * No user pin or scratch page survives the wait for the writer. */
+    if (__atomic_fetch_add(&cache->record->prefill_batches, 1, __ATOMIC_RELAXED) >= cpus) {
+        __atomic_fetch_sub(&cache->record->prefill_batches, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    batch->cache = cache;
+    batch->count = 0;
+    source->prefill = batch;
+    (void)copy_uncached_write_batch(cache,node,offset,source,size,NULL);
+}
+
+void kernel_page_cache_discard_prefill(struct kernel_cache_write_batch *batch)
+{
+    for (unsigned i = 0; i < batch->count; i++)
+        (void)abandon_entry(batch->cache, batch->entries[i], KERNEL_PAGE_CACHE_STATUS_OK);
+    if (!__atomic_fetch_sub(&batch->cache->record->prefill_batches, 1, __ATOMIC_RELAXED)) __builtin_trap();
+    batch->cache = NULL;
+    batch->count = 0;
+}
+#endif
 
 #if defined(__riscv) && BOAROS_MAX_CPUS == 1
 static size_t copy_resident_overwrite_pair(struct kernel_page_cache *cache,
@@ -6213,9 +6320,9 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
     unsigned pinned = 0;
     if (!native_copy) {
         memset(pins, 0, (count + extra) * sizeof(*pins));
-        pinned = kernel_mm_try_pin_user_read_batch(source->mm, address - skew, count + extra, pins);
+        pinned = pin_write_input(source->mm, address - skew, count + extra, pins);
         if (pinned <= extra) {
-            kernel_mm_unpin_user_read_batch(pins, pinned);
+            unpin_write_input(pins, pinned);
             kernel_task_io_buffer_release(&scratch);
             return 0;
         }
@@ -6225,9 +6332,9 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
     unsigned pinned = 0;
     if (!bounded_copy) {
         memset(pins, 0, (count + extra) * sizeof(*pins));
-        pinned = kernel_mm_try_pin_user_read_batch(source->mm, address - skew, count + extra, pins);
+        pinned = pin_write_input(source->mm, address - skew, count + extra, pins);
         if (pinned <= extra) {
-            kernel_mm_unpin_user_read_batch(pins, pinned);
+            unpin_write_input(pins, pinned);
             kernel_task_io_buffer_release(&scratch);
             return 0;
         }
@@ -6235,9 +6342,9 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
     }
 #elif (!defined(__riscv) && !defined(__loongarch__)) || BOAROS_MAX_CPUS > 1
     memset(pins, 0, (count + extra) * sizeof(*pins));
-    unsigned pinned = kernel_mm_try_pin_user_read_batch(source->mm, address - skew, count + extra, pins);
+    unsigned pinned = pin_write_input(source->mm, address - skew, count + extra, pins);
     if (pinned <= extra) {
-        kernel_mm_unpin_user_read_batch(pins, pinned);
+        unpin_write_input(pins, pinned);
         kernel_task_io_buffer_release(&scratch);
         return 0;
     }
@@ -6296,13 +6403,13 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
         complete = used ? copy_cached_user_ready(source, address, used, NULL, writers) : 0;
         if (used && !complete) {
             unsigned request = used + extra;
-            if (request > KERNEL_MM_USER_READ_BATCH) request = KERNEL_MM_USER_READ_BATCH;
+            if (request > WRITE_INPUT_PAGES) request = WRITE_INPUT_PAGES;
             memset(pins, 0, request * sizeof(*pins));
-            unsigned pinned = kernel_mm_try_pin_user_read_batch(source->mm, address - skew, request, pins);
+            unsigned pinned = pin_write_input(source->mm, address - skew, request, pins);
             complete = pinned > extra ? pinned - extra : 0;
             for (unsigned i = 0; i < complete; i++)
                 copy_cached_user_page(source, writers[i].entry->data, pins + i, skew);
-            kernel_mm_unpin_user_read_batch(pins, pinned);
+            unpin_write_input(pins, pinned);
         }
 #elif defined(BOAROS_ARCH_AARCH64) && BOAROS_MAX_CPUS > 1 && ARCH_UACCESS_NATIVE
         if (native_copy) {
@@ -6330,7 +6437,7 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
             complete = used;
             for (unsigned i = 0; i < complete; i++)
                 copy_cached_user_page(source, writers[i].entry->data, pins + i, skew);
-            kernel_mm_unpin_user_read_batch(pins, pinned);
+            unpin_write_input(pins, pinned);
         }
 #else
 #if defined(__loongarch__) && BOAROS_MAX_CPUS > 1
@@ -6349,7 +6456,7 @@ static __attribute__((noinline)) size_t copy_cached_overwrite_batch(
             complete = used;
             for (unsigned i = 0; i < complete; i++)
                 copy_cached_user_page(source, writers[i].entry->data, pins + i, skew);
-            kernel_mm_unpin_user_read_batch(pins, pinned);
+            unpin_write_input(pins, pinned);
         }
 #endif
         if (used) {
@@ -6925,6 +7032,12 @@ static __attribute__((noinline)) int copy_cached_source(struct kernel_page_cache
                 reuse_admission=false;
             }
             if (!reuse_admission) {
+#if CACHE_WRITE_PREFILL
+                if (source->prefill && source->prefill->count &&
+                    (physical_page_available(cache->allocator) <= cache->record->low ||
+                     node_pressure(node,cache->record,0)))
+                    kernel_page_cache_discard_prefill(source->prefill);
+#endif
                 int error=write_admission(cache,node,retry_space);
                 if (error) return error;
             }
@@ -8522,6 +8635,14 @@ retry_sync:
     }
     if (can_large && node->instance->ops->writeback_size &&
         (wide_phase || growth || node->instance->writeback_block_size == BOAROS_PAGE_SIZE)) {
+        /* Fresh extent writeback can submit two device requests before
+         * waiting. Use one reservation and metadata update when both fit. */
+        if (prefer_mapped_for_sync && growth && wide_phase &&
+            node->instance->ops->writeback_small_candidate &&
+            node->instance->ops->writeback_small_candidate(node) &&
+            large_capacity <= KERNEL_VFS_GROWTH_WRITEBACK_MAX / 2 &&
+            dirty >= 2 * large_capacity && last - first >= 2 * large_capacity - 1)
+            large_capacity *= 2;
         large = !writeback_workspace_init(cache, &work, large_capacity);
         if (large) capacity = large_capacity;
     }
