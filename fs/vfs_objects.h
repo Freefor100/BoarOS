@@ -467,7 +467,7 @@ struct kernel_vfs_backend {
         const char *name, struct kernel_vfs_node *target, bool directory, bool exclusive,
         struct kernel_page_cache_disposal *);
 #if BOAROS_USER_SMP
-    bool (*remove_batch)(struct vfs_unlink_item **,unsigned);
+    bool (*remove_batch)(struct vfs_unlink_item **,unsigned,struct kernel_lock_guard *);
 #endif
     void (*release_unlinked)(struct kernel_vfs_node *node);
     int (*read_directory)(struct kernel_vfs_file *, struct kernel_vfs_dir_batch *);

@@ -4217,11 +4217,24 @@ static void ext4_return_edit_buffers(struct jbd_trans *trans, struct jbd_create_
 struct ext4_unlink_target {
     uint32_t inode;
     bool allow_reclaim, reclaim, reuse_parent;
-    struct ext4_inode_ref *batch_parent;
     struct ext4_block_group_ref group;
 };
 
 static int ext4_free_unlinked_inode(struct ext4_inode_ref *child);
+
+static int ext4_unlink_release_group(struct ext4_fs *fs,struct ext4_unlink_target *target,int result)
+{
+    struct ext4_operation *operation = ext4_current_operation(fs);
+    if (operation->retiring_group) {
+        /* A truncate or revoke error can precede the inode bitmap edit. */
+        operation->retiring_group = NULL;
+        if (target->group.fs) {
+            result = ext4_result(result,ext4_fs_put_block_group_ref(&target->group));
+            target->group.fs = NULL;
+        }
+    }
+    return result;
+}
 
 /* The caller owns the victim inode. A single inline extent gives a fixed
  * journal footprint: directory block, up to two inode blocks, up to two
@@ -4256,6 +4269,19 @@ static int ext4_unlink_prepare_reclaim(struct ext4_inode_ref *child __unused,
     if (orphan) {
         target->reclaim = false;
         return EOK;
+    }
+
+    /* The previous retirement still owns this group's writer and its
+     * private accounting descriptor. Settle it before touching any other
+     * group, including a file whose data and inode groups differ. */
+    if (target->group.fs) {
+        if (type == EXT4_INODE_MODE_FILE && inode_group == data_group &&
+            target->group.index == inode_group) {
+            ext4_current_operation(fs)->retiring_inode = child->index;
+            return EOK;
+        }
+        result = ext4_unlink_release_group(fs,target,EOK);
+        if (result) return result;
     }
 
     uint32_t first = inode_group < data_group ? inode_group : data_group;
@@ -4308,10 +4334,9 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
     bool nojournal = !mp->fs.jbd_journal;
     bool reuse_dirent = parent_inode && (private_refs || nojournal);
     bool read_parent = caller_transaction && target->reuse_parent;
-    bool batched = caller_transaction && target->batch_parent;
     bool checked_leaf = false;
 #if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
-    checked_leaf = (read_parent || batched) && parent_inode <= (UINT32_MAX >> 3) &&
+    checked_leaf = read_parent && parent_inode <= (UINT32_MAX >> 3) &&
         mp->fs.bdev->lg_bsize <= 4096 && ext4_sb_feature_ro_com(&mp->fs.sb, EXT4_FRO_COM_METADATA_CSUM);
 #endif
     bool publishing = false;
@@ -4325,7 +4350,7 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         }
         r = caller_transaction ? EOK : ext4_trans_start(mp);
         if (r != EOK) goto PutRefs;
-        if (target && !batched) {
+        if (target) {
             uint32_t first = parent_inode < target->inode ? parent_inode : target->inode;
             uint32_t second = parent_inode < target->inode ? target->inode : parent_inode;
             r = ext4_operation_require_resource(&mp->fs, EXT4_RESOURCE_INODE, first);
@@ -4335,8 +4360,7 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         }
         /* Removing a non-directory changes the leaf and the parent's times,
          * but not its link count or layout. Both inode writers are held. */
-        if (batched) parent = *target->batch_parent;
-        else r = read_parent ? ext4_fs_get_inode_ref_read(&mp->fs, parent_inode, &parent) :
+        r = read_parent ? ext4_fs_get_inode_ref_read(&mp->fs, parent_inode, &parent) :
             caller_transaction ? ext4_fs_get_inode_ref_held(&mp->fs, parent_inode, &parent) :
                           ext4_fs_get_inode_ref(&mp->fs, parent_inode, &parent);
         if (r != EOK) goto Finish;
@@ -4406,13 +4430,7 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         r = ext4_unlink_prepare_reclaim(&child, target, allow_directory);
     }
 	if (r == EOK) {
-		if (batched) {
-			if (!target->reclaim || ext4_current_operation(&mp->fs)->retiring_inode != child.index) {
-				r = ENOTSUP;
-				goto Finish;
-			}
-			ext4_unlink_drop_link(mp,&child);
-		} else r = ext4_unlink_update_links(mp, &parent, &child, read_parent);
+		r = ext4_unlink_update_links(mp, &parent, &child, read_parent);
 		if (r) goto Finish;
 		if (allow_directory) {
 			ext4_inode_set_links_cnt(child.inode, 0);
@@ -4430,15 +4448,10 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
 	}
 
 Finish:
-    if (caller_transaction && ext4_current_operation(&mp->fs)->retiring_group) {
-        /* A truncate or revoke error can precede the inode bitmap edit. */
-        ext4_current_operation(&mp->fs)->retiring_group = NULL;
-        if (target->group.fs)
-            r = ext4_result(r, ext4_fs_put_block_group_ref(&target->group));
-    }
+    if (caller_transaction) r = ext4_unlink_release_group(&mp->fs,target,r);
     if (found.block.lb_id) r = ext4_result(r, ext4_dir_destroy_result(&parent, &found));
     if (child.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&child));
-    if (!batched && parent.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
+    if (parent.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
     if (r && publishing) ext4_latch_nojournal_error(&mp->fs, r);
     if (!caller_transaction) r = ext4_trans_finish(mp, r);
     if (r && publishing) ext4_latch_nojournal_error(&mp->fs, r);
@@ -4484,6 +4497,92 @@ static int ext4_free_unlinked_inode(struct ext4_inode_ref *child)
     return ext4_fs_free_inode(child);
 }
 
+/* Look up the entire set before changing a name. Readers of a repeated
+ * leaf then see the same accepted version, never a half-filled private
+ * image which would need to be copied and checksummed again. */
+static __attribute__((noinline)) int ext4_unlink_batch_names(struct ext4_inode_ref *parent,
+    const struct ext4_unlink_entry *entries,unsigned count)
+{
+    struct ext4_fs *fs = parent->fs;
+    if (fs->read_only) return EROFS;
+    if (fs->super_replay_required) return EUCLEAN;
+    if (!ext4_inode_get_links_cnt(parent->inode)) return ENOENT;
+    if (!ext4_inode_is_type(&fs->sb,parent->inode,EXT4_INODE_MODE_DIRECTORY)) return ENOTDIR;
+    int result = EOK;
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+    if (count <= EXT4_DIR_UNLINK_SET && parent->index <= (UINT32_MAX >> 3) &&
+        fs->bdev->lg_bsize <= 4096 && ext4_sb_feature_ro_com(&fs->sb,EXT4_FRO_COM_METADATA_CSUM)) {
+        struct ext4_dir_search_result found[EXT4_DIR_UNLINK_SET], *order[EXT4_DIR_UNLINK_SET];
+        unsigned held = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            struct ext4_dir_search_result *item = &found[i];
+            const char *name = entries[i].name;
+            result = ext4_dir_find_entry(item,parent,name,strlen(name),false);
+            /* The index path can fail to release after finding a leaf. */
+            if (item->block.lb_id) ++held;
+            if (result) break;
+            if (ext4_dir_en_get_inode(item->dentry) != entries[i].inode) {
+                result = EUCLEAN;
+                break;
+            }
+            unsigned j = i;
+            while (j && (order[j-1]->block.lb_id > item->block.lb_id ||
+                (order[j-1]->block.lb_id == item->block.lb_id &&
+                 (uintptr_t)order[j-1]->dentry > (uintptr_t)item->dentry))) {
+                order[j] = order[j-1];
+                --j;
+            }
+            order[j] = item;
+        }
+        for (unsigned i = 0; !result && i < count;) {
+            unsigned end = i+1;
+            while (end < count && order[end]->block.lb_id == order[i]->block.lb_id) ++end;
+            result = end == i+1 ? ext4_dir_remove_checked(parent,order[i]) :
+                ext4_dir_remove_checked_set(parent,order+i,end-i);
+            i = end;
+        }
+        while (held) result = ext4_result(result,ext4_dir_destroy_result(parent,&found[--held]));
+        return result;
+    }
+#endif
+    for (unsigned i = 0; !result && i < count; ++i) {
+        struct ext4_dir_search_result item;
+        const char *name = entries[i].name;
+        result = ext4_dir_find_entry(&item,parent,name,strlen(name),true);
+        if (!result) result = ext4_dir_en_get_inode(item.dentry) != entries[i].inode ?
+            EUCLEAN : ext4_dir_remove_found(parent,&item);
+        result = ext4_result(result,ext4_dir_destroy_result(parent,&item));
+    }
+    return result;
+}
+
+static int ext4_unlink_batch_reclaim(struct ext4_mountpoint *mp,uint32_t inode,
+                                     struct ext4_unlink_target *target)
+{
+    struct ext4_fs *fs = &mp->fs;
+    struct ext4_inode_ref child;
+    int result = ext4_fs_get_inode_ref_held(fs,inode,&child);
+    if (result) return result;
+    target->reclaim = false;
+    result = ext4_unlink_prepare_reclaim(&child,target,false);
+    if (!result && (!target->reclaim || ext4_current_operation(fs)->retiring_inode != inode))
+        result = ENOTSUP;
+    if (!result) {
+        ext4_unlink_drop_link(mp,&child);
+        result = ext4_free_unlinked_inode(&child);
+    }
+    /* Without a stable table address the next inode lookup can read the
+     * descriptor itself. Finish its checksum before such a lookup. */
+    if (target->group.fs) {
+        uint32_t group = target->group.index;
+        uint64_t table = fs->inode_table_starts && group < fs->inode_table_groups ?
+            __atomic_load_n(&fs->inode_table_starts[group],__ATOMIC_ACQUIRE) : 0;
+        if (!table || table == UINT64_MAX)
+            result = ext4_unlink_release_group(fs,target,result);
+    }
+    return ext4_result(result,ext4_fs_put_inode_ref(&child));
+}
+
 /* Input is sorted by inode. Acquire all inode writers before the first
  * allocation group. A failed batch has no published prefix: the callers
  * can retry individually and obtain their own errors. */
@@ -4502,7 +4601,7 @@ int ext4_unlink_batch(const char *mount, uint32_t parent, const struct ext4_unli
     bool claimed = false;
     for (unsigned i = 0; !result && i < count; i++) {
         uint32_t inode = entries[i].inode;
-        if (inode == parent || !inode || (i && entries[i-1].inode >= inode)) {
+        if (inode == parent || !inode || !entries[i].name || (i && entries[i-1].inode >= inode)) {
             result = EINVAL;
             break;
         }
@@ -4519,11 +4618,11 @@ int ext4_unlink_batch(const char *mount, uint32_t parent, const struct ext4_unli
     jbd_take_create_buffers(trans, &batch, JBD_RECLAIM_PRIVATE_BLOCKS);
     struct ext4_inode_ref directory = {0};
     if (!result) result = ext4_fs_get_inode_ref_held(fs,parent,&directory);
-    for (unsigned i = 0; !result && i < count; i++) {
-        struct ext4_unlink_target target = {.inode=entries[i].inode,.allow_reclaim=true,
-            .batch_parent=&directory};
-        result = ext4_unlink_dentry_core(mp,parent,entries[i].name,NULL,NULL,false,&target);
-    }
+    if (!result) result = ext4_unlink_batch_names(&directory,entries,count);
+    struct ext4_unlink_target target = {.allow_reclaim=true};
+    for (unsigned i = 0; !result && i < count; i++)
+        result = ext4_unlink_batch_reclaim(mp,entries[i].inode,&target);
+    result = ext4_unlink_release_group(fs,&target,result);
     if (!result) result = ext4_touch_entry_parent(mp,&directory,false);
     if (directory.block.data) result = ext4_result(result,ext4_fs_put_inode_ref(&directory));
     ext4_return_edit_buffers(trans, &batch);

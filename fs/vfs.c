@@ -606,21 +606,16 @@ void kernel_vfs_creation_identity(uint32_t parent_mode,uint32_t parent_gid,
                  !kernel_credentials_capable(cred,KERNEL_CAP_FSETID)) *mode &= ~02000U;
     }
 }
-static int directory_mutation_allowed(struct kernel_vfs_path *parent,struct kernel_vfs_path *target)
+static int directory_target_allowed(struct kernel_vfs_path *parent,struct kernel_vfs_path *target)
 {
     struct kernel_vfs_node *dir=parent->file.private_data;
-    /* A backend permission callback can own metadata shared by several mount
-     * views. Its current state, rather than this node's cache, decides access.
-     * The operation already holds namespace/target qualifications; acquiring
-     * the parent I/O lock here would reverse the inode lock order. */
-    int result=node_dac_permission(dir,kernel_credentials_current(),3U);
-    if (result || !target) return result;
     const struct kernel_credentials *cred=kernel_credentials_current();
     struct kernel_vfs_node *node=target->file.private_data;
     if (node->swap_active || (kernel_vfs_node_attributes(dir)&KERNEL_VFS_INODE_APPEND) ||
         (kernel_vfs_node_attributes(node)&KERNEL_VFS_INODE_PROTECTED)) return -KERNEL_EPERM;
     uint32_t parent_mode=dir->mode,parent_uid=dir->uid,target_uid=node->uid;
     struct kernel_vfs_stat stat;
+    int result;
     if(dir->instance->ops->permission){
         result=dir->instance->ops->stat(&parent->file,&stat);if(result)return result;
         parent_mode=stat.mode;parent_uid=stat.uid;
@@ -632,6 +627,14 @@ static int directory_mutation_allowed(struct kernel_vfs_path *parent,struct kern
     if ((parent_mode & 01000U) && cred->fsuid!=parent_uid && cred->fsuid!=target_uid &&
         !kernel_credentials_capable(cred,KERNEL_CAP_FOWNER)) return -KERNEL_EPERM;
     return 0;
+}
+static int directory_mutation_allowed(struct kernel_vfs_path *parent,struct kernel_vfs_path *target)
+{
+    /* Parent permissions are protected by the namespace writer. Taking
+     * the parent I/O lock under the target lock would reverse inode order. */
+    int result=node_dac_permission(parent->file.private_data,kernel_credentials_current(),3U);
+    if (result || !target) return result;
+    return directory_target_allowed(parent,target);
 }
 int kernel_vfs_exec_metadata(struct kernel_vfs_file *file,struct kernel_vfs_exec_metadata *out, int read_filecap)
 {
@@ -7835,18 +7838,27 @@ static int rename_parent(struct kernel_vfs_path *, struct kernel_vfs_path *,
 
 /* Parent and inode writers stabilize the name and its embedded open file.
  * The backend must still account for internal inode owners. */
-static bool unlink_exclusive_name(struct kernel_vfs_path *path, struct kernel_vfs_node *node)
+static bool unlink_exclusive_name_locked(struct kernel_vfs_path *path)
 {
-    if (!kernel_lock_held(&node->io_lock, 1) ||
-        __atomic_load_n(&node->open_files, __ATOMIC_ACQUIRE) != 1 ||
-        node->exec_users || node->write_openers ||
-        __atomic_load_n(&node->instance->notify_ops, __ATOMIC_ACQUIRE) ||
-        fanotify_ops(node->instance)) return false;
     struct kernel_vfs_dentry *entry = path->dentry;
-    KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
     return __atomic_load_n(&path->references, __ATOMIC_ACQUIRE) == 1 &&
         __atomic_load_n(&entry->references, __ATOMIC_ACQUIRE) == 1U + entry->cached &&
         !entry->mountpoints;
+}
+
+static bool unlink_sole_opener(struct kernel_vfs_node *node)
+{
+    return __atomic_load_n(&node->open_files, __ATOMIC_ACQUIRE)==1 &&
+        !node->exec_users && !node->write_openers;
+}
+
+static bool unlink_exclusive_name(struct kernel_vfs_path *path, struct kernel_vfs_node *node)
+{
+    if (!kernel_lock_held(&node->io_lock, 1) || !unlink_sole_opener(node) ||
+        __atomic_load_n(&node->instance->notify_ops, __ATOMIC_ACQUIRE) ||
+        fanotify_ops(node->instance)) return false;
+    KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
+    return unlink_exclusive_name_locked(path);
 }
 
 #if BOAROS_USER_SMP
@@ -7884,7 +7896,7 @@ static __attribute__((noinline)) bool unlink_waiting_names(
     struct kernel_vfs_instance *instance=dir->instance;
     if (dir->unlinked || kernel_vfs_mount_is_readonly(parent->file.mount) ||
         __atomic_load_n(&instance->notify_ops,__ATOMIC_ACQUIRE) || fanotify_ops(instance) ||
-        inode_permission(dir,KERNEL_VFS_MAY_EXEC,1,false)) return false;
+        inode_permission(dir,KERNEL_VFS_MAY_EXEC|KERNEL_VFS_MAY_WRITE,1,false)) return false;
     struct vfs_unlink_item *batch[VFS_UNLINK_BATCH];
     unsigned count=0, locked=0;
     bool done=false;
@@ -7920,10 +7932,17 @@ static __attribute__((noinline)) bool unlink_waiting_names(
         if ((i && kernel_vfs_file_inode(&batch[i-1]->leaf->file)==node->inode) ||
             !kernel_rwlock_try_write(&node->io_lock,item->inode)) goto out;
         locked++;
-        if (directory_mutation_allowed(parent,item->leaf) ||
-            !unlink_exclusive_name(item->leaf,node)) goto out;
+        if (!unlink_sole_opener(node) || directory_target_allowed(parent,item->leaf)) goto out;
     }
-    if (!instance->ops->remove_batch(batch,count)) goto out;
+    /* All targets now have an I/O writer. Check the remaining path
+     * references in one snapshot after the last lock acquisition. */
+    if (__atomic_load_n(&instance->notify_ops,__ATOMIC_ACQUIRE) || fanotify_ops(instance)) goto out;
+    {
+        KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+        for (unsigned i=0;i<count;i++)
+            if (!unlink_exclusive_name_locked(batch[i]->leaf)) goto out;
+    }
+    if (!instance->ops->remove_batch(batch,count,writer)) goto out;
     {
         KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
         for (unsigned i=0;i<count;i++)

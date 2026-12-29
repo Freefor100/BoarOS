@@ -891,6 +891,71 @@ int ext4_dir_remove_checked(struct ext4_inode_ref *parent, struct ext4_dir_searc
 	return result;
 }
 
+static inline void add_header_range(struct jbd_patch_range *ranges, unsigned *count,
+                                    uint32_t header)
+{
+	uint32_t start = header & ~31U;
+	uint32_t end = (header + 8U + 31U) & ~31U;
+	if (*count) {
+		struct jbd_patch_range *last = &ranges[*count-1];
+		if (start <= last->offset + last->length) {
+			last->length = end - last->offset;
+			return;
+		}
+	}
+	ranges[(*count)++] = (struct jbd_patch_range){start,end-start};
+}
+
+/* All offsets refer to one checked, unmodified directory block. Process
+ * consecutive victims from right to left: if b and c follow a, c first
+ * enlarges b, then a absorbs their combined record length. */
+int ext4_dir_remove_checked_set(struct ext4_inode_ref *parent,
+                               struct ext4_dir_search_result **items, unsigned count)
+{
+	if (!count || count > EXT4_DIR_UNLINK_SET) return EINVAL;
+	struct ext4_block *block = &items[0]->block;
+	const uint8_t *base = block->data;
+	uint32_t size = parent->fs->bdev->lg_bsize;
+	uint32_t layout = __atomic_load_n(&block->payload->directory_layout, __ATOMIC_ACQUIRE);
+	struct jbd_patch_range ranges[2 * EXT4_DIR_UNLINK_SET];
+	unsigned n = 0;
+	for (unsigned i = 0; i < count; ++i) {
+		struct ext4_dir_search_result *item = items[i];
+		if (item->block.payload != block->payload) return EAGAIN;
+		if (item->previous)
+			add_header_range(ranges,&n,(uint8_t *)item->previous - base);
+		add_header_range(ranges,&n,(uint8_t *)item->dentry - base);
+	}
+	int result = ext4_operation_record_inode(parent->fs,parent->index,true);
+	if (result) return result;
+	result = jbd_trans_prepare_checked_ranges(ext4_current_trans(parent->fs),
+		block,ranges,n,size-32U);
+	if (result) return result;
+	for (unsigned i = count; i; --i) {
+		struct ext4_dir_search_result *item = items[i-1];
+		item->dentry = (void *)(block->data + ((uint8_t *)item->dentry - base));
+		if (item->previous)
+			item->previous = (void *)(block->data + ((uint8_t *)item->previous - base));
+		clear_directory_record(item);
+	}
+	/* Adjacent headers may change the same journal unit several times.
+	 * Feed the final bytes of each disjoint unit to the checksum once. */
+	uint32_t sum = to_le32(EXT4_DIRENT_TAIL(base,size)->checksum);
+	for (unsigned i = 0; i < n; ++i)
+		sum = patch_leaf_checksum(sum,base,block,size,ranges[i].offset,ranges[i].length);
+	EXT4_DIRENT_TAIL(block->data,size)->checksum = to_le32(sum);
+	uint64_t key = ext4_fs_tree_check_key(parent,EXT4_TREE_DIRECTORY_LEAF);
+	for (unsigned i = 0; !result && i < n; ++i)
+		result = ext4_trans_set_tree_dirty_range(block,ranges[i].offset,ranges[i].length,key);
+	if (!result && ranges[n-1].offset + ranges[n-1].length < size)
+		result = ext4_trans_set_tree_dirty_range(block,size-32U,32U,key);
+	if (!result && (layout & DIRECTORY_LAYOUT_MASK) ==
+		(size | (directory_name_mask(&parent->fs->sb) == UINT8_MAX)))
+		__atomic_store_n(&block->payload->directory_layout,
+			layout & (DIRECTORY_LAYOUT_MASK | DIRECTORY_LAYOUT_CHECKED), __ATOMIC_RELAXED);
+	return result;
+}
+
 int ext4_dir_insert_checked_leaf(struct ext4_inode_ref *parent, ext4_fsblk_t lba,
 	struct ext4_inode_ref *child, const char *name, uint32_t name_len, struct jbd_trans *trans)
 {

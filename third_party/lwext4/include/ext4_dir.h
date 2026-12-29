@@ -294,6 +294,10 @@ int ext4_dir_remove_found(struct ext4_inode_ref *parent,
 #if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
 /* Upgrade a checked read loan held under the parent writer. */
 int ext4_dir_remove_checked(struct ext4_inode_ref *, struct ext4_dir_search_result *);
+/* Each result owns a read loan. The parent writer spans lookup and edit. */
+enum { EXT4_DIR_UNLINK_SET = 8 };
+int ext4_dir_remove_checked_set(struct ext4_inode_ref *, struct ext4_dir_search_result **,
+                               unsigned count);
 #endif
 
 /**@brief Try to insert entry to concrete data block.

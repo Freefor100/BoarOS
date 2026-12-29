@@ -292,7 +292,7 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	struct ext4_block_group_ref *held = op ? op->retiring_group : NULL;
 	if (held && held->fs == fs && held->index == block_group) {
 		bg_ref = *held;
-		op->retiring_group = NULL;
+		held->fs = NULL;
 	} else {
 		rc = ext4_fs_get_block_group_ref_accounting(fs, block_group, &bg_ref);
 		if (rc != EOK)
@@ -372,10 +372,13 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 
 	bg_ref.dirty = true;
 
-	/* Put back the modified block group */
-	rc = ext4_fs_put_block_group_ref(&bg_ref);
-	if (rc != EOK)
-		return rc;
+	/* A qualified final unlink can reuse the loan until batch completion. */
+	if (held && held->index == block_group) *held = bg_ref;
+	else {
+		rc = ext4_fs_put_block_group_ref(&bg_ref);
+		if (rc != EOK)
+			return rc;
+	}
 
 	/* Update superblock free inodes count */
     ext4_fs_account_inodes(fs, 1);

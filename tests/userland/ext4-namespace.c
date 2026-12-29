@@ -242,6 +242,27 @@ static void concurrent_removal(void)
     pid_t children[writers];
     char path[48], release[writers]={0};
     CHECK(!mkdir("retire",0700) && !chdir("retire") && !pipe(gate));
+    /* The same credentials may remove an owned file but not the next
+     * caller's root-owned target in this sticky directory. */
+    CHECK(!chmod(".",01777));
+    for (int i=0;i<writers;i++) {
+        snprintf(path,sizeof(path),"protected-%d",i);
+        CHECK(!close(create(path,'R')));
+    }
+    pid_t owner=fork();
+    CHECK(owner>=0);
+    if (owner) {
+        int state;
+        CHECK(!close(gate[0]) && !close(gate[1]));
+        CHECK(waitpid(owner,&state,0)==owner && WIFEXITED(state) && !WEXITSTATUS(state));
+        for (int i=0;i<writers;i++) {
+            snprintf(path,sizeof(path),"protected-%d",i);
+            CHECK(!unlink(path));
+        }
+        CHECK(!chdir("..") && !rmdir("retire"));
+        return;
+    }
+    CHECK(!setuid(1001));
     held=create("held",'H');
     CHECK(!close(create("linked",'L')) && !link("linked","alias"));
     for (int j=0;j<names;j++) {
@@ -262,6 +283,10 @@ static void concurrent_removal(void)
         for (int j=0;j<names;j++) {
             snprintf(path,sizeof(path),"private-%d-%d",i,j);
             CHECK(!unlink(path));
+            if (j==2 || j==8) {
+                snprintf(path,sizeof(path),"protected-%d",i);
+                FAIL(EPERM,unlink(path));
+            }
             if (j==4 && i<2) CHECK(!unlink(i ? "held" : "linked"));
             snprintf(path,sizeof(path),"common-%d",j);
             if (!unlink(path)) ++removed;
@@ -281,7 +306,8 @@ static void concurrent_removal(void)
     char c;
     struct stat st;
     CHECK(!fstat(held,&st) && !st.st_nlink && pread(held,&c,1,0)==1 && c=='H');
-    CHECK(!close(held) && !unlink("alias") && !chdir("..") && !rmdir("retire"));
+    CHECK(!close(held) && !unlink("alias"));
+    _exit(0);
 }
 
 int main(void)

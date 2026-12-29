@@ -3715,24 +3715,29 @@ static int ext4_backend_remove_resolved(struct kernel_vfs_mount *mount,
 #if BOAROS_USER_SMP
 struct unlink_set {
     unsigned count;
+    struct kernel_lock_guard *writer;
     struct lwext4_node *nodes[VFS_UNLINK_BATCH];
 };
 
 static void retire_unlink_set(void *context)
 {
     struct unlink_set *set=context;
+    /* Acceptance has released the journal state lock. The caller owns
+     * the directory; the other names occupy the first count-1 waiters. */
+    kernel_rwlock_prepare_successor(set->writer,set->count-1);
     for (unsigned i=0;i<set->count;i++) retire_resolved_inode(&set->nodes[i]->node);
 }
 
 /* The directory writer only borrows clean, exclusively held names. Dirty
  * files must account cancelled writes to the original calling task. */
-static bool ext4_backend_remove_batch(struct vfs_unlink_item **items,unsigned count)
+static bool ext4_backend_remove_batch(struct vfs_unlink_item **items,unsigned count,
+    struct kernel_lock_guard *writer)
 {
     struct kernel_vfs_path *parent=items[0]->parent;
     struct lwext4_mount_adapter *adapter=parent->file.mount->private_data;
     if (mount_error(adapter)) return false;
     struct ext4_unlink_entry entries[VFS_UNLINK_BATCH];
-    struct unlink_set set={.count=count};
+    struct unlink_set set={.count=count,.writer=writer};
     unsigned claimed=0;
     int result=ENOTSUP;
     for (unsigned i=0;i<count;i++) {

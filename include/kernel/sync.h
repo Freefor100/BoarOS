@@ -145,6 +145,9 @@ void kernel_rwlock_write(struct kernel_rwlock *lock, struct kernel_lock_guard *g
 struct kernel_lock_offer { bool queued, completed; };
 void kernel_rwlock_write_offer(struct kernel_rwlock *,struct kernel_lock_guard *,struct kernel_lock_offer *);
 unsigned kernel_rwlock_peek_offers(struct kernel_lock_guard *,struct kernel_lock_offer **,unsigned);
+/* When the prefix is committed, overlap the next writer's dispatch with
+ * the remaining cleanup. Neither a grant nor removal from the FIFO. */
+void kernel_rwlock_prepare_successor(struct kernel_lock_guard *,unsigned);
 void kernel_rwlock_complete_offers(struct kernel_lock_guard *,struct kernel_lock_offer **,unsigned);
 #endif
 void kernel_lock_release(struct kernel_lock_guard *guard);

@@ -401,10 +401,18 @@ unsigned kernel_rwlock_peek_offers(struct kernel_lock_guard *guard,
     struct kernel_lock_waiter *w=lock->pending_head;
     for (;w && n<limit && w->offer;w=w->next)
         offers[n++]=w->offer;
-    /* Offered operations may finish without ever owning the lock. Give
-     * the first writer beyond this batch a head start instead. */
-    if (n) prepare_next_writer(w);
     return n;
+}
+
+void kernel_rwlock_prepare_successor(struct kernel_lock_guard *guard,unsigned count)
+{
+    struct kernel_rwlock *lock=guard->lock;
+    KERNEL_RAW_SCOPE(metadata,lock_metadata(lock));
+    /* The borrowed prefix is stable until complete_offers(). The next
+     * writer can have arrived while the holder was preparing the edit. */
+    struct kernel_lock_waiter *w=lock->pending_head;
+    while (count--) w=w->next;
+    prepare_next_writer(w);
 }
 
 void kernel_rwlock_complete_offers(struct kernel_lock_guard *guard,

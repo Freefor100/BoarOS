@@ -3,6 +3,7 @@
 #include "block_fault.h"
 #include "lwext4_operation.h"
 #include <ext4.h>
+#include <ext4_dir.h>
 #include <ext4_fs.h>
 #include <ext4_extent.h>
 #include <ext4_inode.h>
@@ -44,11 +45,28 @@ int __wrap_ext4_fs_get_inode_dblk_write_range(struct ext4_inode_ref *ref,ext4_lb
     range_queries++;
     return __real_ext4_fs_get_inode_dblk_write_range(ref,logical,count,overwritten,range);
 }
+#endif
+#ifdef TEST_UNLINK_WORK_COUNTERS
+static uint32_t watched_leaf_bytes, leaf_crc_calls;
+static _Thread_local uint32_t retired_descriptors;
+int __real_ext4_fs_put_block_group_ref(struct ext4_block_group_ref *);
+int __wrap_ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref)
+{
+    if (ref->dirty) ++retired_descriptors;
+    return __real_ext4_fs_put_block_group_ref(ref);
+}
+#endif
+#if defined(TEST_RANGE_WORK_COUNTERS) || defined(TEST_UNLINK_WORK_COUNTERS)
 uint32_t __real_ext4_crc32c(uint32_t crc, const void *data, uint32_t bytes);
 uint32_t __wrap_ext4_crc32c(uint32_t crc, const void *data, uint32_t bytes)
 {
+#ifdef TEST_RANGE_WORK_COUNTERS
     if (bytes == watched_bitmap_bytes) bitmap_crc_calls++;
     if (watched_extent_bytes && bytes == watched_extent_bytes) extent_crc_calls++;
+#endif
+#ifdef TEST_UNLINK_WORK_COUNTERS
+    if (watched_leaf_bytes && bytes == watched_leaf_bytes) leaf_crc_calls++;
+#endif
     return __real_ext4_crc32c(crc,data,bytes);
 }
 #endif
@@ -2411,6 +2429,59 @@ static void batch_retired(void *context)
     ++*(unsigned *)context;
 }
 
+/* Hold the original leaf through publication. Check the old reader's
+ * view, the new names and an independently recomputed full checksum. */
+static void check_unlink_leaf(struct ext4_fs *fs)
+{
+    CHECK(ext4_dir_mk("/leaf")==EOK);
+    ext4_dir dir;
+    CHECK(ext4_dir_open(&dir,"/leaf")==EOK);
+    uint32_t parent=dir.f.inode;
+    CHECK(ext4_dir_close(&dir)==EOK);
+    char paths[7][120];
+    struct ext4_unlink_entry names[7];
+    for (unsigned i=0; i<7; i++) {
+        snprintf(paths[i],sizeof(paths[i]),"/leaf/%090u",i);
+        ext4_file file;
+        CHECK(ext4_fopen(&file,paths[i],"w+")==EOK);
+        names[i]=(struct ext4_unlink_entry){paths[i]+6,file.inode};
+        CHECK(!i || names[i-1].inode<file.inode);
+        CHECK(ext4_fclose(&file)==EOK);
+    }
+    CHECK(ext4_journal_group_drain("/")==EOK);
+    struct ext4_inode_ref ref;
+    struct ext4_dir_search_result old, current;
+    CHECK(ext4_fs_get_inode_ref_read(fs,parent,&ref)==EOK);
+    CHECK(ext4_dir_find_entry(&old,&ref,names[0].name,90,false)==EOK);
+    CHECK(ext4_dir_csum_verify(&ref,(void *)old.block.data));
+    struct ext4_unlink_entry selected[]={names[0],names[1],names[3],names[5]};
+    unsigned retired=0;
+#ifdef TEST_UNLINK_WORK_COUNTERS
+    watched_leaf_bytes=fs->bdev->lg_bsize-sizeof(struct ext4_dir_entry_tail);
+    leaf_crc_calls=0;
+#endif
+    CHECK(ext4_unlink_batch("/",parent,selected,4,batch_retired,&retired)==EOK && retired==1);
+#ifdef TEST_UNLINK_WORK_COUNTERS
+    watched_leaf_bytes=0;
+    CHECK(!leaf_crc_calls);
+#endif
+    CHECK(ext4_dir_en_get_inode(old.dentry)==names[0].inode);
+    CHECK(ext4_dir_csum_verify(&ref,(void *)old.block.data));
+    for (unsigned i=0; i<7; i++) {
+        bool gone=!i || (i&1U);
+        int result=ext4_dir_find_entry(&current,&ref,names[i].name,90,false);
+        CHECK(result==(gone ? ENOENT : EOK));
+        if (gone) continue;
+        CHECK(current.block.lb_id==old.block.lb_id && current.block.payload!=old.block.payload);
+        CHECK(ext4_dir_en_get_inode(current.dentry)==names[i].inode);
+        CHECK(ext4_dir_csum_verify(&ref,(void *)current.block.data));
+        CHECK(ext4_dir_destroy_result(&ref,&current)==EOK);
+    }
+    CHECK(ext4_dir_destroy_result(&ref,&old)==EOK && ext4_fs_put_inode_ref(&ref)==EOK);
+    CHECK(ext4_journal_group_drain("/")==EOK);
+    puts("PASS unlink leaf: adjacent and sparse records, retained reader and checksum");
+}
+
 static void group_unlink_batch(struct ext4_fs *fs, unsigned cut)
 {
     static const struct ext4_lock locks={
@@ -2419,6 +2490,7 @@ static void group_unlink_batch(struct ext4_fs *fs, unsigned cut)
     CHECK(ext4_mount_setup_locks("/",&locks)==EOK);
     struct ext4_journal_runtime runtime={.now_ns=group_clock};
     CHECK(ext4_journal_group_enable("/", &runtime, 4*1024*1024)==EOK);
+    if (cut==2) check_unlink_leaf(fs);
     struct jbd_journal *journal=fs->jbd_journal;
     const uint32_t root=EXT4_INODE_ROOT_INDEX;
     struct ext4_unlink_entry entries[UNLINK_FILES];
@@ -2435,7 +2507,14 @@ static void group_unlink_batch(struct ext4_fs *fs, unsigned cut)
     CHECK(ext4_flink("/linked","/alias")==EOK && ext4_journal_group_drain("/")==EOK);
     uint64_t blocks=ext4_sb_get_free_blocks_cnt(&fs->sb);
     uint32_t inodes=ext4_get32(&fs->sb, free_inodes_count);
-    /* Fail after a private prefix. The hard link is not a final unlink. */
+    /* Force each inode lookup to read and verify the group descriptor on
+     * the journal replay variant. Its checksum must be current every time. */
+    unsigned per_group=ext4_get32(&fs->sb,inodes_per_group);
+    unsigned group=(entries[0].inode-1)/per_group;
+    CHECK(fs->inode_table_starts && (entries[UNLINK_FILES-1].inode-1)/per_group==group);
+    if (cut==1) fs->inode_table_starts[group]=UINT64_MAX;
+    /* Missing names fail during lookup. The hard link then fails after
+     * all private leaf edits and a prefix of inode retirements. */
     for (unsigned i=0; i<UNLINK_FILES; ++i) {
         const char *saved=entries[i].name;
         if (i+1<UNLINK_FILES) entries[i].name="missing";
@@ -2456,7 +2535,13 @@ static void group_unlink_batch(struct ext4_fs *fs, unsigned cut)
     struct ext4_unlink_entry first[]={entries[1],entries[3]};
     struct ext4_unlink_entry second[]={entries[2],entries[4],entries[5]};
     CHECK(ext4_unlink_batch("/",root,first,2,batch_retired,&retired)==EOK && retired==2);
+#ifdef TEST_UNLINK_WORK_COUNTERS
+    retired_descriptors=0;
+#endif
     CHECK(ext4_unlink_batch("/",root,second,3,batch_retired,&retired)==EOK && retired==3);
+#ifdef TEST_UNLINK_WORK_COUNTERS
+    CHECK(retired_descriptors==(cut==1 ? 3U : 1U));
+#endif
     CHECK(journal->quarantined_inodes==6 && journal->quarantined_blocks==6);
     CHECK(ext4_sb_get_free_blocks_cnt(&fs->sb)==blocks+6 &&
         ext4_get32(&fs->sb, free_inodes_count)==inodes+6);
@@ -4223,7 +4308,19 @@ int main(int argc,char **argv)
         group_unlink_batch(dev.fs,cut);
         if(cut<2)return 0;
     }
-    else if(!strcmp(argv[2],"group-unlink-replay")) {CHECK(argc==4);check_batch_names(atoi(argv[3])!=0);}
+    else if(!strcmp(argv[2],"group-unlink-replay")) {
+        CHECK(argc==4);
+        unsigned cut=atoi(argv[3]);
+        check_batch_names(cut!=0);
+        if (cut==2) for (unsigned i=0; i<7; i++) {
+            char path[120];
+            snprintf(path,sizeof(path),"/leaf/%090u",i);
+            ext4_file file;
+            bool gone=!i || (i&1U);
+            CHECK(ext4_fopen(&file,path,"r")==(gone ? ENOENT : EOK));
+            if (!gone) CHECK(ext4_fclose(&file)==EOK);
+        }
+    }
     else if(!strcmp(argv[2],"group-namespace-truncate"))group_namespace(dev.fs,false);
     else if(!strcmp(argv[2],"group-namespace-unlink"))group_namespace(dev.fs,true);
     else if(!strcmp(argv[2],"group-space"))group_space(dev.fs);

@@ -2821,6 +2821,26 @@ int jbd_trans_prepare_checked_patch(struct jbd_trans *trans, struct ext4_block *
     return result;
 }
 
+/* A set of disjoint ranges in the same validated leaf shares the first
+ * loan and its pinned baseline. No second cache acquisition is needed. */
+int jbd_trans_prepare_checked_ranges(struct jbd_trans *trans, struct ext4_block *block,
+    const struct jbd_patch_range *ranges, unsigned count, uint32_t checksum_offset)
+{
+    if (!count) return EINVAL;
+    int result = jbd_trans_prepare_checked_patch(trans, block, ranges[0].offset,
+        ranges[0].length, checksum_offset);
+    if (result) return result;
+    struct jbd_buf *record = TAILQ_FIRST(&trans->buf_queue);
+    for (unsigned i = 1; i < count; i++) {
+        uint32_t offset = ranges[i].offset, length = ranges[i].length;
+        if (((offset | length) & 31U) || !length ||
+            offset + length > trans->journal->block_size) return EINVAL;
+        result = jbd_initialize_range(record,record->block.payload,offset,length,true);
+        if (result) return result;
+    }
+    return EOK;
+}
+
 /* The block-group writer covers every bitmap edit up to publication.
  * A matching private checksum describes all previous changes in this
  * transaction. Fill only previously untouched units from the pinned
@@ -3085,8 +3105,9 @@ static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running,
         __atomic_load_n(&jb->after->payload.references, __ATOMIC_ACQUIRE) != 1)
         return false;
     uint32_t size = jb->trans->journal->block_size, end = size / 32;
-    /* An unlink can touch two disjoint directory headers and the checksum. */
-    struct ext4_block_patch patches[3];
+    /* Each unlink can touch two disjoint headers. Keep the total byte
+     * budget below unchanged even when a batch has several such holes. */
+    struct ext4_block_patch patches[9];
     uint32_t bytes = 0;
     unsigned count = 0;
     if (jb->patch_end) {

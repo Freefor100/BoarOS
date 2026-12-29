@@ -379,7 +379,10 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 		struct ext4_operation *op = ext4_current_operation(fs);
 		struct ext4_block_group_ref *next = op ? op->retiring_group : NULL;
 		/* The inline extent and inode share the already qualified group. */
-		rc = next && next->index == bg_first ?
+		if (next && next->fs == fs && next->index == bg_first) {
+			bg_ref = *next;
+			next->fs = NULL;
+		} else rc = next && next->index == bg_first ?
 			ext4_fs_get_block_group_ref_claim(fs, bg_first, &bg_ref) :
 			ext4_fs_get_block_group_ref_accounting(fs, bg_first, &bg_ref);
 		if (rc != EOK)

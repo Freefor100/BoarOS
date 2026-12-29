@@ -311,6 +311,9 @@ int jbd_trans_prepare_inode_replacement(struct jbd_trans *, struct ext4_block *,
  * stored in another block uses UINT32_MAX for the second range. */
 int jbd_trans_prepare_checked_patch(struct jbd_trans *, struct ext4_block *,
     uint32_t offset, uint32_t length, uint32_t checksum_offset);
+struct jbd_patch_range { uint16_t offset, length; };
+int jbd_trans_prepare_checked_ranges(struct jbd_trans *, struct ext4_block *,
+    const struct jbd_patch_range *, unsigned count, uint32_t checksum_offset);
 /* The operation owns this view; do not pass it to ext4_block_set. */
 bool jbd_trans_checked_bitmap_view(struct jbd_trans *, struct ext4_block *,
     ext4_fsblk_t, uint64_t key, uint32_t offset, uint32_t length);
