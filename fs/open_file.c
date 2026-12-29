@@ -670,8 +670,8 @@ static int initialize_generated_path(struct kernel_open_file_description *file, 
         file->kind = KERNEL_OPEN_FILE_KIND_GENERATED;
         if (kernel_vfs_file_control_open_credentials(&file->file))
             file->cgroup_namespace=kernel_namespace_get(kernel_cgroup_namespace_current());
-        int error = kernel_procfs_shm_limits_open(&file->file, &file->proc_shm_limits);
-        if (error || file->proc_shm_limits) return error;
+        int error = kernel_procfs_ipc_limits_open(&file->file, &file->proc_ipc_limits);
+        if (error || file->proc_ipc_limits) return error;
         error = kernel_procfs_user_map_open(&file->file, &file->proc_user_map);
         if (error || file->proc_user_map) return error;
         if (kernel_procfs_kpageflags_file(&file->file))
@@ -1435,7 +1435,7 @@ static int close_is_local(const struct kernel_open_file_description *file)
     const struct kernel_vfs_node *node = file->file.private_data;
     if (file->kind == KERNEL_OPEN_FILE_KIND_GENERATED && file->file.mount && !file->device &&
         !kernel_vfs_namespace_requires_cpu0(file->file.mount) &&
-        !file->proc_page_stream && !file->cgroup_namespace && !file->proc_shm_limits &&
+        !file->proc_page_stream && !file->cgroup_namespace && !file->proc_ipc_limits &&
         !file->proc_user_map && !file->async_io && !file->record_locks &&
         !kernel_open_file_has_epoll_watches(file)) return 1;
     if (file->file.mount && (!kernel_vfs_namespace_requires_cpu0(file->file.mount) ||
@@ -1464,7 +1464,7 @@ static bool open_file_can_recycle(const struct kernel_open_file_description *fil
         !file->record_locks && !file->async_io && !file->generated_ready &&
         !file->generated_data && !file->proc_page_stream &&
         !file->ipc_proc_namespace && !file->cgroup_namespace &&
-        !file->proc_shm_limits && !file->proc_user_map &&
+        !file->proc_ipc_limits && !file->proc_user_map &&
         !file->mount_tree && !file->notify_backing && !file->mapping_path &&
         !file->flock_owner.context && !file->flock_identity.context &&
         !file->offset_lock.lock.writer && !file->offset_lock.lock.readers &&
@@ -1588,7 +1588,7 @@ static enum kernel_open_file_status finish_close(struct kernel_open_file_descrip
     if(file->ipc_proc_namespace)kernel_proc_view_release(file->ipc_proc_pid_view);
     kernel_namespace_put(file->ipc_proc_namespace);
     kernel_namespace_put(file->cgroup_namespace);
-    kernel_ipc_shm_limits_put(file->proc_shm_limits);
+    kernel_ipc_limits_put(file->proc_ipc_limits);
     kernel_namespace_put(file->proc_user_map);
     if (file->proc_page_stream == KERNEL_PROC_PAGE_STREAM_PAGEMAP) {
         kernel_mm_pagemap_put(file->proc_pagemap);
@@ -1701,11 +1701,8 @@ uint64_t kernel_open_file_size(
 int kernel_open_file_control_permission(const struct kernel_open_file_description *file, int write)
 {
     if (file->proc_user_map) return 0;
-    if (file->proc_shm_limits) {
-        uint64_t ignored;
-        int result = kernel_ipc_shm_limit_read(file->proc_shm_limits, KERNEL_SHM_LIMIT_MAX, &ignored);
-        if (result) return result;
-    }
+    if (file->proc_ipc_limits)
+        return kernel_ipc_limits_permission(file->proc_ipc_limits, write, kernel_credentials_current()->euid);
     return kernel_vfs_file_control_permission(&file->file, write);
 }
 
@@ -1715,8 +1712,8 @@ int kernel_open_file_control(const struct kernel_open_file_description *file, in
     struct kernel_userns_file user_map = {file->proc_user_map,file->credentials};
     struct kernel_cgroup_control cg={file->cgroup_namespace,
         __atomic_load_n(&file->open_flags,__ATOMIC_RELAXED)};
-    void *context=file->proc_user_map?(void *)&user_map:file->proc_shm_limits?
-        (void *)file->proc_shm_limits:kernel_vfs_file_control_open_credentials(&file->file)?&cg:NULL;
+    void *context=file->proc_user_map?(void *)&user_map:file->proc_ipc_limits?
+        (void *)file->proc_ipc_limits:kernel_vfs_file_control_open_credentials(&file->file)?&cg:NULL;
     return kernel_vfs_file_control(&file->file, context, write, offset, buffer, size, count);
 }
 
@@ -1769,10 +1766,7 @@ uint32_t kernel_open_file_mode(
 uint32_t kernel_open_file_flags(
     const struct kernel_open_file_description *file)
 {
-    /* 创建/终端取得/fd标志不是OFD状态；F_GETFL结果可直接用于F_SETFL。 */
-    const uint32_t open_only = 0100U | 0200U | 0400U | 01000U | 02000000U;
-    return open_file_live(file) ? __atomic_load_n(&file->open_flags, __ATOMIC_RELAXED) &
-        ~(file->kind==KERNEL_OPEN_FILE_KIND_PIDFD?(open_only&~0200U):open_only) : 0U;
+    return open_file_live(file) ? kernel_open_file_owned_flags(file) : 0U;
 }
 int kernel_open_file_noatime_allowed(const struct kernel_open_file_description *file)
 {

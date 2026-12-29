@@ -261,6 +261,20 @@ int main(int argc,char **argv)
         unsigned char *b=allocate(4U<<20);
         CHECK(!madvise(b,page,MADV_PAGEOUT) && !used());
         put("/cg/a/memory.swap.max","8M");
+        /* Cold advice retains data until pressure. A four-page deficit
+         * should select the marked run before the normal scan cursor. */
+        unsigned char vec[6];
+        CHECK(!madvise(b+40*page,4*page,MADV_COLD));
+        CHECK(!mincore(b+39*page,6*page,vec) && !used());
+        for(unsigned i=0;i<6;i++)CHECK(vec[i]&1);
+        char soft[32];
+        snprintf(soft,sizeof(soft),"%llu",(unsigned long long)(get("/cg/a/memory.current")-4*page));
+        put("/cg/a/memory.high",soft);
+        CHECK(!mincore(b+39*page,6*page,vec) && (vec[0]&1) && (vec[5]&1));
+        for(unsigned i=1;i<=4;i++)CHECK(!(vec[i]&1));
+        put("/cg/a/memory.high","max");
+        verify(b,4U<<20);
+        CHECK(!used());
         put("/cg/a/memory.max","3M");
         printf("SWAP pressure resident=%llu swap=%llu\n",(unsigned long long)get("/cg/a/memory.current"),
             (unsigned long long)get("/cg/a/memory.swap.current"));

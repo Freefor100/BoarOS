@@ -5,6 +5,7 @@
 #include <kernel/sync.h>
 #include <kernel/vma.h>
 #include <kernel/wait_internal.h>
+#include <kernel/task_state.h>
 #include <kernel/errno.h>
 #include <assert.h>
 #include <pthread.h>
@@ -83,12 +84,6 @@ unsigned __wrap_physical_page_allocate_batch(struct physical_page_allocator *a,u
     }
     return __real_physical_page_allocate_batch(a,out,count);
 }
-
-/* The trap handler accounts anonymous faults to the faulting thread. */
-uint64_t __wrap_kernel_task_read_bytes(const struct kernel_task *task)
-{ assert(task == kernel_wait_current_task()); return 0; }
-void __wrap_kernel_task_account_fault(struct kernel_task *task, int major)
-{ assert(task == kernel_wait_current_task() && !major); }
 
 static void *fault_against_unmap(void *optional)
 {
@@ -354,9 +349,14 @@ int main(void)
     CHECK(kernel_mm_lookup(&mm,BASE,&removed_mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
     riscv_mmu_svvptc=1;
     assert(!map(BASE,24*P,RW,0));
+    struct kernel_task *actor=kernel_wait_current_task();
+    actor->arch.user_mode=1;
+    uint64_t minor=actor->usage.minor_faults,major=actor->usage.major_faults;
     CHECK(!kernel_mm_resolve_owned_user_fault(&mm,kernel_wait_current_task(),BASE,KERNEL_MM_WRITE));
     CHECK(kernel_mm_lookup(&mm,BASE+P,&removed_mapping)==KERNEL_MM_STATUS_NOT_MAPPED);
     CHECK(!kernel_mm_resolve_owned_user_fault(&mm,kernel_wait_current_task(),BASE+P,KERNEL_MM_WRITE));
+    CHECK(actor->usage.minor_faults==minor+2 && actor->usage.major_faults==major);
+    actor->arch.user_mode=0;
     for (unsigned i=2; i<8; ++i) {
         struct kernel_mm_mapping neighbour;
         assert(!kernel_mm_lookup(&mm,BASE+i*P,&neighbour));
@@ -869,6 +869,22 @@ int main(void)
     struct kernel_mm_mapping discarded;
     assert(!kernel_mm_lookup(&mm,BASE,&discarded));
     *(unsigned char *)(uintptr_t)discarded.physical_address=0x63;
+    CHECK(!kernel_mm_madvise(&mm,BASE,1,KERNEL_MM_ADVICE_COLD));
+    CHECK(!kernel_mm_lookup(&mm,BASE,&discarded) &&
+        physical_page_is_cold(&pages,discarded.physical_address) &&
+        *(unsigned char *)(uintptr_t)discarded.physical_address==0x63);
+    CHECK(!kernel_mm_mlock(&mm,BASE,P,1));
+    CHECK(kernel_mm_madvise(&mm,BASE,P,KERNEL_MM_ADVICE_COLD)==-KERNEL_EINVAL);
+    CHECK(kernel_mm_madvise(&mm,BASE,P,KERNEL_MM_ADVICE_DONTNEED)==-KERNEL_EINVAL);
+    CHECK(!kernel_mm_madvise(&mm,BASE,1,KERNEL_MM_ADVICE_DONTNEED_LOCKED));
+    CHECK(kernel_mm_lookup(&mm,BASE,&discarded)==KERNEL_MM_STATUS_NOT_MAPPED);
+    CHECK(!kernel_mm_resolve_user_fault(&mm,BASE,KERNEL_MM_WRITE));
+    CHECK(!kernel_mm_lookup(&mm,BASE,&discarded) &&
+        !physical_page_is_cold(&pages,discarded.physical_address) &&
+        !*(unsigned char *)(uintptr_t)discarded.physical_address);
+    CHECK(kernel_mm_madvise(&mm,BASE,P,KERNEL_MM_ADVICE_DONTNEED)==-KERNEL_EINVAL);
+    CHECK(!kernel_mm_munlock(&mm,BASE,P));
+    *(unsigned char *)(uintptr_t)discarded.physical_address=0x63;
     struct kernel_mm_proc_memory before_advice,after_advice;
     CHECK(!kernel_mm_proc_memory_snapshot(&mm,&before_advice));
     CHECK(!kernel_mm_madvise(&mm,BASE,P,4));
@@ -885,7 +901,9 @@ int main(void)
     CHECK(kernel_mm_lookup(&mm,BASE+2*P,&discarded)==KERNEL_MM_STATUS_NOT_MAPPED);
     CHECK(!kernel_mm_madvise(&mm,UINT64_MAX&~BOAROS_PAGE_MASK,0,4));
     CHECK(kernel_mm_madvise(&mm,BASE,0,99)==-KERNEL_EINVAL);
-    CHECK(kernel_mm_madvise(&mm,BASE,1,3)==-KERNEL_EBADF);
+    /* Swap support accepts WILLNEED even when the anonymous range has no slots. */
+    CHECK(!kernel_mm_madvise(&mm,BASE,1,KERNEL_MM_ADVICE_WILLNEED));
+    CHECK(kernel_mm_lookup(&mm,BASE,&discarded)==KERNEL_MM_STATUS_NOT_MAPPED);
     CHECK(!kernel_mm_munmap(&mm,BASE,3*P));
     assert(!map(BASE,P,RW,0));
     unsigned reads_before=limit_reads;

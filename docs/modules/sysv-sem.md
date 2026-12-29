@@ -31,7 +31,7 @@ flowchart LR
     Set -- "记录 sempid 与提交等待" --> Sched
 ```
 
-- **索引与对象解耦**：每个 IPC 命名空间在首次创建集合时按需分配 `struct kernel_sem_table`，使用两棵 AVL 平衡树（`slots` 与 `keys`）分别按槽位号和键值索引集合，并维护 32,000 项 `uint16_t sequence[]` 代次数组。标识符编码为 `id = (seq << 15) | slot`（低 15 位为槽号，高位为代次）。
+- 每个 IPC 命名空间在首次创建集合时按需分配 `struct kernel_sem_table`，使用两棵平衡树 `slots` 与 `keys` 分别按槽位号和键值索引集合，并维护 32,768 项 `uint16_t sequence[]` 代次数组。标识符编码为 `id = (seq << 15) | slot`，低 15 位为槽号，高位为代次。
 - **每集合独立保护**：查找并增加集合引用计数后即释放索引锁；不同集合的数值修改、等待排队和撤销记录完全并行，互不争抢锁。
 - **默认系统限额**（定义于 `include/kernel/sem.h`）：
 
@@ -91,7 +91,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | 管理与属性 | `IPC_SET`、`IPC_RMID` | 要求所有者、创建者或 `CAP_SYS_ADMIN`；`IPC_RMID` 立即摘除索引、递增槽代次并以 `-EIDRM` 唤醒所有等待者 |
 | 状态查询 | `IPC_STAT`、`SEM_STAT`、`SEM_STAT_ANY`、`IPC_INFO`、`SEM_INFO` | 持集合锁抓取快照并归还集合引用后再拷贝到用户态；`INFO` 返回真实限额与当前活跃集合/成员数及最大活跃槽号 |
-| 读写数值 | `GETVAL`、`SETVAL`、`GETALL`、`SETALL` | `GETALL`/`SETALL` 将数组托管在任务请求缓冲中，避免把大数组（最高 32,000 项）压入内核栈 |
+| 读写数值 | `GETVAL`、`SETVAL`、`GETALL`、`SETALL` | `GETALL` 与 `SETALL` 按集合实际大小将数组存入任务请求缓冲，避免把大数组压入内核栈 |
 | 调度与等待观测 | `GETPID`、`GETNCNT`、`GETZCNT` | 分别返回成员最后操作 TGID、当前因该成员负操作阻塞的请求数、因该成员等待零阻塞的请求数 |
 
 `/proc/sysvipc/sem` 通过 `kernel_sem_proc_next()` 直接遍历命名空间 AVL 槽位树，与 `semctl` 共用同一描述符生成路径；跨命名空间隔离规则见 [IPC 命名空间](ipc-namespace.md) 与 [procfs 模块](procfs.md)。
@@ -105,7 +105,7 @@ flowchart LR
 
 - **参数与位宽语义**：64 位系统调用参数 `nsops` 遵循 Linux 源码按 `unsigned int` 截断语义；集合创建后持续存活至 `IPC_RMID`，普通进程退出不会自动销毁无主集合。
 - **中途失败与强制退出回收**：`semop` 与 `GETALL`/`SETALL` 在内存分配或用户拷贝阶段若遭遇致命信号或任务异常终止，`kernel_sem_abort()` 会清理挂载在 `task->sem_request` 上的未完成请求与临时缓冲，确保无泄漏。所有堆分配、最后一次 `set_put()` 释放与用户态拷贝均在自旋锁之外完成。
-- **当前边界**：运行时可写 IPC sysctl 参数接口尚未提供，限额采用编译期默认上限。
+- `/proc/sys/kernel/sem` 按 `SEMMSL`、`SEMMNS`、`SEMOPM`、`SEMMNI` 的顺序读写当前命名空间的四项配置。写入较短的列表时只更新所给前缀。最后一项超出 0 至 32768 时返回 `ERANGE`，保留最后一项的旧值，前三项已成功写入的变更仍然有效。新集合发布前检查集合数和信号量总数，降低上限不删除既有集合。`IPC_INFO` 和 `SEM_INFO` 均报告当前配置。
 
 ### 定向验证入口
 

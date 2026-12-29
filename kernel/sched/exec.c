@@ -11,6 +11,7 @@
 #include <kernel/futex.h>
 #include <kernel/files.h>
 #include <kernel/heap.h>
+#include <kernel/io_uring.h>
 #include <kernel/mm.h>
 #include <kernel/scheduler.h>
 #include <kernel/signal.h>
@@ -123,6 +124,8 @@ enum kernel_scheduler_status kernel_scheduler_exec_commit(void)
     old_trace_tid = kernel_ptrace_exec_old_tid(thread);
     status = process_group_exec_current();
     if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
+    if (__atomic_load_n(&thread->uring_sockets, __ATOMIC_ACQUIRE))
+        kernel_io_uring_cancel_sockets(thread);
     thread->fork_no_exec = 0U;
     /* The caller may have adopted the leader's TID. Release robust owners
      * under their old TID before any later allocation can fail. */

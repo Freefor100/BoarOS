@@ -4,6 +4,10 @@
 struct kernel_mm;
 int syscall_copy_open_how(struct kernel_mm *, uint64_t user, uint64_t size, uint64_t how[3]);
 struct uring_sqe;
+enum {
+    URING_ACCEPT_MULTISHOT = 1U, URING_ACCEPT_DONTWAIT = 2U, URING_ACCEPT_POLL_FIRST = 4U,
+    URING_RECV_POLL_FIRST = 1U, URING_RECV_MULTISHOT = 2U, URING_BUFFER_SELECT = 32U,
+};
 struct kernel_files;
 struct kernel_open_file_description;
 struct kernel_uaccess_iov_snapshot;
@@ -300,6 +304,7 @@ enum kernel_syscall_status syscall_handle_mmap(
     struct kernel_syscall_result *decoded);
 enum kernel_syscall_status syscall_handle_mlock(struct kernel_task *, const struct kernel_syscall_request *, struct kernel_syscall_result *);
 enum kernel_syscall_status syscall_handle_madvise(struct kernel_task *, const struct kernel_syscall_request *, struct kernel_syscall_result *);
+enum kernel_syscall_status syscall_handle_process_madvise(struct kernel_task *, const struct kernel_syscall_request *, struct kernel_syscall_result *);
 enum kernel_syscall_status syscall_handle_mincore(struct kernel_task *, const struct kernel_syscall_request *, struct kernel_syscall_result *);
 enum kernel_syscall_status syscall_handle_msync(
     struct kernel_task *caller,

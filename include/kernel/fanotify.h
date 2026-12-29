@@ -5,6 +5,10 @@
 
 struct kernel_fs_context;
 struct kernel_fanotify_read;
+struct kernel_namespace;
+enum kernel_fan_limit { KERNEL_FAN_GROUPS, KERNEL_FAN_MARKS, KERNEL_FAN_EVENTS };
+unsigned kernel_fanotify_limit_get(struct kernel_namespace *,enum kernel_fan_limit);
+void kernel_fanotify_limit_set(struct kernel_namespace *,enum kernel_fan_limit,unsigned);
 int kernel_fanotify_fdinfo(const struct kernel_open_file_description *, struct kernel_heap *,
                          char **, size_t *);
 void kernel_task_fanotify_read_set(struct kernel_task *, struct kernel_fanotify_read *);

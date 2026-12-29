@@ -3,7 +3,7 @@
 
 #include <kernel/bitops.h>
 
-#define IPC_SLOT_LIMIT 32000U
+#define IPC_SLOT_LIMIT 32768U
 #define IPC_SLOT_WORDS (IPC_SLOT_LIMIT / 64U)
 #define IPC_SLOT_SUMMARY_WORDS ((IPC_SLOT_WORDS + 63U) / 64U)
 
@@ -30,17 +30,18 @@ static inline uint32_t ipc_slot_find_from(const struct ipc_slot_bitmap *bitmap, 
     return word * 64U + kernel_first_set_u64(~bitmap->occupied[word]);
 }
 
-static inline uint32_t ipc_slot_reserve(struct ipc_slot_bitmap *bitmap, uint32_t *cursor)
+static inline uint32_t ipc_slot_reserve(struct ipc_slot_bitmap *bitmap, uint32_t *cursor,
+    uint32_t range)
 {
     uint32_t slot = ipc_slot_find_from(bitmap, *cursor);
-    if (slot == IPC_SLOT_LIMIT) slot = ipc_slot_find_from(bitmap, 0);
-    if (slot == IPC_SLOT_LIMIT) __builtin_trap();
+    if (slot >= range) slot = ipc_slot_find_from(bitmap, 0);
+    if (slot >= range) __builtin_trap();
 
     uint32_t word = slot / 64U;
     bitmap->occupied[word] |= UINT64_C(1) << (slot % 64U);
     if (bitmap->occupied[word] == UINT64_MAX)
         bitmap->full[word / 64U] |= UINT64_C(1) << (word % 64U);
-    *cursor = (slot + 1U) % IPC_SLOT_LIMIT;
+    *cursor = (slot + 1U) % range;
     return slot;
 }
 

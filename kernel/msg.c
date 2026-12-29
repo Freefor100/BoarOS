@@ -32,6 +32,8 @@ struct msg_message {
     int64_t type;
     unsigned char data[];
 };
+_Static_assert(offsetof(struct msg_message,data)==offsetof(struct msg_message,type)+sizeof(int64_t),
+    "The native user message starts with a contiguous type and body");
 struct msg_type {
     union {
         struct kernel_avl_node node;
@@ -86,18 +88,18 @@ struct kernel_msg_table {
     uint32_t references;
     struct kernel_raw_lock lock;
     struct kernel_avl_node *slots, *keys;
-    struct ipc_slot_bitmap *slot_bitmap;
     uint32_t queues, next_slot;
     uint64_t bytes, messages;
-    uint16_t sequence[KERNEL_MSGMNI];
+    uint16_t *sequence;
+    struct ipc_slot_bitmap slot_bitmap;
 };
-_Static_assert(KERNEL_MSGMNI == IPC_SLOT_LIMIT, "message queue slot range");
+_Static_assert(KERNEL_MSGMNI <= IPC_SLOT_LIMIT, "message queue slot range");
 static struct kernel_heap *msg_heap;
 static void *msg_allocate(size_t size)
 {
     void *p = 0;
     enum kernel_heap_status s = kernel_heap_allocate_zeroed(msg_heap, 1, size, &p);
-    if (s == KERNEL_HEAP_STATUS_EMPTY)
+    if (s == KERNEL_HEAP_STATUS_EMPTY || s == KERNEL_HEAP_STATUS_OVERFLOW)
         return 0;
     if (s != KERNEL_HEAP_STATUS_OK)
         __builtin_trap();
@@ -119,7 +121,7 @@ static void msg_type_blocks_release(struct msg_type_block *block)
 static void msg_table_put(struct kernel_msg_table *table)
 {
     if (__atomic_sub_fetch(&table->references,1,__ATOMIC_ACQ_REL)) return;
-    msg_free(table->slot_bitmap);
+    msg_free(table->sequence);
     msg_free(table);
 }
 static struct kernel_msg_table *msg_namespace_table(struct kernel_namespace *base,int create)
@@ -131,8 +133,8 @@ static struct kernel_msg_table *msg_namespace_table(struct kernel_namespace *bas
     if(!candidate)return 0;
     candidate->references=1;
     /* Keep the bitmap separate so the sequence table fits in 64 KiB. */
-    candidate->slot_bitmap=msg_allocate(sizeof(*candidate->slot_bitmap));
-    if(!candidate->slot_bitmap) { msg_table_put(candidate); return 0; }
+    candidate->sequence=msg_allocate(IPC_SLOT_LIMIT * sizeof(*candidate->sequence));
+    if(!candidate->sequence) { msg_table_put(candidate); return 0; }
     kernel_raw_lock_init(&candidate->lock,25);
     {KERNEL_RAW_SCOPE(g,&ns->lock);
      if(!ns->msg)__atomic_store_n(&ns->msg,candidate,__ATOMIC_RELEASE);
@@ -178,11 +180,11 @@ static void queue_put(struct msg_queue *q)
     msg_free(q);
     msg_table_put(table);
 }
-static struct msg_queue *queue_lookup(int32_t id, int by_slot)
+static struct msg_queue *queue_lookup_in(struct kernel_ipc_namespace *ns,int32_t id,int by_slot)
 {
     if (id < 0)
         return 0;
-    struct kernel_msg_table *table=msg_namespace_table(kernel_task_ipc_namespace(),0);
+    struct kernel_msg_table *table=__atomic_load_n(&ns->msg,__ATOMIC_ACQUIRE);
     if(!table)return 0;
     KERNEL_RAW_SCOPE(g, &table->lock);
     struct msg_queue *q =
@@ -192,6 +194,17 @@ static struct msg_queue *queue_lookup(int32_t id, int by_slot)
     else
         q = 0;
     return q;
+}
+static struct msg_queue *queue_lookup(int32_t id, int by_slot)
+{
+    return queue_lookup_in(kernel_ipc_namespace_state(kernel_task_ipc_namespace()),id,by_slot);
+}
+/* Syscall entry already owns the executing task. Its namespace is fixed
+ * through import, lookup and a possible wait. Kernel callers can use init. */
+static inline struct kernel_ipc_namespace *message_namespace(struct kernel_task *task)
+{
+    struct kernel_namespace *base=task->ipc_namespace;
+    return kernel_ipc_namespace_state(base ? base : kernel_task_ipc_namespace());
 }
 static void queue_descriptor(const struct msg_queue *q, struct kernel_msqid64_ds *d,struct kernel_pid_registry *view)
 {
@@ -294,7 +307,6 @@ static struct msg_queue *prepare_msg(struct kernel_msg_table *table, int32_t key
     candidate->references = 1;
     candidate->table=table;
     candidate->slot_node.height = candidate->key_node.height = 1;
-    candidate->limit = KERNEL_MSGMNB;
     candidate->ctime = msg_now();
     candidate->permission = (struct msg_permission){.key = key, .uid = c->euid,
                                                    .cuid = c->euid, .gid = c->egid,
@@ -307,7 +319,8 @@ int64_t kernel_msg_get(struct kernel_task *task, int32_t key, int32_t flags)
     (void)task;
     if (!msg_heap)
         return -KERNEL_ENOSPC;
-    struct kernel_msg_table *table=msg_namespace_table(kernel_task_ipc_namespace(),
+    struct kernel_ipc_namespace *ns=kernel_ipc_namespace_state(kernel_task_ipc_namespace());
+    struct kernel_msg_table *table=msg_namespace_table(&ns->base,
         key==KERNEL_IPC_PRIVATE || (flags&KERNEL_IPC_CREAT));
     if(!table)return key!=KERNEL_IPC_PRIVATE && !(flags&KERNEL_IPC_CREAT)?-KERNEL_ENOENT:-KERNEL_ENOMEM;
     const struct kernel_credentials *c = kernel_credentials_current();
@@ -320,18 +333,21 @@ int64_t kernel_msg_get(struct kernel_task *task, int32_t key, int32_t flags)
         struct msg_queue *found = 0;
         {
             KERNEL_RAW_SCOPE(g, &table->lock);
+            uint32_t limit=(uint32_t)kernel_ipc_limit(ns,KERNEL_MSG_LIMIT_MNI);
             if (key != KERNEL_IPC_PRIVATE)
                 found = key_queue(index_find(table->keys, (uint32_t)key));
             if (found)
                 queue_get(found);
             else if (key != KERNEL_IPC_PRIVATE && !(flags & KERNEL_IPC_CREAT))
                 result = -KERNEL_ENOENT;
-            else if (table->queues == KERNEL_MSGMNI)
+            else if (table->queues >= limit)
                 result = -KERNEL_ENOSPC;
             else if (!candidate)
                 result = key == KERNEL_IPC_PRIVATE ? -KERNEL_ENOMEM : INT64_MIN;
             else {
-                uint32_t slot = ipc_slot_reserve(table->slot_bitmap, &table->next_slot);
+                uint32_t slot = ipc_slot_reserve(&table->slot_bitmap, &table->next_slot,
+                    limit > KERNEL_MSGMNI ? limit : KERNEL_MSGMNI);
+                candidate->limit = kernel_ipc_limit(ns,KERNEL_MSG_LIMIT_MNB);
                 candidate->slot_node.key = slot;
                 candidate->key_node.key = (uint32_t)key;
                 candidate->permission.seq = table->sequence[slot];
@@ -675,7 +691,8 @@ int64_t kernel_msg_send(struct kernel_task *task, struct kernel_mm *mm, int32_t 
      * imports the complete immutable body, and only then looks up the queue. */
     if (kernel_copy_from_user(mm, &type, msgp, sizeof(type), &copied))
         return -KERNEL_EFAULT;
-    if (id < 0 || size > KERNEL_MSGMAX || type < 1)
+    struct kernel_ipc_namespace *ns=message_namespace(task);
+    if (id < 0 || size > kernel_ipc_limit(ns,KERNEL_MSG_LIMIT_MAX) || type < 1)
         return -KERNEL_EINVAL;
     struct kernel_msg_request request, *r = &request;
     request_begin(r, task, 1);
@@ -689,7 +706,7 @@ int64_t kernel_msg_send(struct kernel_task *task, struct kernel_mm *mm, int32_t 
     if (size && kernel_copy_from_user(mm, r->message->data, msgp + 8, (size_t)size, &copied))
         goto done;
     result = -KERNEL_EINVAL;
-    r->queue = queue_lookup(id, 0);
+    r->queue = queue_lookup_in(ns,id,0);
     if (!r->queue)
         goto done;
     struct kernel_task *leader = task->group_leader ? task->group_leader : task;
@@ -738,8 +755,10 @@ int64_t kernel_msg_receive(struct kernel_task *task, struct kernel_mm *mm, int32
     size_t copied;
     int64_t result = -KERNEL_ENOMEM;
     int type_allocation_failed = 0;
+    struct kernel_ipc_namespace *ns=message_namespace(task);
     if (flags & KERNEL_MSG_COPY) {
-        uint32_t n = size > KERNEL_MSGMAX ? KERNEL_MSGMAX : (uint32_t)size;
+        uint32_t max=(uint32_t)kernel_ipc_limit(ns,KERNEL_MSG_LIMIT_MAX);
+        uint32_t n = size > max ? max : (uint32_t)size;
         r->copy = message_create(n);
         if (!r->copy)
             goto done;
@@ -750,7 +769,7 @@ int64_t kernel_msg_receive(struct kernel_task *task, struct kernel_mm *mm, int32
             goto done;
     }
     result = -KERNEL_EINVAL;
-    r->queue = queue_lookup(id, 0);
+    r->queue = queue_lookup_in(ns,id,0);
     if (!r->queue)
         goto done;
     for (;;) {
@@ -808,6 +827,17 @@ int64_t kernel_msg_receive(struct kernel_task *task, struct kernel_mm *mm, int32
     if (!result) {
         struct msg_message *m = r->message;
         uint64_t n = size < m->size ? size : m->size;
+#if ARCH_UACCESS_NATIVE || defined(__loongarch__)
+        /* Within one base page the native and ready-page paths can copy
+         * the immutable wire image in one operation. Crossing a page needs
+         * separate checks so a body fault still leaves the delivered type. */
+        size_t bytes = sizeof(m->type) + (size_t)n;
+        if (bytes <= BOAROS_PAGE_SIZE-(msgp & BOAROS_PAGE_MASK)) {
+            const unsigned char *payload=(const unsigned char *)m+offsetof(struct msg_message,type);
+            result=kernel_copy_to_user(mm,msgp,payload,bytes,&copied) ? -KERNEL_EFAULT : (int64_t)n;
+            goto done;
+        }
+#endif
         struct kernel_uaccess_write_cursor output = {0};
         /* A queued reference or detached ownership protects these immutable
          * bytes across faulting usercopy; EFAULT still consumes normal receives.
@@ -843,7 +873,7 @@ static int queue_remove(struct msg_queue *q, const struct kernel_credentials *c)
             table->keys = kernel_avl_remove_node(table->keys, &q->key_node);
         table->queues--;
         table->sequence[q->slot_node.key]++;
-        ipc_slot_release(table->slot_bitmap, (uint32_t)q->slot_node.key);
+        ipc_slot_release(&table->slot_bitmap, (uint32_t)q->slot_node.key);
         while (q->send_head)
             request_complete(q->send_head, -KERNEL_EIDRM);
         while (q->recv_head)
@@ -871,17 +901,18 @@ static int32_t info_count(uint64_t n)
 }
 static int64_t msg_info(struct kernel_mm *mm, int32_t cmd, uint64_t arg)
 {
+    struct kernel_ipc_namespace *ns=kernel_ipc_namespace_state(kernel_task_ipc_namespace());
     struct kernel_msginfo i = {.msgpool = KERNEL_MSGMNI * KERNEL_MSGMNB / 1024,
                                .msgmap = KERNEL_MSGMNB,
-                               .msgmax = KERNEL_MSGMAX,
-                               .msgmnb = KERNEL_MSGMNB,
-                               .msgmni = KERNEL_MSGMNI,
+                               .msgmax = (int32_t)kernel_ipc_limit(ns,KERNEL_MSG_LIMIT_MAX),
+                               .msgmnb = (int32_t)kernel_ipc_limit(ns,KERNEL_MSG_LIMIT_MNB),
+                               .msgmni = (int32_t)kernel_ipc_limit(ns,KERNEL_MSG_LIMIT_MNI),
                                .msgssz = 16,
                                .msgtql = KERNEL_MSGMNB,
                                .msgseg = 65535};
     int64_t last=0;
     size_t copied;
-    struct kernel_msg_table *table=msg_namespace_table(kernel_task_ipc_namespace(),0);
+    struct kernel_msg_table *table=msg_namespace_table(&ns->base,0);
     if(cmd==KERNEL_MSG_INFO)i.msgpool=i.msgmap=i.msgtql=0;
     if(table) {
         KERNEL_RAW_SCOPE(g, &table->lock);
@@ -916,6 +947,7 @@ int64_t kernel_msg_ctl(struct kernel_task *task, struct kernel_mm *mm, int32_t i
     if (!q)
         return -KERNEL_EINVAL;
     const struct kernel_credentials *c = kernel_credentials_current();
+    struct kernel_ipc_namespace *ns=kernel_ipc_namespace_state(kernel_task_ipc_namespace());
     int64_t result = 0;
     if (cmd == KERNEL_IPC_RMID) {
         result = queue_remove(q, c);
@@ -929,7 +961,7 @@ int64_t kernel_msg_ctl(struct kernel_task *task, struct kernel_mm *mm, int32_t i
         else if (cmd == KERNEL_IPC_SET) {
             if (c && !owner(q, c))
                 result = -KERNEL_EPERM;
-            else if ((uint32_t)d.msg_qbytes > KERNEL_MSGMNB &&
+            else if ((uint32_t)d.msg_qbytes > kernel_ipc_limit(ns,KERNEL_MSG_LIMIT_MNB) &&
                      !kernel_credentials_capable(c, KERNEL_CAP_SYS_RESOURCE))
                 result = -KERNEL_EPERM;
             else if (d.msg_perm.uid == UINT32_MAX || d.msg_perm.gid == UINT32_MAX)

@@ -61,6 +61,14 @@ static inline kernel_pid_t kernel_syscall_current_ppid(const struct kernel_task 
     return __atomic_load_n(&task->group_leader->visible_ppid, __ATOMIC_ACQUIRE);
 }
 
+/* A user trap already holds the running member and its group identity.
+ * The innermost PID belongs to the active namespace, even after setns
+ * selected a different namespace for future children. */
+static inline kernel_pid_t kernel_syscall_current_pid(const struct kernel_task *task)
+{
+    return task->group_leader->identities[KERNEL_PID_TGID].identity->number;
+}
+
 /* Called from a user trap after checking for ptrace. Keep observed calls
  * on the full request path, which permits rewriting and records arguments. */
 static inline bool kernel_syscall_try_unobserved_identity(struct kernel_task *task,
@@ -77,8 +85,9 @@ static inline bool kernel_syscall_try_unobserved_identity(struct kernel_task *ta
         *identity = kernel_syscall_current_ppid(task);
         return true;
     }
-    return (number == LINUX_SYSCALL_GETPID ? kernel_task_user_tgid(task, identity) :
-        kernel_task_user_tid(task, identity)) == KERNEL_TASK_STATUS_OK;
+    *identity = number == LINUX_SYSCALL_GETPID ? kernel_syscall_current_pid(task) :
+        task->identities[KERNEL_PID_TID].identity->number;
+    return true;
 }
 
 #endif

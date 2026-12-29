@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +33,37 @@ static int notification(unsigned flags)
 static int mark(int fd, unsigned flags, uint64_t mask, const char *name)
 {
     return (int)syscall(SYS_fanotify_mark, fd, flags, mask, AT_FDCWD, name);
+}
+
+static void limit_one(const char *name)
+{
+    int fd = open(name, O_WRONLY);
+    CHECK(fd >= 0 && write(fd, "1\n", 2) == 2 && !close(fd));
+}
+
+static void namespace_limits(const char *first, const char *second)
+{
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(!unshare(CLONE_NEWUSER));
+        limit_one("/proc/sys/user/max_fanotify_groups");
+        limit_one("/proc/sys/user/max_fanotify_marks");
+        int fd = notification(FAN_REPORT_FID | FAN_NONBLOCK);
+        CHECK(fd >= 0);
+        CHECK(notification(FAN_REPORT_FID) == -1 && errno == EMFILE);
+        CHECK(!mark(fd, FAN_MARK_ADD, FAN_OPEN, first));
+        CHECK(!mark(fd, FAN_MARK_ADD, FAN_CLOSE_WRITE, first));
+        CHECK(mark(fd, FAN_MARK_ADD, FAN_OPEN, second) == -1 && errno == ENOSPC);
+        CHECK(!mark(fd, FAN_MARK_FLUSH, 0, NULL));
+        CHECK(!mark(fd, FAN_MARK_ADD, FAN_OPEN, second));
+        CHECK(!close(fd));
+        fd = notification(FAN_REPORT_FID);
+        CHECK(fd >= 0 && !mark(fd, FAN_MARK_ADD, FAN_OPEN, first));
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
 static void touch_open(const char *name)
@@ -323,6 +355,7 @@ int main(void)
     CHECK(fd >= 0 && write(fd, "A", 1) == 1 && !close(fd));
     fd = open(b, O_CREAT | O_WRONLY | O_EXCL, 0644);
     CHECK(fd >= 0 && !close(fd));
+    namespace_limits(a, b);
     legacy(a);
     mark_scopes(base, a, b, alias, aliased);
     tmpfs_fid(alias, aliased);

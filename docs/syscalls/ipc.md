@@ -23,7 +23,7 @@
     - 创建/行为标志：`O_CREAT(0100)`、`O_EXCL(0200)`、`O_NONBLOCK(04000)`。
   - `mode` / `attr`：仅当带 `O_CREAT` 且队列不存在时使用；`attr == NULL` 采用默认值 `mq_maxmsg = 10`、`mq_msgsize = 8192`。
 - **BoarOS 支持范围与限制**：
-  - 默认每 IPC 命名空间最多 `256` 个队列（超限返 `-ENOSPC`，`CAP_SYS_RESOURCE` 可越过计数上限）。
+  - 每个 IPC 命名空间的 `/proc/sys/fs/mqueue/queues_max` 限制存活队列总数，默认值为 `256`。普通调用者达到上限后新建队列返回 `-ENOSPC`，具有 `CAP_SYS_RESOURCE` 的调用者可以越过该上限。已删除名称但仍由打开文件持有的队列继续计数，直至最后一个引用释放。
   - 非特权创建限制 `1 <= mq_maxmsg <= 10` 且 `1 <= mq_msgsize <= 8192`；具备 `CAP_SYS_RESOURCE` 上限提升至 `mq_maxmsg <= 65536`、`mq_msgsize <= 16777216`，否则 `-EINVAL`。队列内存配额计入创建者 **`RLIMIT_MSGQUEUE`**（超限返 `-EMFILE` / `-ENOMEM`）。返回的文件描述符自动携带 `FD_CLOEXEC`。
 
 ### `mq_unlink`
@@ -91,7 +91,7 @@
 
 ## System V 消息队列（`186..189`）
 
-全局限制（[include/kernel/msg.h](../../include/kernel/msg.h)）：`KERNEL_MSGMNI = 32000`（队列上限）、`KERNEL_MSGMAX = 8192`（单消息正文上限）、`KERNEL_MSGMNB = 16384`（默认队列容量上限）。
+每个 IPC 命名空间通过 `/proc/sys/kernel/msgmni` 设置队列数上限，默认 32000。`msgmax` 限制单条消息的正文字节数，默认 8192。`msgmnb` 指定新队列的初始容量，默认 16384 字节，修改后已有队列的 `msg_qbytes` 保持不变。`msgctl` 的 `IPC_INFO` 和 `MSG_INFO` 返回当前命名空间的配置。
 
 ### `msgget`
 
@@ -113,7 +113,7 @@
   ```
 - **支持的 `cmd` 与权限规则**：
   - `IPC_RMID(0)`：立即删除队列并唤醒所有阻塞收发者（返 `-EIDRM`），需属主/创建者或 `CAP_SYS_ADMIN`。
-  - `IPC_SET(1)`：修改 `uid`/`gid`/`mode` 与队列容量 `msg_qbytes`（将 `msg_qbytes` 提升到超过 `16384` 需要 **`CAP_SYS_RESOURCE`**，否则 `-EPERM`）。
+  - `IPC_SET(1)` 修改 `uid`、`gid`、`mode` 与队列容量 `msg_qbytes`。请求的容量超过当前 `msgmnb` 时需要 `CAP_SYS_RESOURCE`，否则返回 `-EPERM`。
   - `IPC_STAT(2)`、`MSG_STAT(11)`、`MSG_STAT_ANY(13)`：输出队列统计信息 `msqid64_ds`（后两者按内部槽位索引遍历并支持非读权限信息查询）。
   - `IPC_INFO(3)`、`MSG_INFO(12)`：向 `struct msginfo` 输出全局 `MSGMNI`/`MSGMAX`/`MSGMNB` 限额及当前活跃计数。
 - **BoarOS 支持范围与限制**：
@@ -141,13 +141,13 @@
   int msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg);
   ```
 - **BoarOS 支持范围与限制**：
-  - 要求消息首部 `mtype >= 1`（否则 `-EINVAL`）且 `msgsz <= 8192`；当队列字节或条数达到 `msg_qbytes` 上限时，若设 `IPC_NOWAIT(04000)` 返回 `-EAGAIN`，否则阻塞等待或因队列被删除返 `-EIDRM`。
+  - 消息首部须满足 `mtype >= 1`，正文大小须满足 `msgsz <= msgmax`，否则返回 `-EINVAL`。入队后字节数或消息条数将超过 `msg_qbytes` 时，指定 `IPC_NOWAIT(04000)` 返回 `-EAGAIN`，否则阻塞等待，等待期间队列被删除则返回 `-EIDRM`。
 
 ---
 
 ## System V 信号量（`190..193`）
 
-全局限制（[include/kernel/sem.h](../../include/kernel/sem.h)）：`KERNEL_SEMMNI = 32000`（数组数）、`KERNEL_SEMMSL = 32000`（单数组最大信号量数）、`KERNEL_SEMMNS = 1024000000`、`KERNEL_SEMOPM = 500`（单次最大操作数组长度）、`KERNEL_SEMVMX = 32767`。
+每个 IPC 命名空间的 `/proc/sys/kernel/sem` 依次列出单个集合的信号量上限 `SEMMSL`、所有集合的信号量总数上限 `SEMMNS`、单次操作数上限 `SEMOPM`、集合数上限 `SEMMNI`。默认值依次为 `32000 1024000000 500 32000`。`semctl` 的 `IPC_INFO` 和 `SEM_INFO` 返回当前配置。单个信号量的值仍以 32767 为上限。
 
 ### `semget`
 
@@ -156,7 +156,7 @@
   int semget(key_t key, int nsems, int semflg);
   ```
 - **支持范围与限制**：
-  - 创建新信号量集时要求 `1 <= nsems <= 32000`，查找已有集时可传 `0` 但不得超过已有集合实际大小（否则 `-EINVAL`）；支持 `IPC_PRIVATE`、`IPC_CREAT`、`IPC_EXCL` 与低 9 位权限。
+  - 创建集合时要求 `1 <= nsems <= SEMMSL`，超出范围返回 `-EINVAL`。创建后将超过 `SEMMNS` 或 `SEMMNI` 时返回 `-ENOSPC`。查找已有集合可传 `0`，但不得超过 `SEMMSL` 或已有集合的实际大小。支持 `IPC_PRIVATE`、`IPC_CREAT`、`IPC_EXCL` 与低 9 位权限。
 
 ### `semctl`
 
@@ -178,7 +178,7 @@
                  const struct __kernel_timespec *timeout);
   ```
 - **参数与宏解析**：
-  - `sops`：`nsops`（`1..500`，`0` 返 `-EINVAL`，`> 500` 返 `-E2BIG`）个 `{ uint16_t sem_num; int16_t sem_op; int16_t sem_flg; }`。
+  - `sops` 指向 `nsops` 个 `{ uint16_t sem_num; int16_t sem_op; int16_t sem_flg; }`。`nsops` 为零时返回 `-EINVAL`，超过 `SEMOPM` 时返回 `-E2BIG`。
   - `sem_op`：`> 0` 增加信号值并唤醒等待者；`== 0` 等待信号值变为 `0`；`< 0` 尝试减去 `|sem_op|`，不足则阻塞（除非带有 `IPC_NOWAIT(04000)` 立即返 `-EAGAIN`）。
   - `sem_flg`：`IPC_NOWAIT(04000)` 与 `SEM_UNDO(0x1000)`（在进程退出时按净偏移原子反向回滚，防止异常死亡导致死锁）。
   - `timeout`（可空）：相对单调时钟超时上限（超时返 `-EAGAIN`）。

@@ -72,6 +72,7 @@ enum {
 #define AARCH64_SCTLR_ENFPM       (UINT64_C(1) << 34)
 
 void aarch64_enable_user_features(void);
+int aarch64_supports_aarch32_el0(void);
 uint64_t aarch64_user_hwcap(void);
 uint64_t aarch64_user_hwcap2(void);
 uint64_t aarch64_user_pstate_mask(void);

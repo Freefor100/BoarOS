@@ -50,6 +50,12 @@ unsigned kernel_keys_quota_get(enum kernel_key_quota q) { (void)q; abort(); }
 static unsigned limits[KERNEL_INOTIFY_LIMIT_COUNT];
 unsigned kernel_inotify_limit_get(enum kernel_inotify_limit q) {return limits[q];}
 void kernel_inotify_limit_set(enum kernel_inotify_limit q,unsigned v) {limits[q]=v;}
+unsigned kernel_fanotify_limit_get(struct kernel_namespace *ns,enum kernel_fan_limit kind)
+{ (void)ns;(void)kind;abort(); }
+void kernel_fanotify_limit_set(struct kernel_namespace *ns,enum kernel_fan_limit kind,unsigned v)
+{ (void)ns;(void)kind;(void)v;abort(); }
+int kernel_userns_capable(const struct kernel_credentials *cred,const struct kernel_namespace *ns,unsigned cap)
+{ (void)ns;return kernel_credentials_capable(cred,cap); }
 int kernel_keys_quota_set(enum kernel_key_quota q, unsigned v) { (void)q; (void)v; abort(); }
 size_t kernel_keys_user_stats_from(uint64_t first, struct kernel_key_user_stats *rows, size_t count)
 { (void)first; (void)rows; (void)count; abort(); }
@@ -69,12 +75,17 @@ int kernel_proc_may_inspect(kernel_pid_t pid,uint64_t id,int thread)
 { (void)pid;(void)id;(void)thread;abort(); }
 int kernel_vfs_lease_break_time(void) { abort(); }
 void kernel_vfs_set_lease_break_time(int seconds) { (void)seconds; abort(); }
+struct kernel_namespace *kernel_task_ipc_namespace(void) { return &ipc_namespace; }
+uint32_t kernel_userns_id_down(const struct kernel_namespace *ns,int g,uint32_t first,uint32_t count)
+{ (void)g; assert(!ns && count==1); return first; }
+uint64_t kernel_pipe_user_limit(int hard) { (void)hard; abort(); }
+void kernel_pipe_set_user_limit(int hard,uint64_t pages) { (void)hard; (void)pages; abort(); }
 uint32_t kernel_pipe_max_size(void) { abort(); }
 int kernel_pipe_set_max_size(uint64_t limit) { (void)limit; abort(); }
-int kernel_ipc_shm_limit_read(const struct kernel_shm_limits *limits, enum kernel_shm_limit which,
+int kernel_ipc_limit_read(const struct kernel_ipc_limits *limits, enum kernel_ipc_limit which,
     uint64_t *value)
 { (void)limits; (void)which; (void)value; abort(); }
-int kernel_ipc_shm_limit_set(struct kernel_shm_limits *limits, enum kernel_shm_limit which,
+int kernel_ipc_limit_set(struct kernel_ipc_limits *limits, enum kernel_ipc_limit which,
     uint64_t value)
 { (void)limits; (void)which; (void)value; abort(); }
 int kernel_proc_comm(kernel_pid_t p,uint64_t i,int t,char n[16],int w)

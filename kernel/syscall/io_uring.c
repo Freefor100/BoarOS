@@ -41,13 +41,14 @@ enum {
     URING_SINGLE_ISSUER = 1U << 12, URING_DEFER_TASKRUN = 1U << 13, URING_NO_MMAP = 1U << 14, URING_NO_SQARRAY = 1U << 16,
     URING_GETEVENTS = 1U, URING_EXT_ARG = 1U << 3, URING_ABS_TIMER = 1U << 5,
     URING_FIXED_FILE = 1U, URING_DRAIN = 2U, URING_LINK = 4U,
-    URING_HARDLINK = 8U, URING_ASYNC = 16U, URING_BUFFER_SELECT = 32U,
+    URING_HARDLINK = 8U, URING_ASYNC = 16U,
     URING_SKIP_SUCCESS = 64U,
     URING_CQE_BUFFER = 1U, URING_MAX_BIDS = 65536U,
     URING_CQE_MORE = 2U, URING_SQ_TASKRUN = 4U, URING_CQ_OVERFLOW = 2U, URING_CQ_EVENTFD_DISABLED = 1U,
     URING_TIMEOUT_ABS = 1U, URING_TIMEOUT_UPDATE = 2U, URING_TIMEOUT_BOOT = 4U,
     URING_TIMEOUT_REAL = 8U, URING_TIMEOUT_ETIME_SUCCESS = 32U,
-    URING_TIMEOUT_IMMEDIATE_ARG = 128U,
+    URING_TIMEOUT_MULTISHOT = 64U, URING_TIMEOUT_IMMEDIATE_ARG = 128U,
+    URING_CQE_SOCK_NONEMPTY = 4U,
     URING_FILE_BATCH = 8, URING_FILE_SPARES = 32, URING_ORDER_BATCH = 16,
     URING_MAX_SQ = 32768U, URING_MAX_CQ = 65536U,
     URING_ENFILE = 23, URING_EBADFD = 77, URING_ETIME = 62,
@@ -56,9 +57,9 @@ enum {
     URING_OP_NOP = 0, URING_OP_READV, URING_OP_WRITEV, URING_OP_FSYNC,
     URING_OP_READ_FIXED, URING_OP_WRITE_FIXED,
     URING_OP_POLL_ADD = 6, URING_OP_POLL_REMOVE = 7, URING_OP_SENDMSG = 9, URING_OP_TIMEOUT = 11,
-    URING_OP_TIMEOUT_REMOVE = 12, URING_OP_ASYNC_CANCEL = 14, URING_OP_LINK_TIMEOUT,
+    URING_OP_TIMEOUT_REMOVE = 12, URING_OP_ACCEPT, URING_OP_ASYNC_CANCEL, URING_OP_LINK_TIMEOUT,
     URING_OP_READ = 22, URING_OP_WRITE = 23,
-    URING_OP_FADVISE = 24, URING_OP_MADVISE, URING_OP_PROVIDE_BUFFERS = 31,
+    URING_OP_FADVISE = 24, URING_OP_MADVISE, URING_OP_RECV = 27, URING_OP_PROVIDE_BUFFERS = 31,
     URING_OP_REMOVE_BUFFERS, URING_OP_URING_CMD = 46,
     URING_OP_OPENAT = 18, URING_OP_CLOSE = 19, URING_OP_OPENAT2 = 28,
     URING_OP_SPLICE = 30, URING_OP_TEE = 33,
@@ -147,7 +148,7 @@ struct uring_buffer_group {
     struct kernel_avl_node node;
     struct uring_buffer_group *next;
     struct uring_buffer_range *head, **tail;
-    uint32_t entries;
+    uint32_t entries, borrowed;
 };
 struct uring_fixed_buffer {
     uint64_t address, length;
@@ -198,7 +199,7 @@ struct kernel_io_uring {
     struct uring_restrictions restrictions;
     uint16_t next_personality;
     struct uring_overflow *overflow, **overflow_tail, *file_spares;
-    unsigned spare_count;
+    unsigned spare_count, overflow_count;
     struct uring_shared *shared;
     uint32_t flags, sq_entries, cq_entries, sqe_size, cqe_size, sq_array;
     uint32_t sq_head, cq_head, cq_tail, cq_reserved, dropped;
@@ -234,11 +235,26 @@ struct uring_pending {
     struct kernel_avl_node deadline_node, data_node;
     struct uring_order order;
     struct kernel_wait_node watch;
-    uint64_t data, deadline;
-    uint32_t events, zcrx_remaining;
+    uint64_t data, interval;
+    union { uint32_t events, repeats; };
+    uint32_t zcrx_remaining;
+    unsigned multishot_timer : 1, socket_work : 1;
     unsigned zcrx : 1, zcrx_bounded : 1;
     unsigned queued : 1, active : 1, canceled : 1, busy : 1, dirty : 1;
     unsigned realtime : 1, uses_realtime : 1, file_work : 1;
+};
+/* Only multishot socket operations need the submitting task's resources.
+ * Keep the inline file batch and ordinary poll/timer requests compact. */
+struct uring_socket_request {
+    struct uring_pending pending;
+    struct uring_sqe sqe;
+    struct kernel_task *task;
+    struct kernel_files files;
+    const struct kernel_credentials *credentials;
+    struct uring_socket_request *next, *previous;
+    struct kernel_wait_token drain, quiesce;
+    struct uring_buffer_range *recycle;
+    bool try_first, nowait, paused;
 };
 static void stop_worker(struct kernel_io_uring *);
 static int stop_file_worker(struct kernel_io_uring *);
@@ -334,6 +350,7 @@ static void flush_overflow(struct kernel_io_uring *ring)
                    cq_ready(ring) + ring->cq_reserved < ring->cq_entries) {
                 struct uring_overflow *entry = ring->overflow;
                 ring->overflow = entry->next;
+                ring->overflow_count--;
                 publish_locked(ring, &entry->event);
                 entry->next = released;
                 released = entry;
@@ -759,7 +776,7 @@ static int provide_buffers(struct kernel_io_uring *ring, const struct uring_sqe 
             }
         }
         if (!result) {
-            if (count > URING_MAX_BIDS - group->entries) result = -KERNEL_EOVERFLOW;
+            if (count > URING_MAX_BIDS - group->entries - group->borrowed) result = -KERNEL_EOVERFLOW;
             else {
                 *group->tail = range;
                 group->tail = &range->next;
@@ -834,6 +851,60 @@ static int select_buffer(struct kernel_io_uring *ring, uint16_t id, uint64_t *ad
     }
     if (retired) kernel_heap_release(ring->heap, retired);
     return 0;
+}
+
+/* The worker must drop submit_lock before touching the socket or user pages.
+ * A concurrent reader can consume readiness. Reserve room for returning this
+ * exact buffer, including its original length, even if another task supplies
+ * more buffers during the copy. Reuse the split record across successful shots. */
+static int borrow_recv_buffer(struct uring_socket_request *op, struct uring_sqe *sqe,
+    struct uring_buffer_group **claimed)
+{
+    struct kernel_io_uring *ring = op->pending.ring;
+    struct uring_buffer_range *retired = NULL;
+    {
+        KERNEL_LOCK_SCOPE(guard);
+        kernel_mutex_lock(&ring->submit_lock, &guard);
+        struct uring_buffer_group *group = buffer_group(ring, sqe->buffer);
+        if (!group || !group->head) return -KERNEL_ENOBUFS;
+        struct uring_buffer_range *range = group->head;
+        if (range->count == 1) {
+            group->head = range->next;
+            if (!group->head) group->tail = &group->head;
+            group->entries--;
+            retired = op->recycle;
+            op->recycle = range;
+        } else {
+            if (!op->recycle && kernel_heap_allocate(ring->heap, sizeof(*range),
+                    (void **)&op->recycle)) return -KERNEL_ENOMEM;
+            *op->recycle = *range;
+            op->recycle->count = 1;
+            trim_buffer_range(group, 1);
+        }
+        group->borrowed++;
+        *claimed = group;
+    }
+    if (retired) kernel_heap_release(ring->heap, retired);
+    sqe->address = op->recycle->address;
+    if (!sqe->length || sqe->length > op->recycle->length) sqe->length = op->recycle->length;
+    return 0;
+}
+
+static void finish_recv_buffer(struct uring_socket_request *op,
+    struct uring_buffer_group *group, int result, struct uring_completion *cqe)
+{
+    struct uring_buffer_range *range = op->recycle;
+    KERNEL_LOCK_SCOPE(guard);
+    kernel_mutex_lock(&op->pending.ring->submit_lock, &guard);
+    group->borrowed--;
+    if (result > 0) cqe->flags = URING_CQE_BUFFER | range->first << 16;
+    else {
+        range->next = group->head;
+        if (!group->head) group->tail = &range->next;
+        group->head = range;
+        group->entries++;
+        op->recycle = NULL;
+    }
 }
 static int pin_operand_fd(struct kernel_io_uring *ring, struct kernel_files *files,
     unsigned slot, int fixed_file, struct kernel_open_file_description **file)
@@ -1014,7 +1085,8 @@ static int validate_sqe(const struct kernel_io_uring *ring, const struct uring_s
     if (!opcode_supported(sqe->opcode) || (sqe->flags & ~known) ||
         (sqe->flags & (URING_LINK|URING_HARDLINK)) == (URING_LINK|URING_HARDLINK))
         return -KERNEL_EINVAL;
-    if ((sqe->flags & URING_BUFFER_SELECT) && sqe->opcode != URING_OP_READ)
+    if ((sqe->flags & URING_BUFFER_SELECT) && sqe->opcode != URING_OP_READ &&
+        sqe->opcode != URING_OP_RECV)
         return -KERNEL_EOPNOTSUPP;
     const struct uring_restrictions *res = &ring->restrictions;
     if (res->operations_restricted &&
@@ -1141,6 +1213,7 @@ static struct uring_overflow *publish_completion_locked(struct kernel_io_uring *
         spare->next = NULL;
         *ring->overflow_tail = spare;
         ring->overflow_tail = &spare->next;
+        ring->overflow_count++;
         __atomic_store_n(&ring->has_overflow, 1, __ATOMIC_RELEASE);
         spare = NULL;
         __atomic_fetch_or(&ring->shared->sq_flags, deferred ? URING_SQ_TASKRUN : URING_CQ_OVERFLOW,
@@ -1224,7 +1297,7 @@ static void attach_pending_locked(struct kernel_io_uring *ring, struct uring_pen
     request->data_node = (struct kernel_avl_node){.key=request->data, .height=1};
     ring->pending_by_data = kernel_avl_insert_node(ring->pending_by_data, &request->data_node);
     if (!request->file && !request->file_work) {
-        request->deadline_node = (struct kernel_avl_node){.key=request->deadline, .height=1};
+        request->deadline_node.height = 1;
         struct kernel_avl_node **timers = &ring->timers[request->realtime];
         *timers = kernel_avl_insert_node(*timers, &request->deadline_node);
         ring->work_generation++;
@@ -1277,10 +1350,17 @@ static void drain_operands(struct kernel_io_uring *ring, struct kernel_files *fi
 }
 
 static struct uring_pending *next_work_locked(struct kernel_io_uring *ring, uint64_t now,
-    uint64_t wall, struct kernel_avl_node *current, struct kernel_avl_node *absolute)
+    uint64_t wall, struct kernel_avl_node *current, struct kernel_avl_node *absolute,
+    bool after_socket)
 {
+    /* A permanently readable socket can requeue on every shot. Give a due
+     * timer a turn before draining more work, but never bypass cancellation
+     * of a timer which is already linked into the work queue. */
+    struct uring_pending *due = current && current->key <= now ? timer_from_node(current) :
+        absolute && absolute->key <= wall ? timer_from_node(absolute) : NULL;
     struct uring_pending *request = ring->work_head;
-    if (request) {
+    if (after_socket && due && !due->queued && !ring->stopping) request = due;
+    else if (request) {
         ring->work_head = request->work_next;
         if (!ring->work_head) ring->work_tail = &ring->work_head;
         request->work_next = NULL;
@@ -1289,8 +1369,7 @@ static struct uring_pending *next_work_locked(struct kernel_io_uring *ring, uint
         request=ring->pending;
         while (request && request->file_work) request=request->next;
     }
-    else if (current && current->key <= now) request = timer_from_node(current);
-    else if (absolute && absolute->key <= wall) request = timer_from_node(absolute);
+    else request = due;
     if (request) {
         request->busy = 1;
         request->dirty = 0;
@@ -1364,8 +1443,239 @@ static void run_zcrx(struct uring_pending *request)
     if (finished) kernel_heap_release(ring->heap,request);
 }
 
+/* A multishot event needs an actual slot. Keep the request's single overflow
+ * record for its final completion. With DEFER_TASKRUN, account for the slots
+ * already promised to deferred results before appending another one. */
+static bool post_more_locked(struct uring_pending *request,
+    const struct uring_completion *event, struct uring_overflow **extra)
+{
+    struct kernel_io_uring *ring = request->ring;
+    unsigned used = cq_ready(ring) + ring->cq_reserved;
+    if (used >= ring->cq_entries || ring->overflow_count >= ring->cq_entries - used) return false;
+    bool deferred = ring->flags & URING_DEFER_TASKRUN;
+    if (deferred ? !*extra : ring->overflow != NULL) return false;
+    struct uring_completion cqe = *event;
+    cqe.flags |= URING_CQE_MORE;
+    if (deferred) *extra = publish_completion_locked(ring, &cqe, *extra, true);
+    else {
+        publish_locked(ring, &cqe);
+        __atomic_store_n(&ring->shared->cq_tail, ring->cq_tail, __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
+/* A task cannot move its address space or descriptor table until the last
+ * worker has returned its borrow. No permanent MM reference can pin a ring
+ * through its own mapping. files_access nests outside cq_lock. */
+void kernel_io_uring_cancel_sockets(struct kernel_task *task)
+{
+    KERNEL_IRQ_SCOPE(irq);
+    for (;;) {
+        struct kernel_wait_token token;
+        {
+            KERNEL_RAW_SCOPE(access, &task->files_access);
+            struct uring_socket_request *op = task->uring_sockets;
+            if (!op) return;
+            if (kernel_wait_prepare(NULL, 0, 0, &token)) __builtin_trap();
+            op->drain = token;
+            struct kernel_io_uring *ring = op->pending.ring;
+            {
+                KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+                op->pending.canceled = 1;
+                queue_work_locked(&op->pending);
+            }
+            wake_queue(&ring->work);
+        }
+        enum kernel_wait_wake_reason reason;
+        if (kernel_wait_park_and_finish(&token, &reason)) __builtin_trap();
+    }
+}
+
+static void release_socket_request(struct uring_socket_request *op)
+{
+    struct kernel_task *task = op->task;
+    struct kernel_wait_token token;
+    if (op->recycle) kernel_heap_release(op->pending.ring->heap, op->recycle);
+    kernel_credentials_put(op->credentials);
+    /* The task still owns the same table, so this is never the final put. */
+    if (kernel_files_release(&op->files)) __builtin_trap();
+    {
+        KERNEL_RAW_SCOPE(access, &task->files_access);
+        if (op->previous) op->previous->next = op->next;
+        else __atomic_store_n(&task->uring_sockets, op->next, __ATOMIC_RELEASE);
+        if (op->next) op->next->previous = op->previous;
+        token = op->drain;
+    }
+    if (token.task && kernel_wait_notify(&token, KERNEL_WAIT_WOKEN)) __builtin_trap();
+}
+
+/* Keep the original accept requests intact until file-table replacement
+ * succeeds. files_access pins each list entry, cq_lock serializes pause
+ * against the worker's decision to start a descriptor installation. */
+void kernel_io_uring_pause_accepts(struct kernel_task *task, bool pause)
+{
+    KERNEL_IRQ_SCOPE(irq);
+    for (;;) {
+        struct kernel_wait_token token = {0};
+        {
+            KERNEL_RAW_SCOPE(access, &task->files_access);
+            for (struct uring_socket_request *op = task->uring_sockets; op; op = op->next) {
+                if (op->sqe.opcode != URING_OP_ACCEPT) continue;
+                struct uring_pending *request = &op->pending;
+                struct kernel_io_uring *ring = request->ring;
+                {
+                    KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+                    if (!request->active || op->paused == pause) continue;
+                    op->paused = pause;
+                    if (!pause) queue_work_locked(request);
+                    else if (request->busy) {
+                        if (kernel_wait_prepare(NULL, 0, 0, &token)) __builtin_trap();
+                        op->quiesce = token;
+                        break;
+                    }
+                }
+                if (!pause) wake_queue(&ring->work);
+            }
+        }
+        if (!token.task) return;
+        /* Revisit the live list after sleeping. A request can finish and
+         * unlink itself before this task runs again. */
+        enum kernel_wait_wake_reason reason;
+        if (kernel_wait_park_and_finish(&token, &reason)) __builtin_trap();
+    }
+}
+
+static void socket_shot_done_locked(struct uring_socket_request *op)
+{
+    op->pending.busy = 0;
+    if (op->quiesce.task) {
+        if (kernel_wait_notify(&op->quiesce, KERNEL_WAIT_WOKEN)) __builtin_trap();
+        op->quiesce = (struct kernel_wait_token){0};
+    }
+}
+
+static int issue_socket_shot(struct uring_socket_request *op, struct uring_completion *event)
+{
+    struct uring_sqe sqe = op->sqe;
+    struct uring_buffer_group *claimed = NULL;
+    if (sqe.opcode == URING_OP_RECV) {
+        int error = borrow_recv_buffer(op, &sqe, &claimed);
+        if (error) return error;
+    }
+    const struct kernel_credentials *saved = kernel_credentials_override(op->credentials);
+    struct kernel_io_context *io = kernel_io_context_current();
+    io->account_task = op->task;
+    int result = (int)kernel_io_uring_socket_execute(&op->files, &op->task->mm, &sqe, &op->pending.file);
+    io->account_task = NULL;
+    kernel_credentials_override(saved);
+    if (claimed) finish_recv_buffer(op, claimed, result, event);
+    return result;
+}
+
+static void run_socket_shot(struct uring_socket_request *op)
+{
+    struct uring_pending *request = &op->pending;
+    struct kernel_io_uring *ring = request->ring;
+    struct uring_completion event = {.data=request->data};
+    struct uring_overflow *extra = NULL;
+    bool accept = op->sqe.opcode == URING_OP_ACCEPT;
+    bool canceled;
+    {
+        KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+        canceled = request->canceled || ring->stopping;
+        if (op->paused && !canceled) {
+            socket_shot_done_locked(op);
+            return;
+        }
+    }
+    bool ready = !canceled && (op->try_first ||
+        (kernel_open_file_poll(request->file, request->events, NULL) & request->events));
+    int result = ready ? issue_socket_shot(op, &event) : -KERNEL_EAGAIN;
+    op->try_first = false;
+    bool success = accept ? result >= 0 : result > 0;
+    bool more = success;
+    uint32_t pending = 0;
+    if (success) {
+        /* For RECV optlen is a cumulative limit. Linux checks it after
+         * each transfer, including an indivisible final datagram. */
+        if (!accept && op->sqe.file_index) {
+            if ((unsigned)result >= op->sqe.file_index) more = false;
+            else op->sqe.file_index -= result;
+        }
+        pending = kernel_open_file_poll(request->file, request->events, NULL) & request->events;
+        if ((pending & KERNEL_POLLIN) && (accept ||
+            (kernel_socket_is_stream(kernel_open_file_socket(request->file)) &&
+             kernel_socket_readable_bytes(kernel_open_file_socket(request->file)) > 0)))
+            event.flags |= URING_CQE_SOCK_NONEMPTY;
+        if (more && (ring->flags & URING_DEFER_TASKRUN))
+            (void)completion_reserve_overflow(ring, &extra);
+    }
+    bool finished = false;
+    {
+        KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+        socket_shot_done_locked(op);
+        canceled = request->canceled || ring->stopping;
+        if (!success && canceled) result = -KERNEL_ECANCELED;
+        if (result == -KERNEL_EAGAIN && !op->nowait) {
+            if (request->dirty) queue_work_locked(request);
+            return;
+        }
+        event.result = result;
+        if (more && post_more_locked(request, &event, &extra)) {
+            /* Requeue at the tail for fairness. An in-flight success still
+             * belongs to userspace if cancellation raced with its copyout. */
+            if (pending || op->nowait || canceled || request->dirty) queue_work_locked(request);
+        } else {
+            detach_pending_locked(request);
+            finished = true;
+        }
+    }
+    if (extra) kernel_heap_release(ring->heap, extra);
+    if (finished) {
+        if (kernel_wait_node_remove_sync(&request->watch)) __builtin_trap();
+        retire_operand(ring, &request->file);
+        release_socket_request(op);
+        complete_sqe(ring, &event, request->spare, CQ_WORKER, &request->order);
+        kernel_heap_release(ring->heap, op);
+    }
+    notify_batch(ring, 1, true, true);
+}
+
+static bool repeat_timer(struct uring_pending *request)
+{
+    struct kernel_io_uring *ring = request->ring;
+    struct uring_completion event = {.data=request->data, .result=-URING_ETIME};
+    struct uring_overflow *extra = NULL;
+    if (ring->flags & URING_DEFER_TASKRUN) (void)completion_reserve_overflow(ring, &extra);
+    bool repeat;
+    {
+        KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+        repeat = !ring->stopping && !request->canceled &&
+            post_more_locked(request, &event, &extra);
+        if (repeat) {
+            if (request->repeats) request->repeats--;
+            struct kernel_avl_node **timers = &ring->timers[request->realtime];
+            *timers = kernel_avl_remove_node(*timers, &request->deadline_node);
+            request->realtime = 0;
+            request->deadline_node = (struct kernel_avl_node){
+                .key=kernel_time_monotonic_after(request->interval), .height=1};
+            ring->timers[0] = kernel_avl_insert_node(ring->timers[0], &request->deadline_node);
+            request->busy = 0;
+            ring->expired_timeouts++;
+        }
+    }
+    if (extra) kernel_heap_release(ring->heap, extra);
+    if (repeat) notify_batch(ring, 1, true, true);
+    return repeat;
+}
+
 static void run_pending(struct uring_pending *request)
 {
+    if (request->socket_work) {
+        run_socket_shot((void *)request);
+        return;
+    }
+    if (request->multishot_timer && request->repeats != 1 && repeat_timer(request)) return;
     if (request->zcrx) {
         run_zcrx(request);
         return;
@@ -1411,6 +1721,7 @@ static void run_pending(struct uring_pending *request)
 static void ring_worker(void *context)
 {
     struct kernel_io_uring *ring = context;
+    bool after_socket = false;
     for (;;) {
         uint64_t now = kernel_time_monotonic_ns();
         uint64_t deadline = 0, observed;
@@ -1423,7 +1734,8 @@ static void ring_worker(void *context)
             struct kernel_avl_node *absolute = kernel_avl_first(ring->timers[1]);
             uint64_t wall = absolute ? kernel_time_realtime_ns() : 0;
             have_wall = absolute != NULL;
-            request = next_work_locked(ring, now, wall, current, absolute);
+            request = next_work_locked(ring, now, wall, current, absolute, after_socket);
+            after_socket = request && request->socket_work;
             if (!request && ring->stopping) return;
             if (!request && absolute && (!current || absolute->key - wall < current->key - now)) {
                 deadline = absolute->key;
@@ -1489,9 +1801,16 @@ static void stop_worker(struct kernel_io_uring *ring)
     ring->worker_state = 0;
 }
 
-static bool is_deferred(unsigned opcode)
+static bool socket_multishot(const struct uring_sqe *sqe)
 {
-    return opcode == URING_OP_POLL_ADD || opcode == URING_OP_TIMEOUT || opcode == URING_OP_RECV_ZC;
+    return (sqe->opcode == URING_OP_ACCEPT && (sqe->ioprio & URING_ACCEPT_MULTISHOT)) ||
+        (sqe->opcode == URING_OP_RECV && (sqe->ioprio & URING_RECV_MULTISHOT));
+}
+
+static bool is_deferred(const struct uring_sqe *sqe)
+{
+    return sqe->opcode == URING_OP_POLL_ADD || sqe->opcode == URING_OP_TIMEOUT ||
+        sqe->opcode == URING_OP_RECV_ZC || socket_multishot(sqe);
 }
 
 static int import_timeout(struct kernel_mm *mm, uint64_t argument, unsigned flags, uint64_t *value)
@@ -1510,16 +1829,19 @@ static int import_timeout(struct kernel_mm *mm, uint64_t argument, unsigned flag
     return 0;
 }
 
-static int prepare_timeout(struct kernel_mm *mm, const struct uring_sqe *sqe, uint64_t *deadline)
+static int prepare_timeout(struct kernel_mm *mm, const struct uring_sqe *sqe, uint64_t *value)
 {
     unsigned flags = sqe->op_flags;
-    if (sqe->length != 1 || sqe->offset || sqe->extra[0] || sqe->extra[1] ||
+    bool multi = flags & URING_TIMEOUT_MULTISHOT;
+    if (sqe->length != 1 || (!multi && sqe->offset) || sqe->extra[0] || sqe->extra[1] ||
+        (multi && ((flags & URING_TIMEOUT_ABS) || sqe->opcode != URING_OP_TIMEOUT)) ||
         (flags & ~(URING_TIMEOUT_ABS | URING_TIMEOUT_BOOT | URING_TIMEOUT_REAL |
-                    URING_TIMEOUT_ETIME_SUCCESS | URING_TIMEOUT_IMMEDIATE_ARG)) ||
+                    URING_TIMEOUT_ETIME_SUCCESS | URING_TIMEOUT_MULTISHOT | URING_TIMEOUT_IMMEDIATE_ARG)) ||
         (flags & (URING_TIMEOUT_BOOT | URING_TIMEOUT_REAL)) ==
             (URING_TIMEOUT_BOOT | URING_TIMEOUT_REAL)) return -KERNEL_EINVAL;
-    int error = import_timeout(mm, sqe->address, flags, deadline);
-    if (!error && !(flags & URING_TIMEOUT_ABS)) *deadline = kernel_time_monotonic_after(*deadline);
+    int error = import_timeout(mm, sqe->address, flags, value);
+    if (!error && !(flags & (URING_TIMEOUT_ABS | URING_TIMEOUT_MULTISHOT)))
+        *value = kernel_time_monotonic_after(*value);
     return error;
 }
 
@@ -1528,8 +1850,15 @@ static void initialize_timer(struct uring_pending *request, struct kernel_io_uri
 {
     request->ring = ring;
     request->data = sqe->data;
-    request->deadline = deadline;
     request->spare = spare;
+    if (sqe->opcode != URING_OP_TIMEOUT && sqe->opcode != URING_OP_LINK_TIMEOUT) return;
+    request->multishot_timer = !!(sqe->op_flags & URING_TIMEOUT_MULTISHOT);
+    request->repeats = (uint32_t)sqe->offset;
+    if (request->multishot_timer) {
+        request->interval = deadline;
+        deadline = kernel_time_monotonic_after(deadline);
+    }
+    request->deadline_node.key = deadline;
     request->uses_realtime = !!(sqe->op_flags & URING_TIMEOUT_REAL);
     request->realtime = request->uses_realtime && (sqe->op_flags & URING_TIMEOUT_ABS);
 }
@@ -1552,7 +1881,24 @@ static int defer_sqe(struct kernel_io_uring *ring, struct kernel_mm *mm,
         *result = prepare_timeout(mm, linked, &linked_deadline);
         if (*result) return 0;
     }
-    if (sqe->opcode == URING_OP_RECV_ZC) {
+    bool socket_work = socket_multishot(sqe), poll_first = false, nowait = false;
+    if (socket_work || sqe->opcode == URING_OP_RECV_ZC) {
+        if (socket_work) {
+            if (!kernel_open_file_socket(*file)) {
+                *result = -KERNEL_ENOTSOCK;
+                return 0;
+            }
+            bool accept = sqe->opcode == URING_OP_ACCEPT;
+            poll_first = sqe->ioprio & (accept ? URING_ACCEPT_POLL_FIRST : URING_RECV_POLL_FIRST);
+            nowait = accept ? (sqe->ioprio & URING_ACCEPT_DONTWAIT) :
+                (sqe->op_flags & KERNEL_SOCKET_MSG_DONTWAIT);
+            /* POLL_FIRST skips even an immediately available transfer. Linux
+             * returns EAGAIN instead of arming poll if NOWAIT forbids retry. */
+            if (poll_first && nowait) {
+                *result = -KERNEL_EAGAIN;
+                return 0;
+            }
+        }
         events = KERNEL_POLLIN | KERNEL_POLLERR | KERNEL_POLLHUP;
         kernel_open_file_poll(*file, events, &queue);
         if (!queue) { *result = -KERNEL_ENOTSOCK; return 0; }
@@ -1576,7 +1922,8 @@ static int defer_sqe(struct kernel_io_uring *ring, struct kernel_mm *mm,
     if (*result) return 0;
     KERNEL_NO_RECLAIM_IO;
     struct uring_pending *pending = NULL;
-    if (kernel_heap_allocate_zeroed(ring->heap,1,sizeof(*pending),(void **)&pending)) {
+    size_t bytes = socket_work ? sizeof(struct uring_socket_request) : sizeof(*pending);
+    if (kernel_heap_allocate_zeroed(ring->heap,1,bytes,(void **)&pending)) {
         *result = -KERNEL_ENOMEM;
         return 0;
     }
@@ -1592,8 +1939,27 @@ static int defer_sqe(struct kernel_io_uring *ring, struct kernel_mm *mm,
         timer->peer = pending;
         pending->peer = timer;
     }
+    if (socket_work) {
+        struct uring_socket_request *op = (void *)pending;
+        struct kernel_task *task = kernel_task_current();
+        if (kernel_files_acquire(&op->files, &task->files)) {
+            kernel_heap_release(ring->heap, pending);
+            *result = -KERNEL_EIO;
+            return 0;
+        }
+        op->task = task;
+        op->sqe = *sqe;
+        op->credentials = kernel_credentials_get(kernel_credentials_current());
+        op->try_first = !poll_first;
+        op->nowait = nowait;
+        pending->socket_work = 1;
+        KERNEL_RAW_SCOPE(access, &task->files_access);
+        op->next = task->uring_sockets;
+        if (op->next) op->next->previous = op;
+        __atomic_store_n(&task->uring_sockets, op, __ATOMIC_RELEASE);
+    }
     pending->file = *file;
-    pending->events = events;
+    if (queue) pending->events = events;
     pending->zcrx = sqe->opcode == URING_OP_RECV_ZC;
     pending->zcrx_remaining = sqe->length;
     pending->zcrx_bounded = sqe->length != 0;
@@ -1610,6 +1976,7 @@ static int defer_sqe(struct kernel_io_uring *ring, struct kernel_mm *mm,
         }
         kernel_wait_node_init_callback(&pending->watch,poll_wake,pending);
         pending->watch.event_mask = kernel_signal_fd_mask(*file);
+        if (socket_work) pending->watch.readiness_mask = events;
         kernel_wait_queue_add(queue,&pending->watch);
     }
     *file = NULL;
@@ -1633,10 +2000,11 @@ static int cancel_pending(struct kernel_io_uring *ring, struct kernel_mm *mm, co
     if (sqe->length || (!update && (flags || sqe->offset)) ||
         (update && (flags & ~(URING_TIMEOUT_ABS | URING_TIMEOUT_UPDATE | URING_TIMEOUT_IMMEDIATE_ARG))))
         return -KERNEL_EINVAL;
-    uint64_t replacement = 0;
+    uint64_t replacement = 0, interval = 0;
     if (update) {
         int error = import_timeout(mm, sqe->offset, flags, &replacement);
         if (error) return error;
+        interval = replacement;
         if (!(flags & URING_TIMEOUT_ABS)) replacement = kernel_time_monotonic_after(replacement);
     }
     int result = -KERNEL_ENOENT;
@@ -1652,14 +2020,16 @@ static int cancel_pending(struct kernel_io_uring *ring, struct kernel_mm *mm, co
              node = kernel_avl_next(ring->pending_by_data, node)) {
             struct uring_pending *request = (void *)((char *)node - offsetof(struct uring_pending, data_node));
             if (request->canceled || (request->file_work && sqe->opcode!=URING_OP_ASYNC_CANCEL) ||
-                (sqe->opcode == URING_OP_POLL_REMOVE && !request->file) ||
+                (sqe->opcode == URING_OP_POLL_REMOVE && (!request->file || request->socket_work)) ||
                 (sqe->opcode == URING_OP_TIMEOUT_REMOVE && request->file)) continue;
             if (update) {
                 if (request->busy) return -KERNEL_EALREADY;
                 struct kernel_avl_node **old = &ring->timers[request->realtime];
                 *old = kernel_avl_remove_node(*old, &request->deadline_node);
                 request->realtime = request->uses_realtime && (flags & URING_TIMEOUT_ABS);
-                request->deadline = replacement;
+                /* A Linux timeout update clears off, removing the repeat bound. */
+                request->repeats = 0;
+                request->interval = interval;
                 request->deadline_node = (struct kernel_avl_node){.key=replacement, .height=1};
                 struct kernel_avl_node **timers = &ring->timers[request->realtime];
                 *timers = kernel_avl_insert_node(*timers, &request->deadline_node);
@@ -2570,7 +2940,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
                     break;
                 }
             }
-            bool deferred=is_deferred(entry->sqe.opcode) || entry->sqe.opcode==URING_OP_LINK_TIMEOUT;
+            bool deferred=is_deferred(&entry->sqe) || entry->sqe.opcode==URING_OP_LINK_TIMEOUT;
             if (deferred)
                 completion_unstage(ring, call);
             else if (!call->staged_completions)
@@ -2593,7 +2963,8 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             if (!entry->error && (entry->sqe.flags&URING_DRAIN) && ring->drain_disabled)
                 entry->error=-KERNEL_EOPNOTSUPP;
             if (!entry->error && (entry->sqe.flags&(URING_ASYNC|URING_DRAIN)) &&
-                !worker_opcode(entry->sqe.opcode))
+                !worker_opcode(entry->sqe.opcode) &&
+                ((entry->sqe.flags & URING_DRAIN) || !socket_multishot(&entry->sqe)))
                 entry->error=-KERNEL_EOPNOTSUPP;
             entry->order.previous=NULL;
             entry->order.drain=(entry->sqe.flags & URING_DRAIN) && !entry->error;
@@ -2646,7 +3017,8 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
             gated=order_blocked_locked(ring,&entry->order);
         }
-        bool ordered=gated || (entry->sqe.flags&(URING_ASYNC|URING_DRAIN));
+        bool ordered=gated || ((entry->sqe.flags&(URING_ASYNC|URING_DRAIN)) &&
+            !socket_multishot(&entry->sqe));
         bool file_io=file_opcode(entry->sqe.opcode);
         bool eligible=file_operation(entry);
         unsigned chain=1;
@@ -2736,7 +3108,7 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
                     &entry->file_in, entry->extension, entry->buffers, &cqe);
             } else if (linked && entry->sqe.opcode != URING_OP_POLL_ADD) {
                 result = -KERNEL_EOPNOTSUPP;
-            } else if (is_deferred(entry->sqe.opcode))
+            } else if (is_deferred(&entry->sqe))
                 deferred = defer_sqe(ring, mm, &entry->sqe, &entry->file, entry->spare, &result,
                     linked ? &linked->sqe : NULL, linked ? linked->spare : NULL,
                     &entry->order,linked?&linked->order:NULL);
@@ -2852,10 +3224,11 @@ static int wait_cq(struct kernel_io_uring *ring, struct kernel_task *task,
                 timeouts=ring->expired_timeouts;
                 started=true;
             }
-            if ((int32_t)(ring->cq_tail-target)>=0 || timeouts!=ring->expired_timeouts) break;
-            /* A worker can append deferred completions between flush and
-             * registration. Drain available entries before going to sleep. */
+            if ((int32_t)(ring->cq_tail-target)>=0) break;
+            /* A worker can append a deferred timeout after flush_overflow().
+             * Publish it before treating the timeout count as a wakeup. */
             if (ring->overflow && ready + ring->cq_reserved < ring->cq_entries) continue;
+            if (timeouts!=ring->expired_timeouts) break;
             if (immediate || kernel_signal_has_pending(task)) {
                 error = cq_ready(ring) ? 0 : immediate ? -URING_ETIME : -KERNEL_EINTR;
                 break;

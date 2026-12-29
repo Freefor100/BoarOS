@@ -283,6 +283,9 @@ enum physical_page_status physical_page_reference_count(
     const struct physical_page_allocator *allocator,
     uint64_t address,
     uint32_t *references);
+/* Caller holds a resident private anonymous base page. */
+int physical_page_mark_cold(struct physical_page_allocator *,uint64_t address);
+int physical_page_is_cold(const struct physical_page_allocator *,uint64_t address);
 /* Bit i reports that addresses[i] has one reference. Hold the existing
  * owners and exclude new borrowers if the result is used to retire pages. */
 unsigned physical_page_exclusive_mask(const struct physical_page_allocator *,

@@ -50,11 +50,20 @@ enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h, size_t size,
 void kernel_heap_release(struct kernel_heap *h, void *data)
 { assert(h == &heap && data && allocations); allocations--; free(data); }
 int kernel_proc_maps_snapshot(kernel_pid_t pid, uint64_t identity,
-    struct kernel_heap *h, struct kernel_mm_proc_map **rows, uint32_t *count)
+    struct kernel_heap *h, struct kernel_mm_proc_map **rows, uint32_t *count,
+    struct kernel_mm_proc_smap **details)
 {
     assert(pid == 42 && identity == 17 && !*rows);
-    if (kernel_heap_allocate(h, sizeof(fixture), (void **)rows)) return -KERNEL_ENOMEM;
+    size_t size=sizeof(fixture)+(details?6*sizeof(**details):0);
+    if (kernel_heap_allocate(h, size, (void **)rows)) return -KERNEL_ENOMEM;
     memcpy(*rows, fixture, sizeof(fixture)); *count = 6; references++;
+    if(details) {
+        *details=(void *)(*rows+6);
+        memset(*details,0,6*sizeof(**details));
+        (*details)[0].maximum_permissions=KERNEL_MM_READ|KERNEL_MM_WRITE;
+        (*details)[0].resident=4096;
+        (*details)[1].swapped=4096;
+    }
     return 0;
 }
 int kernel_proc_io_snapshot(kernel_pid_t pid, uint64_t identity,
@@ -160,7 +169,11 @@ static void directory_views(void)
     uint64_t flags_inode;
     assert(!proc_lookup(&instance,PROC_ROOT_INODE,"kpageflags",10,&flags_inode,&mode));
     assert(flags_inode==PROC_KPAGEFLAGS_INODE && mode==(KERNEL_VFS_S_IFREG | 0400));
-    assert(proc_dir_entry(&file,10,&next,&ino,&type,name,sizeof(name))==1);
+    for(next=2;next<PROC_ROOT_STATIC_COUNT;) {
+        uint64_t position=next;
+        assert(proc_dir_entry(&file,position,&next,&ino,&type,name,sizeof(name))==1 && next>position);
+        if(ino==flags_inode)break;
+    }
     assert(!strcmp(name,"kpageflags") && ino==flags_inode && type==8);
     assert(proc_dir_entry(&file,PROC_ROOT_STATIC_COUNT,&next,&ino,&type,name,sizeof(name))==1);
     assert(!strcmp(name,"1") && next==PROC_ROOT_STATIC_COUNT+1 && ino==first);
@@ -246,6 +259,15 @@ int main(void)
                 assert(!strcmp(name,process_only[i]) && inode==entry && type==8U);
             }
         }
+        const char *common_tail[]={"oom_score_adj","smaps"};
+        for(unsigned i=0;i<2;i++) {
+            uint64_t entry;
+            assert(!proc_lookup(&instance,thread?thread_dir:directory,common_tail[i],
+                strlen(common_tail[i]),&entry,&mode));
+            assert(proc_dir_entry(parent,next,&next,&inode,&type,name,sizeof(name))==1);
+            assert(!strcmp(name,common_tail[i]) && inode==entry && type==8U);
+            assert(proc_inode_is_thread(inode)==(int)thread);
+        }
         assert(!proc_dir_entry(parent, next, &next, &inode, &type, name, sizeof(name)));
         struct kernel_vfs_node io_node = {.inode=found};
         char *counters = NULL;
@@ -294,6 +316,15 @@ int main(void)
         line = end_line + 1;
     }
     assert(!*line); kernel_heap_release(&heap, text);
+    assert(!proc_lookup(&instance,directory,"smaps",5,&inode,&mode));
+    assert(proc_inode_kind(inode)==PROC_PID_SMAPS_KIND && !proc_inode_is_thread(inode));
+    struct kernel_vfs_node smaps={.inode=inode};
+    text=NULL;
+    assert(!proc_maps_snapshot(&smaps,&heap,&text,&length));
+    assert(strlen(text)==length && !references && allocations==1);
+    assert(strstr(text,"Size:           4 kB\n") && strstr(text,"Rss:            4 kB\n"));
+    assert(strstr(text,"Swap:           4 kB\n") && strstr(text,"VmFlags: rd wr mr mw \n"));
+    kernel_heap_release(&heap,text);
     for (int failed = 1; failed <= 3; failed++) {
         allocation_fail = failed; text = 0;
         assert(proc_maps_snapshot(&node, &heap, &text, &length) == -KERNEL_ENOMEM);

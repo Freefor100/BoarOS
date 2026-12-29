@@ -143,19 +143,23 @@ enum kernel_syscall_status syscall_handle_chown(
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
-int syscall_copy_open_how(struct kernel_mm *mm,uint64_t user,uint64_t size,
-                         uint64_t how[3])
+static inline int copy_sized_argument(struct kernel_mm *mm,uint64_t user,uint64_t size,
+                                     void *arg,size_t known)
 {
-    if (size < 3U * sizeof(*how)) return -KERNEL_EINVAL;
+    if (size < known) return -KERNEL_EINVAL;
     if (size > BOAROS_PAGE_SIZE) return -KERNEL_E2BIG;
     if (user > UINT64_MAX-size) return -KERNEL_EFAULT;
     /* Linux's copy_struct_from_user checks future extension bytes first. */
-    int error=kernel_user_check_zero_tail(mm,user,3U*sizeof(*how),size);
+    int error=kernel_user_check_zero_tail(mm,user,known,size);
     if (error) return error;
     size_t copied;
-    return kernel_copy_from_user(mm,how,user,3U*sizeof(*how),&copied)==KERNEL_UACCESS_STATUS_OK
+    return kernel_copy_from_user(mm,arg,user,known,&copied)==KERNEL_UACCESS_STATUS_OK
         ? 0 : -KERNEL_EFAULT;
 }
+
+int syscall_copy_open_how(struct kernel_mm *mm,uint64_t user,uint64_t size,
+                         uint64_t how[3])
+{ return copy_sized_argument(mm,user,size,how,3U*sizeof(*how)); }
 
 enum kernel_syscall_status syscall_handle_file_handle(struct kernel_task *caller,
     const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded, int open)
@@ -954,7 +958,9 @@ enum kernel_syscall_status syscall_handle_fcntl(
     int64_t linux_result;
     enum kernel_task_status task_status;
 
-    task_status = kernel_task_files_borrow(caller, &files);
+    /* Only duplication can allocate a slot and needs the current NOFILE limit. */
+    task_status = command==KERNEL_FILES_F_DUPFD || command==KERNEL_FILES_F_DUPFD_CLOEXEC
+        ? kernel_task_files_borrow(caller, &files) : kernel_task_existing_files_borrow(caller, &files);
     if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
         decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
         decoded->value = -KERNEL_EBADF;
@@ -1773,33 +1779,71 @@ enum kernel_syscall_status syscall_handle_statfs(
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
+static int import_xattrat(struct kernel_mm *mm,const struct kernel_syscall_request *request,
+                          struct kernel_files_xattr_request *op)
+{
+    uint32_t at=(uint32_t)request->arguments[2];
+    op->relative=1;
+    op->operation=request->number-463U;
+    op->path=request->arguments[1];
+    op->nofollow=!!(at&KERNEL_FILES_AT_SYMLINK_NOFOLLOW);
+    op->empty_path=!!(at&KERNEL_FILES_AT_EMPTY_PATH);
+    if (op->operation==KERNEL_XATTR_LIST) {
+        op->value=request->arguments[3];
+        op->size=request->arguments[4];
+    } else {
+        op->name=request->arguments[3];
+        if (op->operation!=KERNEL_XATTR_REMOVE) {
+            struct { uint64_t value; uint32_t size,flags; } args;
+            int err=copy_sized_argument(mm,request->arguments[4],request->arguments[5],
+                                        &args,sizeof(args));
+            if (err) return err;
+            if (op->operation==KERNEL_XATTR_GET && args.flags) return -KERNEL_EINVAL;
+            op->value=args.value;
+            op->size=args.size;
+            op->flags=args.flags;
+        }
+    }
+    return (at&~(KERNEL_FILES_AT_EMPTY_PATH|KERNEL_FILES_AT_SYMLINK_NOFOLLOW)) ? -KERNEL_EINVAL : 0;
+}
+
 enum kernel_syscall_status syscall_handle_xattr(struct kernel_task *caller,
     const struct kernel_syscall_request *request,struct kernel_syscall_result *decoded)
 {
-    unsigned index=(unsigned)request->number-5U,variant=index%3U;
-    struct kernel_files_xattr_request operation={.operation=index/3U,.by_fd=variant==2U,.nofollow=variant==1U,
-        .fd=(int32_t)request->arguments[0],.path=request->arguments[0]};
-    if (operation.operation==KERNEL_XATTR_LIST) {
-        operation.value=request->arguments[1];operation.size=request->arguments[2];
-    } else {
-        operation.name=request->arguments[1];
-        if (operation.operation!=KERNEL_XATTR_REMOVE) {
-            operation.value=request->arguments[2];operation.size=request->arguments[3];
-            if (operation.operation==KERNEL_XATTR_SET) operation.flags=(uint32_t)request->arguments[4];
-        }
-    }
+    struct kernel_files_xattr_request operation={.fd=(int32_t)request->arguments[0]};
     struct kernel_files *files;struct kernel_mm *mm;const struct kernel_fs_context *fs=NULL;
     enum kernel_task_status status=kernel_task_files_borrow(caller,&files);
     if (status==KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
         decoded->action=KERNEL_SYSCALL_ACTION_RETURN;decoded->value=-KERNEL_EBADF;return KERNEL_SYSCALL_STATUS_OK;
     }
-    if (status!=KERNEL_TASK_STATUS_OK || kernel_task_mm_borrow_mutable(caller,&mm)!=KERNEL_TASK_STATUS_OK ||
-        (!operation.by_fd && kernel_task_fs_context_borrow(caller,&fs)!=KERNEL_TASK_STATUS_OK))
+    if (status!=KERNEL_TASK_STATUS_OK || kernel_task_mm_borrow_mutable(caller,&mm)!=KERNEL_TASK_STATUS_OK)
+        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
+    if (request->number>=463U) {
+        int err=import_xattrat(mm,request,&operation);
+        if (err) { decoded->value=err;return KERNEL_SYSCALL_STATUS_OK; }
+    } else {
+        unsigned index=(unsigned)request->number-5U,variant=index%3U;
+        operation.operation=index/3U;
+        operation.by_fd=variant==2U;
+        operation.nofollow=variant==1U;
+        operation.path=request->arguments[0];
+        if (operation.operation==KERNEL_XATTR_LIST) {
+            operation.value=request->arguments[1];operation.size=request->arguments[2];
+        } else {
+            operation.name=request->arguments[1];
+            if (operation.operation!=KERNEL_XATTR_REMOVE) {
+                operation.value=request->arguments[2];operation.size=request->arguments[3];
+                if (operation.operation==KERNEL_XATTR_SET) operation.flags=(uint32_t)request->arguments[4];
+            }
+        }
+    }
+    if (!operation.by_fd && kernel_task_fs_context_borrow(caller,&fs)!=KERNEL_TASK_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     int64_t result;
     if (kernel_files_xattr(files,fs,mm,&operation,&result)!=KERNEL_FILES_STATUS_OK)
         return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    decoded->action=KERNEL_SYSCALL_ACTION_RETURN;decoded->value=result;
+    decoded->value=result;
     return KERNEL_SYSCALL_STATUS_OK;
 }
 

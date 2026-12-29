@@ -978,6 +978,7 @@ enum kernel_exec_status kernel_execveat_prepare(
     if (!metadata.nosuid && !task->no_new_privs &&
         ((metadata.mode & 04000U) || (metadata.mode & 02010U) == 02010U))
         transaction->personality &= ~KERNEL_PERSONALITY_CLEAR_ON_SETID;
+    transaction->personality = kernel_personality_exec(transaction->personality);
     image_request.personality = transaction->personality;
     {
         if (kernel_task_memory_limits(task, &image_request.memory_limits) !=

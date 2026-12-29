@@ -1,6 +1,7 @@
 #if defined(__riscv)
 #include <arch/riscv/vector.h>
 #elif defined(BOAROS_ARCH_AARCH64)
+#include <arch/aarch64/features.h>
 #include <arch/aarch64/pauth.h>
 #include <arch/aarch64/sve.h>
 #include <arch/aarch64/tagged.h>
@@ -170,10 +171,17 @@ enum kernel_syscall_status syscall_handle_personality(
     uint32_t previous = caller->personality;
     decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
     if (value != UINT32_MAX) {
-        if (value & ~KERNEL_PERSONALITY_SUPPORTED) {
-            decoded->value = -KERNEL_EOPNOTSUPP;
+#if defined(BOAROS_ARCH_AARCH64)
+        /* Linux gates this domain on hardware, independently of whether
+         * a 32-bit executable loader was compiled into the kernel. */
+        if ((value & KERNEL_PERSONALITY_MASK) == KERNEL_PERSONALITY_LINUX32 &&
+            !aarch64_supports_aarch32_el0()) {
+            decoded->value = -KERNEL_EINVAL;
             return KERNEL_SYSCALL_STATUS_OK;
         }
+#endif
+        /* Linux stores all 32 bits, including legacy domains and flags
+         * without consumers on this architecture. */
         caller->personality = value;
     }
     decoded->value = previous;

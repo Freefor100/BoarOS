@@ -26,12 +26,6 @@ EXCLUDED(kernel_page_cache_alias_attach_window)
 #if !defined(BOAROS_MAX_CPUS) || BOAROS_MAX_CPUS == 1
 EXCLUDED(kernel_task_mm_borrow)
 #endif
-#if !BOAROS_USER_SMP
-uint64_t kernel_task_read_bytes(const struct kernel_task *task)
-{ (void)task;mm_test_unavailable();__builtin_unreachable(); }
-void kernel_task_account_fault(struct kernel_task *task,int major)
-{ (void)task;(void)major;mm_test_unavailable(); }
-#endif
 EXCLUDED(kernel_vfs_node_lock)
 EXCLUDED(kernel_vfs_node_try_read)
 EXCLUDED(kernel_vfs_node_attributes)
@@ -96,6 +90,7 @@ EXCLUDED(kernel_elf64_source_run_at)
 EXCLUDED(kernel_vfs_file_mincore_allowed)
 EXCLUDED(kernel_vfs_file_memory)
 EXCLUDED(kernel_page_cache_resident)
+EXCLUDED(kernel_page_cache_cold)
 EXCLUDED(kernel_page_cache_lookup)
 EXCLUDED(kernel_page_cache_dontneed)
 #if BOAROS_USER_SMP

@@ -16,6 +16,47 @@ static size_t page;
 static void byte(int fd){CHECK(write(fd,"x",1)==1);}
 static void await(int fd){char x;CHECK(read(fd,&x,1)==1&&x=='x');}
 static void joined(pid_t c){int s;CHECK(waitpid(c,&s,0)==c&&WIFEXITED(s)&&!WEXITSTATUS(s));}
+static void process_advice(void)
+{
+    unsigned char *p=mmap(NULL,3*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(p!=MAP_FAILED);
+    memset(p,0x59,3*page);
+    CHECK(!madvise(p,page,20) && p[0]==0x59);
+    CHECK(!mlock(p,page));
+    ERROR(madvise(p,page,20),EINVAL);
+    ERROR(madvise(p,page,MADV_DONTNEED),EINVAL);
+    CHECK(!madvise(p,1,24) && !p[0] && p[page]==0x59);
+    ERROR(madvise(p,page,MADV_DONTNEED),EINVAL);
+    CHECK(!munlock(p,page));
+    int self=syscall(434,getpid(),0);
+    CHECK(self>=0);
+    struct iovec vec[9]={{p+page,3},{p+2*page+1,1}};
+    ERROR(syscall(440,-1,vec,1,20,1),EINVAL);
+    ERROR(syscall(440,-1,vec,1,20,0),EBADF);
+    ERROR(syscall(440,-1,(void *)-1,1,20,0),EFAULT);
+    ERROR(syscall(440,self,vec,1025,20,0),EINVAL);
+    ERROR(syscall(440,self,NULL,0,-1,0),EINVAL);
+    CHECK(syscall(440,self,vec,2,MADV_DONTNEED,0)==3 && !p[page] && p[2*page]==0x59);
+    for(unsigned i=0;i<9;i++)vec[i]=(struct iovec){p+2*page,2};
+    CHECK(syscall(440,self,vec,9,20,0)==18 && p[2*page]==0x59);
+    CHECK(syscall(440,-10000,vec,1,20,0)==2 && syscall(440,-10001,vec,1,20,0)==2);
+    CHECK(!close(self));
+    int gate[2];CHECK(!pipe(gate));
+    pid_t child=fork();CHECK(child>=0);
+    if(!child) {
+        await(gate[0]);
+        CHECK(p[2*page]==0x59);
+        _exit(0);
+    }
+    int fd=syscall(434,child,0);
+    CHECK(fd>=0);
+    ERROR(syscall(440,fd,vec,1,MADV_DONTNEED,0),EINVAL);
+    CHECK(syscall(440,fd,vec,1,20,0)==2);
+    byte(gate[1]);joined(child);
+    ERROR(syscall(440,fd,vec,1,20,0),ESRCH);
+    CHECK(!close(fd) && !close(gate[0]) && !close(gate[1]) && !munmap(p,3*page));
+    puts("PROCESS_MEMORY CASE madvise-locked-cold-pidfd-prefix PASS");
+}
 static void permissions(void)
 {
     pid_t helper=fork();CHECK(helper>=0);
@@ -24,8 +65,18 @@ static void permissions(void)
         struct {uint32_t effective,permitted,inheritable;} caps[2]={{0}};
         CHECK(!syscall(SYS_capset,&header,caps));
         int to[2],from[2];CHECK(!pipe(to)&&!pipe(from));pid_t child=fork();CHECK(child>=0);
-        if(!child){CHECK(!prctl(PR_SET_DUMPABLE,0));byte(from[1]);await(to[0]);_exit(0);}
+        if(!child){
+            CHECK(!prctl(PR_SET_DUMPABLE,1));byte(from[1]);await(to[0]);
+            CHECK(!prctl(PR_SET_DUMPABLE,0));byte(from[1]);await(to[0]);_exit(0);
+        }
         await(from[0]);unsigned char value=1;struct iovec iov={&value,1};
+        int fd=syscall(434,child,0);
+        CHECK(fd>=0);
+        struct iovec range={(void *)((uintptr_t)&value & ~(page-1)),1};
+        ERROR(syscall(440,fd,&range,1,20,0),EPERM);
+        byte(to[1]);await(from[0]);
+        ERROR(syscall(440,fd,&range,1,20,0),EACCES);
+        CHECK(!close(fd));
         ERROR(process_vm_readv(child,&iov,1,&iov,1,0),EPERM);
         ERROR(process_vm_writev(child,&iov,1,&iov,1,0),EPERM);
         byte(to[1]);joined(child);_exit(0);
@@ -159,6 +210,6 @@ int main(int argc,char **argv)
     ERROR(process_vm_readv(c,&local,1,&remote,1,0),ESRCH);
     CHECK(!close(to[0])&&!close(to[1])&&!close(from[0])&&!close(from[1])&&!munmap(p,3*page));
     puts("PROCESS_MEMORY CASE child-cow-exit PASS");
-    permissions();write_only_mapping();replaced_mm(argv[0]);
+    process_advice();permissions();write_only_mapping();replaced_mm(argv[0]);
     puts("PROCESS_MEMORY PASS");return 0;
 }

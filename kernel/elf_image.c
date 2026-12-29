@@ -42,6 +42,7 @@ struct kernel_elf_layout {
     uint64_t brk_start;
     uint64_t brk_limit;
     uint64_t mmap_base;
+    uint64_t mmap_floor;
     uint64_t stack_top;
     uint64_t stack_base;
     uint64_t stack_soft_base;
@@ -943,6 +944,19 @@ enum kernel_elf_image_status kernel_elf_image_build(
     }
     base.mmap_base = base.stack_top - mmap_gap -
                      random_value * BOAROS_PAGE_SIZE;
+    if (request->personality & KERNEL_PERSONALITY_ADDR_COMPAT_LAYOUT) {
+#if defined(BOAROS_ARCH_AARCH64)
+        uint64_t floor = ARCH_MMU_USER_LIMIT / 4U;
+#elif defined(BOAROS_ARCH_LOONGARCH)
+        uint64_t floor = ARCH_MMU_USER_LIMIT / 3U;
+#else
+        /* RISC-V uses one third of the entire Sv39 window. */
+        uint64_t floor = (UINT64_C(1) << 39) / 3U;
+#endif
+        floor = (floor + BOAROS_PAGE_MASK) & ~BOAROS_PAGE_MASK;
+        base.mmap_floor = floor + random_value * BOAROS_PAGE_SIZE;
+        if (base.mmap_floor >= ARCH_MMU_USER_LIMIT) base.mmap_floor = floor;
+    }
     /* Leave a nonempty heap interval and room for an ET_DYN interpreter.
      * Independent random draws must select legal holes, not occasionally
      * consume the space required by the next part of the same image. */
@@ -1129,8 +1143,8 @@ enum kernel_elf_image_status kernel_elf_image_build(
                                              layout.interpreter_bias, execute_attributes);
     }
     if (mm_status == KERNEL_MM_STATUS_OK) {
-        mm_status = kernel_mm_mmap_base_initialize(&image->mm,
-                                                   layout.mmap_base);
+        mm_status = kernel_mm_mmap_layout_initialize(&image->mm,
+            layout.mmap_floor ? ARCH_MMU_USER_LIMIT : layout.mmap_base,layout.mmap_floor);
     }
     if (mm_status == KERNEL_MM_STATUS_OK) {
         mm_status = kernel_mm_vdso_set_address(&image->mm, layout.vdso);

@@ -323,7 +323,8 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
         if(syscall_handle_pidfd_signal(caller,request,&decoded))return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == 74U) {
         if(syscall_handle_signalfd(caller,request,&decoded)!=KERNEL_SYSCALL_STATUS_OK) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    } else if (request->number>=5U && request->number<=16U) {
+    } else if ((request->number>=5U && request->number<=16U) ||
+               (request->number>=463U && request->number<=466U)) {
         if (syscall_handle_xattr(caller,request,&decoded)!=KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number>=107U && request->number<=111U) {
@@ -716,6 +717,9 @@ static enum kernel_syscall_status __attribute__((noinline)) dispatch_operation(
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == 232U) {
         if (syscall_handle_mincore(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
+            return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    } else if (request->number == 440U) {
+        if (syscall_handle_process_madvise(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
     } else if (request->number == 233U) {
         if (syscall_handle_madvise(caller, request, &decoded) != KERNEL_SYSCALL_STATUS_OK)

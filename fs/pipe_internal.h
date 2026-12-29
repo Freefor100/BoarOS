@@ -23,6 +23,7 @@ struct kernel_pipe_buffer {
     uint16_t offset, length;
     uint8_t can_merge, order; /* page is a base-page window; owner is its aligned compound head. */
     uint8_t reusable; /* Exclusively owned backing from the ordinary copy path. */
+    uint8_t packet; /* End the read here even if the writer later clears O_DIRECT. */
 };
 #define KERNEL_PIPE_INLINE_SLOTS 16U
 #define KERNEL_PIPE_NO_SLOT UINT32_MAX
@@ -73,6 +74,8 @@ static inline struct kernel_raw_lock *kernel_pipe_metadata_lock(struct kernel_pi
 /* 调用者持有端点/OFD引用；resize可等待已有用户复制资格。 */
 uint32_t kernel_pipe_max_size(void);
 int kernel_pipe_set_max_size(uint64_t size);
+uint64_t kernel_pipe_user_limit(int hard);
+void kernel_pipe_set_user_limit(int hard, uint64_t pages);
 int64_t kernel_pipe_capacity(struct kernel_pipe *,int command,uint64_t argument);
 
 enum kernel_pipe_status {
@@ -128,6 +131,7 @@ struct kernel_pipe_read_borrow {
     size_t first_length;
     uint64_t cursor_position;
     uint32_t cursor_slot;
+    uint16_t packet_length;
 };
 int64_t kernel_pipe_read_begin(struct kernel_pipe *,size_t count,int nonblocking,
     struct kernel_pipe_read_borrow *);
@@ -146,6 +150,9 @@ int64_t kernel_pipe_link(struct kernel_pipe *,struct kernel_pipe *,size_t count,
     int nonblocking,int consume,unsigned *broken);
 int64_t kernel_pipe_vmsplice(struct kernel_pipe *,struct kernel_mm *,
     const struct kernel_uaccess_iovec *,size_t count,uint64_t bytes,int nonblocking,unsigned *broken);
+/* vmsplice to userspace consumes only the delivered byte count, across packets. */
+int64_t kernel_pipe_vmsplice_read(struct kernel_pipe *,struct kernel_mm *,
+    const struct kernel_uaccess_iovec *,size_t count,uint64_t bytes,int nonblocking);
 
 enum kernel_pipe_status kernel_pipe_readv(
     struct kernel_pipe *pipe,

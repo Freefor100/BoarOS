@@ -4,6 +4,7 @@
 #include <kernel/fanotify.h>
 #include <kernel/fs_context.h>
 #include <kernel/io_context.h>
+#include <kernel/namespace.h>
 #include <kernel/pid.h>
 #include <kernel/pidfd.h>
 #include <kernel/wait_internal.h>
@@ -35,7 +36,7 @@ enum {
     FAN_FILEID_INVALID = 0xff,
     FAN_INFO_PIDFD = 4, FAN_NOPIDFD = -1, FAN_EPIDFD = -2,
     FAN_INFO_OLD_DFID_NAME = 10, FAN_INFO_NEW_DFID_NAME = 12,
-    FAN_MAX_GROUPS = 128, FAN_MAX_MARKS = 8192, FAN_MAX_EVENTS = 16384,
+    FAN_MAX_EVENTS = 16384,
     FAN_FS_ERROR_RESERVE = 32, FAN_HASH_BUCKETS = 256, FAN_MERGE_LIMIT = 128,
     FAN_WIDE_BUCKETS = 2048, FAN_WIDE_TRIGGER = 4 * FAN_HASH_BUCKETS,
     LINUX_O_CLOEXEC = 02000000, LINUX_O_NONBLOCK = 04000,
@@ -163,6 +164,8 @@ struct fan_fdinfo_cursor {
 struct fan_group {
     struct kernel_heap *heap;
     struct kernel_uid_account *account;
+    struct fan_usage *usage;
+    struct kernel_namespace *user_ns;
     uint64_t serial;
     unsigned references, event_flags;
     uint16_t report, init_flags;
@@ -182,7 +185,7 @@ struct fan_group {
     uint32_t error_reserve_free;
     struct fan_permissions reported;
     uint64_t last_report;
-    unsigned queued;
+    unsigned queued, queue_limit;
     uint8_t priority;
     bool overflow_queued, closed;
 };
@@ -202,6 +205,127 @@ static struct kernel_raw_lock mark_lock = {
 static uint64_t last_group;
 static const struct kernel_fanotify_ops fan_ops;
 static const struct kernel_char_device fan_file_ops;
+
+/* Marks follow their group's creator even after descriptor transfer.
+ * Only nested namespaces need additional counters. Each group holds its
+ * namespace and thereby pins every ancestor until the last mark is gone. */
+struct fan_usage {
+    RB_ENTRY(fan_usage) link;
+    struct fan_usage *parent;
+    struct kernel_namespace *ns;
+    struct kernel_fan_limits *limit;
+    uint32_t uid, groups, marks;
+};
+static int usage_order(const struct fan_usage *a,const struct fan_usage *b)
+{
+    if (a->ns!=b->ns) return (uintptr_t)a->ns < (uintptr_t)b->ns ? -1 : 1;
+    return (a->uid>b->uid)-(a->uid<b->uid);
+}
+RB_HEAD(fan_accounts,fan_usage);
+RB_GENERATE_INTERNAL(fan_accounts,fan_usage,link,usage_order,static inline)
+static struct fan_accounts accounts;
+static unsigned queue_limit=FAN_MAX_EVENTS;
+
+static unsigned *fan_limit(struct kernel_namespace *ns,enum kernel_fan_limit kind)
+{
+    if (kind==KERNEL_FAN_EVENTS) return &queue_limit;
+    struct kernel_fan_limits *limits=kernel_userns_fan_limits(ns);
+    return kind==KERNEL_FAN_GROUPS ? &limits->groups : &limits->marks;
+}
+unsigned kernel_fanotify_limit_get(struct kernel_namespace *ns,enum kernel_fan_limit kind)
+{ return __atomic_load_n(fan_limit(ns,kind),__ATOMIC_RELAXED); }
+void kernel_fanotify_limit_set(struct kernel_namespace *ns,enum kernel_fan_limit kind,unsigned value)
+{ __atomic_store_n(fan_limit(ns,kind),value,__ATOMIC_RELAXED); }
+
+/* Join one (user namespace, effective UID) counter. The namespace owner
+ * determines the next charge in its parent. Never allocate under mark_lock. */
+static int charge_scope(struct fan_group *group,struct kernel_namespace *ns,uint32_t uid)
+{
+    struct fan_usage key={.ns=ns,.uid=uid}, *spare=NULL;
+    int result=0;
+    for (;;) {
+        {
+            KERNEL_RAW_SCOPE(guard,&mark_lock);
+            struct fan_usage *entry=RB_FIND(fan_accounts,&accounts,&key);
+            if (!entry && spare) {
+                entry=spare;
+                spare=NULL;
+                RB_INSERT(fan_accounts,&accounts,entry);
+            }
+            if (entry) {
+                if (entry->groups>=__atomic_load_n(&entry->limit->groups,__ATOMIC_RELAXED)) {
+                    if (!entry->groups) spare=RB_REMOVE(fan_accounts,&accounts,entry);
+                    result=-KERNEL_EMFILE;
+                } else {
+                    entry->groups++;
+                    group->usage=entry;
+                }
+                break;
+            }
+        }
+        if (kernel_heap_allocate(ns->heap,sizeof(*spare),(void **)&spare)) return -KERNEL_ENOMEM;
+        *spare=(struct fan_usage){.ns=ns,.uid=uid,.parent=group->usage,
+            .limit=kernel_userns_fan_limits(ns)};
+    }
+    if (spare) kernel_heap_release(ns->heap,spare);
+    return result;
+}
+
+static void release_scopes(struct fan_group *group)
+{
+    struct fan_usage *retired=NULL;
+    if (group->usage) {
+        KERNEL_RAW_SCOPE(guard,&mark_lock);
+        while (group->usage) {
+            struct fan_usage *entry=group->usage;
+            group->usage=entry->parent;
+            if (!--entry->groups) {
+                RB_REMOVE(fan_accounts,&accounts,entry);
+                entry->parent=retired;
+                retired=entry;
+            }
+        }
+    }
+    while (retired) {
+        struct fan_usage *next=retired->parent;
+        kernel_heap_release(retired->ns->heap,retired);
+        retired=next;
+    }
+    if (group->user_ns) kernel_namespace_put(group->user_ns);
+}
+
+static int charge_ancestors(struct fan_group *group,const struct kernel_credentials *cred,
+                            uint32_t *root_uid)
+{
+    struct kernel_namespace *path[KERNEL_USERNS_MAX_DEPTH+1];
+    unsigned count=0;
+    group->user_ns=kernel_namespace_get(cred->user_namespace);
+    for (struct kernel_namespace *ns=group->user_ns;ns->user_owner;ns=ns->user_owner)
+        path[count++]=ns;
+    if (count) *root_uid=kernel_userns_owner_uid(path[count-1]);
+    while (count) {
+        struct kernel_namespace *ns=path[--count];
+        uint32_t uid=count ? kernel_userns_owner_uid(path[count-1]) : cred->euid;
+        int result=charge_scope(group,ns,uid);
+        if (result) return result;
+    }
+    return 0;
+}
+
+static bool full_marks(const struct fan_group *group)
+{
+    if (group->account->fanotify_marks>=kernel_fanotify_limit_get(NULL,KERNEL_FAN_MARKS))
+        return true;
+    for (struct fan_usage *entry=group->usage;entry;entry=entry->parent)
+        if (entry->marks>=__atomic_load_n(&entry->limit->marks,__ATOMIC_RELAXED)) return true;
+    return false;
+}
+
+static void account_mark(struct fan_group *group,int delta)
+{
+    group->account->fanotify_marks+=delta;
+    for (struct fan_usage *entry=group->usage;entry;entry=entry->parent) entry->marks+=delta;
+}
 
 static struct fan_permission *permission_of(struct fan_event *event)
 {
@@ -308,7 +432,7 @@ static void unlink_mark(struct fan_mark *mark)
 #endif
     }
     if (!(mark->group->init_flags & FAN_UNLIMITED_MARKS))
-        mark->group->account->fanotify_marks--;
+        account_mark(mark->group,-1);
     mark->group->mark_count--;
 }
 
@@ -386,6 +510,7 @@ static void group_put(struct fan_group *group)
     }
     if (group->error_reserve) kernel_heap_release(group->heap, group->error_reserve);
     if (group->wide_merge) kernel_heap_release(group->heap, group->wide_merge);
+    if (group->user_ns) release_scopes(group);
     kernel_uid_account_put(group->account);
     kernel_heap_release(group->heap, group);
 }
@@ -660,7 +785,7 @@ static void queue_records(struct fan_group *group, const struct fan_event *ident
     {
         KERNEL_RAW_SCOPE(guard, &group->queue_lock);
         if (group->closed || merge_queued_event(group, identity, key, info, count) ||
-            (group->queued >= FAN_MAX_EVENTS && !(group->init_flags & FAN_UNLIMITED_QUEUE) &&
+            (group->queued >= group->queue_limit && !(group->init_flags & FAN_UNLIMITED_QUEUE) &&
              group->overflow_queued))
             return;
         revision = group->merge_revision;
@@ -705,7 +830,7 @@ static void queue_records(struct fan_group *group, const struct fan_event *ident
         }
         if (!group->closed && (revision == group->merge_revision ||
             !merge_queued_event(group, identity, key, info, count))) {
-            if (candidate && (group->queued < FAN_MAX_EVENTS ||
+            if (candidate && (group->queued < group->queue_limit ||
                 (group->init_flags & FAN_UNLIMITED_QUEUE))) {
                 struct fan_event **slot = group->wide_merge ?
                     &group->wide_merge[key & (FAN_WIDE_BUCKETS - 1)] :
@@ -1014,7 +1139,7 @@ static int request_permission(struct fan_group *group, const struct kernel_vfs_p
     {
         KERNEL_RAW_SCOPE(guard, &group->queue_lock);
         if (!group->closed) {
-            if (group->queued >= FAN_MAX_EVENTS && !(group->init_flags & FAN_UNLIMITED_QUEUE)) {
+            if (group->queued >= group->queue_limit && !(group->init_flags & FAN_UNLIMITED_QUEUE)) {
                 if (!group->overflow_queued) {
                     group->overflow_queued = true;
                     append_event(group, &group->overflow, &ready);
@@ -1566,12 +1691,7 @@ static enum kernel_files_status create_group(struct kernel_files *files, unsigne
     }
     KERNEL_FILES_RESERVATION_SCOPE(reservation);
     reservation = (struct kernel_files_fd_reservation){files, fd};
-    struct kernel_uid_account *account = kernel_uid_account_get(files->heap, cred->uid);
-    if (!account) {
-        *result = -KERNEL_ENOMEM;
-        return KERNEL_FILES_STATUS_OK;
-    }
-
+    struct kernel_uid_account *account = NULL;
     struct fan_group *group = NULL;
     struct kernel_open_file_description *file = NULL;
     if (kernel_heap_allocate_zeroed(files->heap, 1, sizeof(*group), (void **)&group) ||
@@ -1579,9 +1699,16 @@ static enum kernel_files_status create_group(struct kernel_files *files, unsigne
         error = -KERNEL_ENOMEM;
         goto fail;
     }
+    uint32_t root_uid=cred->euid;
+    if (cred->user_namespace) {
+        error=charge_ancestors(group,cred,&root_uid);
+        if (error) goto fail;
+    }
+    account=kernel_uid_account_get(files->heap,root_uid);
+    if (!account) { error=-KERNEL_ENOMEM;goto fail; }
     {
         KERNEL_RAW_SCOPE(guard, &mark_lock);
-        if (account->fanotify_groups == FAN_MAX_GROUPS) error = -KERNEL_EMFILE;
+        if (account->fanotify_groups >= kernel_fanotify_limit_get(NULL,KERNEL_FAN_GROUPS)) error = -KERNEL_EMFILE;
         else if (last_group == UINT64_MAX - 1) error = -KERNEL_EOVERFLOW;
         else {
             account->fanotify_groups++;
@@ -1592,6 +1719,7 @@ static enum kernel_files_status create_group(struct kernel_files *files, unsigne
     if (error) goto fail;
     group->heap = files->heap;
     group->account = account;
+    group->queue_limit=kernel_fanotify_limit_get(NULL,KERNEL_FAN_EVENTS);
     group->references = 1;
     group->event_flags = event_flags;
     group->priority = (uint8_t)(flags & (FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT));
@@ -1623,9 +1751,10 @@ static enum kernel_files_status create_group(struct kernel_files *files, unsigne
     return KERNEL_FILES_STATUS_OK;
 
 fail:
+    if (group && group->user_ns) release_scopes(group);
     if (group) kernel_heap_release(files->heap, group);
     if (file) kernel_heap_release(files->heap, file);
-    kernel_uid_account_put(account);
+    if (account) kernel_uid_account_put(account);
     *result = error;
     return KERNEL_FILES_STATUS_OK;
 }
@@ -1689,7 +1818,7 @@ static int update_mark(struct fan_group *group, struct fan_key key, unsigned fla
         if (flags & FAN_MARK_ADD) {
             if (!mark && !candidate) error = -KERNEL_ENOMEM;
             else if (!mark && !(group->init_flags & FAN_UNLIMITED_MARKS) &&
-                     group->account->fanotify_marks == FAN_MAX_MARKS) error = -KERNEL_ENOSPC;
+                     full_marks(group)) error = -KERNEL_ENOSPC;
             else if (mark && (((flags & FAN_MARK_EVICTABLE) && !mark->evictable) ||
                      ((flags & FAN_MARK_IGNORED_MASK) && mark->ignore_has_flags) ||
                      ((flags & FAN_MARK_IGNORE) && !(flags & FAN_MARK_IGNORED_SURV_MODIFY) &&
@@ -1731,7 +1860,7 @@ static int update_mark(struct fan_group *group, struct fan_key key, unsigned fla
 #endif
                     }
                     if (!(group->init_flags & FAN_UNLIMITED_MARKS))
-                        group->account->fanotify_marks++;
+                        account_mark(group,1);
                     group->mark_count++;
                 }
                 mark->evictable = !!(flags & FAN_MARK_EVICTABLE);

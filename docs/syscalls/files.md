@@ -1,6 +1,6 @@
 # 文件、路径与读写
 
-本页说明 BoarOS 在路径解析、描述符管理、普通/向量与零拷贝 I/O、文件元数据（`stat`/`statx`/`statfs`）、扩展属性（`xattr`）、`fcntl`/`ioctl` 多路控制、内存文件 `memfd_create` 与缓存页统计 `cachestat` 方面的 **79 个**系统调用。
+本页说明 BoarOS 在路径解析、描述符管理、普通/向量与零拷贝 I/O、文件元数据（`stat`/`statx`/`statfs`）、扩展属性（`xattr`）、`fcntl`/`ioctl` 多路控制、内存文件 `memfd_create` 与缓存页统计 `cachestat` 方面的 **83 个**系统调用。
 
 ## 全局约束与架构快路径
 
@@ -108,6 +108,39 @@
   ```
 - **支持范围**：按描述符删除扩展属性；拒绝 `O_PATH`（`-EBADF`）。
 
+## `setxattrat`
+
+程序已经打开一个目录时，可以将它的文件描述符作为查找起点。例如，让 `dirfd` 指向工作目录，下列调用为其中的 `report` 新建扩展属性 `user.status`，值为五个字节。
+
+```c
+const char value[] = "ready";
+struct xattr_args args = {
+    .value = (uintptr_t)value,
+    .size = sizeof(value) - 1,
+    .flags = XATTR_CREATE,
+};
+long ret = syscall(SYS_setxattrat, dirfd, "report", 0,
+                   "user.status", &args, sizeof(args));
+```
+
+三架构的系统调用编号均为 463。路径为绝对路径时从进程根目录开始查找。相对路径搭配 `AT_FDCWD` 时从当前工作目录开始查找。`syscall()` 的第四个实参 `0` 是路径标志，默认跟随末段符号链接。改为 `AT_SYMLINK_NOFOLLOW` 时，操作对象是符号链接自身。传入 `AT_EMPTY_PATH` 并使用空字符串或空指针时，可以直接操作已打开的文件，即使它原来的名称已被删除。仅以 `O_PATH` 方式打开的描述符不能用于这种直接访问。
+
+`struct xattr_args` 依次包含 64 位用户缓冲区地址、32 位字节数和 32 位属性标志。标志为零时允许新建或替换。`XATTR_CREATE` 要求名称尚未存在，冲突时返回 `EEXIST`。`XATTR_REPLACE` 要求名称已经存在，找不到时返回 `ENODATA`。成功返回 0。内核沿用原有扩展属性的权限检查和文件系统后端。
+
+## `getxattrat`
+
+编号 464。调用 `syscall(SYS_getxattrat, dirfd, "report", 0, "user.status", &args, sizeof(args))`。将 `args.flags` 设为零，`args.value` 指向输出缓冲区，`args.size` 表示容量。先传零容量可以查询所需字节数。读取成功时返回实际字节数，容量不足返回 `ERANGE`。
+
+这两个系统调用都按最后一个参数检查结构体长度。短于 16 字节返回 `EINVAL`。超过一个基页，或超出已知结构体的部分含有非零字节，返回 `E2BIG`。
+
+## `listxattrat`
+
+编号 465。调用 `syscall(SYS_listxattrat, dirfd, "report", 0, names, sizeof(names))`。内核把调用者有权查看的属性名依次写入 `names`，每个名字以空字符结束，返回值包括这些结束符。传入空指针和零容量可以查询所需长度。
+
+## `removexattrat`
+
+编号 466。调用 `syscall(SYS_removexattrat, dirfd, "report", 0, "user.status")` 删除指定属性。成功返回 0，属性不存在时返回 `ENODATA`。上述四个接口采用相同的路径标志和[路径解析规则](../../fs/files/metadata.c)。
+
 ## `getcwd`
 
 - **编号与原型**：RV64 / LA64 / AArch64 `17`（[kernel/syscall/file.c](../../kernel/syscall/file.c)与 [fs/files/path.c](../../fs/files/path.c)）
@@ -139,7 +172,8 @@
   int fcntl(int fd, int cmd, ... /* arg */);
   ```
 - **支持命令范围**：
-  - `F_DUPFD(0)` / `F_DUPFD_CLOEXEC(1030)`、`F_GETFD(1)` / `F_SETFD(2)`、`F_GETFL(3)` / `F_SETFL(4)`（新增 `O_DIRECT` 须满足对齐条件）。
+  - `F_DUPFD(0)` 和 `F_DUPFD_CLOEXEC(1030)` 复制描述符。`fcntl(fd, F_DUPFD_QUERY, other)`（命令号 1027）判断两个描述符是否引用同一个打开文件描述。由 `dup(fd)` 得到的副本返回 1，两次独立打开同一个文件返回 0，任一描述符无效时返回 `EBADF`。
+  - `F_GETFD(1)` 和 `F_SETFD(2)` 操作单个描述符的标志。`F_GETFL(3)` 和 `F_SETFL(4)` 操作共享的文件状态标志，管道写端可以通过后者切换分包模式。
   - 锁：`F_GETLK(5)` / `F_SETLK(6)` / `F_SETLKW(7)` 及 `F_OFD_GETLK(36)` / `F_OFD_SETLK(37)` / `F_OFD_SETLKW(38)`（OFD 要求 `l_pid == 0`，死锁检测链长上限 `10`）。
   - 异步与租约：`F_SETOWN(8)`、`GETOWN(9)`、`SETSIG(10)`、`GETSIG(11)`、`SETOWN_EX(15)`、`GETOWN_EX(16)`、`F_SETLEASE(1024)`、`GETLEASE(1025)`。
   - 密封与管道：`F_ADD_SEALS(1033)`/`GET_SEALS(1034)`（仅 `tmpfs`/`hugetlbfs` 可写 `MFD_ALLOW_SEALING` 文件）及 `F_SETPIPE_SZ(1031)`/`GETPIPE_SZ(1032)`（非特权封顶 `1 MiB`）。
@@ -357,7 +391,9 @@
   ```c
   int pipe2(int pipefd[2], int flags);
   ```
-- **支持范围**：`flags` 仅支持 `0`、`O_CLOEXEC(02000000)` 与 `O_NONBLOCK(04000)`（其余 `-EINVAL`），`pipefd[0]` 为读端、`[1]` 为写端。
+成功时返回 0，并将读端和写端分别写入 `pipefd[0]` 和 `pipefd[1]`。传入 `O_CLOEXEC` 后，执行新程序时关闭两个描述符。`O_NONBLOCK` 使读写在无法立即推进时返回 `EAGAIN`。
+
+普通管道将多次写入的内容连接成字节流。使用 `pipe2(pipefd, O_DIRECT)` 时，管道按包保存数据。假设写端先写入 `hello`，再写入 `world`，读端第一次只读三个字节，就会得到 `hel`，第一个包剩余的 `lo` 随即丢弃。下次读取从 `world` 开始。超过单个管道缓冲页的写入分成多个包。通过 `fcntl(pipefd[1], F_SETFL, flags)` 改变分包标志，只影响后续写入，已经排队的数据保留原来的边界。
 
 ## `getdents64`
 

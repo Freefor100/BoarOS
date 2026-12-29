@@ -85,6 +85,12 @@ static uint64_t sve_hwcap2(void)
 #endif
 
 static unsigned user_mte_level;
+static unsigned supports_aarch32_el0;
+
+int aarch64_supports_aarch32_el0(void)
+{
+    return __atomic_load_n(&supports_aarch32_el0, __ATOMIC_RELAXED);
+}
 
 unsigned aarch64_user_mte_level(void)
 {
@@ -93,7 +99,9 @@ unsigned aarch64_user_mte_level(void)
 
 void aarch64_enable_user_features(void)
 {
-    uint64_t isar0, pfr1, midr;
+    uint64_t isar0, pfr0, pfr1, midr;
+    __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(pfr0));
+    unsigned aarch32_el0 = (pfr0 & 15U) == 2U;
     __asm__ volatile("mrs %0, id_aa64isar0_el1\n\tmrs %1, id_aa64pfr1_el1\n\tmrs %2, midr_el1"
                      : "=r"(isar0), "=r"(pfr1), "=r"(midr));
     uint64_t user_control = (UINT64_C(1) << 14) | /* SCTLR_EL1.DZE */
@@ -162,6 +170,7 @@ void aarch64_enable_user_features(void)
     /* Every secondary contributes before any user image is built. */
 #if BOAROS_MAX_CPUS > 1
     if (logical) {
+        __atomic_fetch_and(&supports_aarch32_el0, aarch32_el0, __ATOMIC_RELAXED);
         __atomic_fetch_and(&user_hwcap, caps, __ATOMIC_RELAXED);
         __atomic_fetch_and(&user_hwcap2, caps2, __ATOMIC_RELAXED);
         __atomic_fetch_and(&user_pstate_mask, pstate, __ATOMIC_RELAXED);
@@ -172,6 +181,7 @@ void aarch64_enable_user_features(void)
         return;
     }
 #endif
+    __atomic_store_n(&supports_aarch32_el0, aarch32_el0, __ATOMIC_RELAXED);
     __atomic_store_n(&user_hwcap, caps, __ATOMIC_RELAXED);
     __atomic_store_n(&user_hwcap2, caps2, __ATOMIC_RELAXED);
     __atomic_store_n(&user_pstate_mask, pstate, __ATOMIC_RELAXED);

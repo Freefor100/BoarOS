@@ -50,7 +50,7 @@ RV64 与 LA64 均在系统调用 165 提供 `getrusage`，支持 `RUSAGE_SELF(0)
 | 统计维度 | 内核采集点与换算口径 |
 | :--- | :--- |
 | **用户/内核时间**（`ru_utime` / `ru_stime`） | 任务已完成纳秒 + 正在运行 CPU 的未结算片段；`rusage` 换算为微秒，`times`/proc 换算为 100 Hz 用户滴答 |
-| **缺页次数**（`ru_minflt` / `ru_majflt`） | 仅记录本线程成功的 MM 缺页（`kernel_task_account_fault`），以原子计数发布 |
+| **缺页次数**（`ru_minflt` / `ru_majflt`） | 线程处理本进程的缺页时，内核只统计成功完成的请求。若处理期间该线程的设备读取字节数增加，主缺页计数加一，否则次缺页计数加一。主动预装一批页面时，至多将一页计为主缺页，其余已装入的页合并更新次缺页计数。由一次缺页顺带预装的相邻页不会增加这次陷入的缺页次数。 |
 | **驻留集峰值**（`ru_maxrss`） | 实际安装用户页表项（含普通页与 `PROT_NONE` 保护页）时更新 MM 高水位，解除映射不回落；MM 释放前与 `exec` 均保留峰值，输出单位为 KiB（`maxrss_pages * (PAGE_SIZE / 1024)`） |
 | **块层 I/O**（`ru_inblock` / `ru_oublock`） | 块层提交逻辑读（含分区与 loop 设备）及同步块写按字节记给原调用者；磁盘页缓存首次变脏时记一页写（重复写同一脏页不重复计，tmpfs 不计）；除以 512 换算为扇区数，后台执行沿 `io_context->account_task` 归属 |
 | **字符/调用计数**（`/proc/<pid>/io`） | `kernel_task_account_io_return()` 记录 `rchar`/`wchar`/`syscr`/`syscw`；截断已脏页等取消的写入记录于 `cancelled_write_bytes` |

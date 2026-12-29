@@ -323,9 +323,9 @@ enum kernel_mm_advice {
     KERNEL_MM_ADVICE_HUGEPAGE = 14, KERNEL_MM_ADVICE_NOHUGEPAGE = 15,
     KERNEL_MM_ADVICE_DONTDUMP = 16, KERNEL_MM_ADVICE_DODUMP = 17,
     KERNEL_MM_ADVICE_WIPEONFORK = 18, KERNEL_MM_ADVICE_KEEPONFORK = 19,
-    KERNEL_MM_ADVICE_PAGEOUT = 21,
+    KERNEL_MM_ADVICE_COLD = 20, KERNEL_MM_ADVICE_PAGEOUT = 21,
     KERNEL_MM_ADVICE_POPULATE_READ = 22, KERNEL_MM_ADVICE_POPULATE_WRITE = 23,
-    KERNEL_MM_ADVICE_COLLAPSE = 25,
+    KERNEL_MM_ADVICE_DONTNEED_LOCKED = 24, KERNEL_MM_ADVICE_COLLAPSE = 25,
 };
 int kernel_mm_madvise(struct kernel_mm *, uint64_t, uint64_t, int32_t advice);
 /* Existing mapping; access=0 selects mmap population rather than strict READ/WRITE. */
@@ -427,7 +427,9 @@ enum kernel_mm_status kernel_mm_brk_initialize(
     uint64_t start,
     uint64_t limit);
 
-/* Non-fixed mmap uses this per-MM top-down ceiling. */
+/* A nonzero floor selects the legacy bottom-up layout at exec. */
+enum kernel_mm_status kernel_mm_mmap_layout_initialize(
+    struct kernel_mm *mm, uint64_t base, uint64_t floor);
 enum kernel_mm_status kernel_mm_mmap_base_initialize(
     struct kernel_mm *mm,
     uint64_t base);
@@ -586,6 +588,15 @@ struct kernel_mm_proc_map {
     unsigned shared;
     struct kernel_open_file_description *file;
 };
+/* Byte counts by mapping. Only smaps requests this tail of the rows
+ * allocation, so the ordinary maps and core-dump paths need no page walk. */
+struct kernel_mm_proc_smap {
+    uint64_t resident, swapped, anonymous, anonymous_huge, lazy_free;
+    uint32_t maximum_permissions;
+};
+enum kernel_mm_status kernel_mm_proc_maps_snapshot_full(const struct kernel_mm *,
+    struct kernel_heap *, struct kernel_mm_proc_map **rows, uint32_t *count,
+    struct kernel_mm_proc_smap **details);
 /* Caller owns row storage and each nonnull file reference on success. */
 enum kernel_mm_status kernel_mm_proc_maps_snapshot(const struct kernel_mm *,
     struct kernel_heap *, struct kernel_mm_proc_map **rows, uint32_t *count);

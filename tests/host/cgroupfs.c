@@ -56,6 +56,15 @@ static void pids(struct kernel_vfs_mount *m,uint64_t root,uint64_t dir,struct ke
     assert(!write_file(&root_control,"+memory"));
     text(m,dir,"memory.min","0\n");
     text(m,dir,"memory.low","0\n");
+    absent(m,root,"memory.high");
+    text(m,dir,"memory.high","max\n");
+    open_id(m,find(m,dir,"memory.high",NULL),&limit);
+    assert(!write_file(&limit,"8388609"));
+    text(m,dir,"memory.high","8388608\n");
+    assert(write_file(&limit,"-1")==-KERNEL_EINVAL);
+    assert(!write_file(&limit,"max"));
+    text(m,dir,"memory.high","max\n");
+    close_file(&limit);
     text(m,dir,"memory.swap.max","max\n");
     open_id(m,find(m,dir,"memory.low",NULL),&limit);
     assert(!write_file(&limit,"8M"));
@@ -66,6 +75,7 @@ static void pids(struct kernel_vfs_mount *m,uint64_t root,uint64_t dir,struct ke
     close_file(&limit);
     assert(!write_file(&root_control,"-memory"));
     absent(m,dir,"memory.min");
+    absent(m,dir,"memory.high");
     assert(!write_file(&root_control,"+pids"));
     text(m,dir,"pids.current","1\n");text(m,dir,"pids.peak","1\n");text(m,dir,"pids.max","max\n");
     assert(!write_file(&control,"+pids"));

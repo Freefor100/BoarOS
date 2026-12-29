@@ -2635,6 +2635,28 @@ int kernel_page_cache_resident(struct kernel_page_cache *cache,
         entry_load_status(entry) == KERNEL_PAGE_CACHE_STATUS_OK;
 }
 
+/* The MM retains its PTE. Only the same still-clean cache entry may
+ * move to the reclaim end of the list. A private copy is unrelated. */
+void kernel_page_cache_cold(struct kernel_page_cache *cache,struct kernel_vfs_node *node,
+    uint64_t index,uint64_t physical)
+{
+    if(!cache_live(cache) || !node)return;
+    CACHE_SCOPE(guard,cache);
+    CACHE_INDEX_SCOPE(tree,node);
+    struct kernel_page_cache_entry *entry=index_find(node,index);
+    if(!entry || !read_entry_ready(entry) || entry->physical_address!=physical ||
+       entry->dirty_indexed)return;
+#if BOAROS_MAX_CPUS > 1
+    __atomic_store_n(&entry->accessed,0,__ATOMIC_RELAXED);
+#endif
+    struct kernel_page_cache_record *record=cache->record;
+    if(record->lru_tail==entry)return;
+    lru_remove(record,entry);
+    entry->lru_previous=record->lru_tail;
+    record->lru_tail->lru_next=entry;
+    record->lru_tail=entry;
+}
+
 #if BOAROS_MAX_CPUS == 1
 struct cache_read_guard {
     struct kernel_lock_guard lock;
@@ -3943,7 +3965,10 @@ static bool retire_readahead_job(struct kernel_page_cache *cache,struct readahea
 #endif
     }
     if (kernel_vfs_node_release(&node)) __builtin_trap();
-    if(owner)kernel_cgroup_put(owner);
+    if(owner) {
+        kernel_cgroup_high_readahead(owner);
+        kernel_cgroup_put(owner);
+    }
     __atomic_fetch_add(&r->readahead_completed,1,__ATOMIC_RELEASE);
     return more;
 }

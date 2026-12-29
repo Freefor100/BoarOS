@@ -46,6 +46,4 @@ void kernel_task_account_io_return(struct kernel_task *, int64_t completed, unsi
 #define KERNEL_IO_ACCOUNT_READ 1U
 #define KERNEL_IO_ACCOUNT_WRITE 2U
 #define KERNEL_IO_ACCOUNT_VECTOR 4U
-uint64_t kernel_task_read_bytes(const struct kernel_task *);
-void kernel_task_account_fault(struct kernel_task *, int major);
 #endif

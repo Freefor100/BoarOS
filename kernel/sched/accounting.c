@@ -709,11 +709,3 @@ void kernel_task_account_io_return(struct kernel_task *task, int64_t completed, 
     }
 #undef ACCOUNT_CALL
 }
-uint64_t kernel_task_read_bytes(const struct kernel_task *task)
-{ return task ? __atomic_load_n(&task->usage.read_bytes, __ATOMIC_RELAXED) : 0; }
-void kernel_task_account_fault(struct kernel_task *task, int major)
-{
-    if (!task || !task->arch.user_mode) return;
-    __atomic_fetch_add(major ? &task->usage.major_faults : &task->usage.minor_faults,
-                       1, __ATOMIC_RELAXED);
-}

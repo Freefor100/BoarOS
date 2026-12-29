@@ -7,7 +7,6 @@
 
 #define USERNS_UNMAPPED UINT32_MAX
 #define USERNS_MAP_EXTENTS 340U
-#define USERNS_MAX_DEPTH 32U
 
 struct userns_extent { uint32_t inside, outside, count; };
 struct userns_map {
@@ -19,11 +18,13 @@ struct user_namespace {
     struct userns_map *maps[2];
     uint32_t owner, group;
     unsigned depth, setgroups_allowed, parent_setfcap;
+    struct kernel_fan_limits fan;
 };
 
 static struct user_namespace initial = {
     .base = {.references = 1, .type = KERNEL_NS_USER, .id = 4026531837U},
     .setgroups_allowed = 1,
+    .fan = {128, 8192},
 };
 /* Map allocations are complete and immutable when published. The lock orders
  * writes of gid_map against the irreversible setgroups policy transition. */
@@ -32,6 +33,8 @@ static struct kernel_raw_lock map_lock = {
 };
 
 struct kernel_namespace *kernel_userns_initial(void) { return &initial.base; }
+struct kernel_fan_limits *kernel_userns_fan_limits(struct kernel_namespace *ns)
+{ return ns ? &((struct user_namespace *)ns)->fan : &initial.fan; }
 
 static const struct kernel_namespace *userns(const struct kernel_namespace *ns)
 { return ns ? ns : &initial.base; }
@@ -115,7 +118,7 @@ int kernel_userns_create(struct kernel_credentials *cred)
 {
     struct kernel_namespace *parent = cred->user_namespace ?: &initial.base;
     const struct user_namespace *ancestor = user_object(parent);
-    if (ancestor->depth > USERNS_MAX_DEPTH) return -KERNEL_ENOSPC;
+    if (ancestor->depth > KERNEL_USERNS_MAX_DEPTH) return -KERNEL_ENOSPC;
     if (kernel_userns_id_up(parent, 0, cred->euid) == USERNS_UNMAPPED ||
         kernel_userns_id_up(parent, 1, cred->egid) == USERNS_UNMAPPED) return -KERNEL_EPERM;
     struct user_namespace *ns = NULL;
@@ -126,6 +129,7 @@ int kernel_userns_create(struct kernel_credentials *cred)
     ns->owner = cred->euid;
     ns->group = cred->egid;
     ns->depth = ancestor->depth + 1;
+    ns->fan = (struct kernel_fan_limits){INT32_MAX, INT32_MAX};
     ns->setgroups_allowed = __atomic_load_n(&ancestor->setgroups_allowed, __ATOMIC_ACQUIRE);
     ns->parent_setfcap = kernel_userns_capable(cred, parent, KERNEL_CAP_SETFCAP);
     kernel_userns_enter(cred, &ns->base);

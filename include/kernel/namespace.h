@@ -68,6 +68,9 @@ int kernel_namespace_bind_mount(struct kernel_namespace *,struct kernel_heap *,
     struct kernel_vfs_path *);
 
 enum kernel_userns_control { KERNEL_USERNS_UID_MAP, KERNEL_USERNS_GID_MAP, KERNEL_USERNS_SETGROUPS };
+#define KERNEL_USERNS_MAX_DEPTH 32U
+struct kernel_fan_limits { unsigned groups, marks; };
+struct kernel_fan_limits *kernel_userns_fan_limits(struct kernel_namespace *);
 struct kernel_userns_file { struct kernel_namespace *ns; const struct kernel_credentials *opener; };
 struct kernel_namespace *kernel_userns_initial(void);
 int kernel_userns_create(struct kernel_credentials *);

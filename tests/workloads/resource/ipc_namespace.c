@@ -52,6 +52,49 @@ static int proc_open(unsigned index)
     const char *names[]={"/ipc-proc/sysvipc/sem","/ipc-proc/sysvipc/msg","/ipc-proc/sysvipc/shm"};
     int fd=open(names[index],O_RDONLY);CHECK(fd>=0);return fd;
 }
+static void set_limit(const char *path,const char *value)
+{
+    int fd=open(path,O_WRONLY);CHECK(fd>=0);
+    CHECK(write(fd,value,strlen(value))==(ssize_t)strlen(value)&&!close(fd));
+}
+static void limits_child(void)
+{
+    CHECK(!unshare(CLONE_NEWIPC));
+    set_limit("/ipc-proc/sys/kernel/msgmni","1");
+    set_limit("/ipc-proc/sys/kernel/msgmax","4");
+    set_limit("/ipc-proc/sys/kernel/msgmnb","5");
+    int q=msgget(IPC_PRIVATE,0600);CHECK(q>=0);
+    ERROR(msgget(IPC_PRIVATE,0600),ENOSPC);
+    struct msqid_ds ds;
+    set_limit("/ipc-proc/sys/kernel/msgmnb","2");
+    CHECK(!msgctl(q,IPC_STAT,&ds)&&ds.msg_qbytes==5);
+    struct message m={.type=1};
+    ERROR(msgsnd(q,&m,5,IPC_NOWAIT),EINVAL);
+    CHECK(!msgsnd(q,&m,4,IPC_NOWAIT));
+    ERROR(msgsnd(q,&m,2,IPC_NOWAIT),EAGAIN);
+    CHECK(!msgctl(q,IPC_RMID,NULL));
+    set_limit("/ipc-proc/sys/kernel/sem","2 3 1 2\n");
+    int a=semget(IPC_PRIVATE,2,0600);CHECK(a>=0);
+    ERROR(semget(IPC_PRIVATE,3,0600),EINVAL);
+    ERROR(semget(IPC_PRIVATE,2,0600),ENOSPC);
+    int b=semget(IPC_PRIVATE,1,0600);CHECK(b>=0);
+    struct sembuf v[2]={{0,0,0},{1,0,0}};
+    ERROR(semop(a,v,2),E2BIG);CHECK(!semop(a,v,1));
+    set_limit("/ipc-proc/sys/kernel/sem","2 4 2 1\n");
+    ERROR(semget(IPC_PRIVATE,1,0600),ENOSPC);
+    CHECK(!semop(a,v,2)&&!semctl(a,0,IPC_RMID)&&!semctl(b,0,IPC_RMID));
+    const char *path="/ipc-proc/sys/fs/mqueue/queues_max";
+    set_limit(path,"1");
+    CHECK(!setuid(65534));ERROR(open(path,O_WRONLY),EACCES);
+    struct mq_attr attr={.mq_maxmsg=1,.mq_msgsize=1};
+    mqd_t first=mq_open("/one",O_CREAT|O_RDWR|O_EXCL,0600,&attr);
+    CHECK(first!=(mqd_t)-1&&!mq_unlink("/one"));
+    ERROR(mq_open("/two",O_CREAT|O_RDWR|O_EXCL,0600,&attr),ENOSPC);
+    CHECK(!mq_close(first));
+    mqd_t next=mq_open("/two",O_CREAT|O_RDWR|O_EXCL,0600,&attr);
+    CHECK(next!=(mqd_t)-1&&!mq_unlink("/two")&&!mq_close(next));
+    _exit(0);
+}
 static void isolation_child(void)
 {
     CHECK(!close(unshare_ready[0])&&!close(unshare_release[1]));
@@ -155,6 +198,7 @@ int main(void)
     CHECK(msgrcv(msgid,&item,sizeof(item.text),1,0)==9&&!strcmp(item.text,"original"));
     char data[64];CHECK(mq_receive(mq,data,sizeof(data),0)==6&&!strcmp(data,"child"));
     for(unsigned i=0;i<3;i++)CHECK(!close(procfd[i]));
+    child=fork();CHECK(child>=0);if(!child)limits_child();joined(child);
     passed("isolation-semundo-shm-fork-mremap-proc-open-and-mq-fd");
     clone_and_flags();
     child=fork();CHECK(child>=0);if(!child)mount_context_child();joined(child);

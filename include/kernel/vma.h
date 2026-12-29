@@ -231,6 +231,10 @@ enum kernel_vma_status kernel_vma_set_previous(
     const struct kernel_vma_set *set, uint64_t address,
     struct kernel_vma *vma);
 
+enum kernel_vma_status kernel_vma_set_find_bottomup_gap(
+    const struct kernel_vma_set *set, uint64_t hint, uint64_t lower,
+    uint64_t upper, uint64_t length, uint64_t alignment, uint64_t *address);
+
 enum kernel_vma_status kernel_vma_set_find_topdown_gap(
     const struct kernel_vma_set *set,
     uint64_t hint,

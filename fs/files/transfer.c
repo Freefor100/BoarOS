@@ -1252,7 +1252,7 @@ enum kernel_files_status kernel_files_vmsplice(struct kernel_files *files,struct
     unsigned broken=0;
     int nonblocking=!!(flags&SPLICE_NONBLOCK);
     if(writing)*result=kernel_pipe_vmsplice(file->pipe,mm,snapshot.view,snapshot.count,snapshot.total,nonblocking,&broken);
-    else if(kernel_pipe_readv(file->pipe,mm,snapshot.view,snapshot.count,snapshot.total,nonblocking?KERNEL_PIPE_NONBLOCK:0,result))status=KERNEL_FILES_STATUS_STATE;
+    else *result=kernel_pipe_vmsplice_read(file->pipe,mm,snapshot.view,snapshot.count,snapshot.total,nonblocking);
     if(kernel_files_pipe_result(*result,broken))status=KERNEL_FILES_STATUS_STATE;
     if(*result>0) {
         kernel_vfs_notify_file(&file->file,writing?VFS_NOTIFY_MODIFY:VFS_NOTIFY_ACCESS);

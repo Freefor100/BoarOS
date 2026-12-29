@@ -203,6 +203,18 @@ static void personality_layout(void)
     }
     assert(entries[0]==entries[1] && stacks[0]==stacks[1] && heaps[0]==heaps[1] &&
         mappings[0]==mappings[1] && vdsos[0]==vdsos[1] && memcmp(random[0],random[1],16));
+    request.personality |= KERNEL_PERSONALITY_ADDR_COMPAT_LAYOUT;
+    struct kernel_exec_image legacy={0};
+    assert(!kernel_elf_image_build(&request,&heap,&pages,&kernel,&legacy));
+    assert(!kernel_mm_context(&legacy.mm,&mm_test_context));
+    uint64_t first,second,hint;
+    assert(!kernel_mm_mmap_anonymous(&legacy.mm,0,BOAROS_PAGE_SIZE,KERNEL_MM_READ,0,&first));
+    assert(!kernel_mm_mmap_anonymous(&legacy.mm,0,BOAROS_PAGE_SIZE,KERNEL_MM_READ,0,&second));
+    assert(second==first+BOAROS_PAGE_SIZE);
+    assert(!kernel_mm_mmap_anonymous(&legacy.mm,0x100000,BOAROS_PAGE_SIZE,KERNEL_MM_READ,0,&hint));
+    assert(hint==0x100000);
+    mm_test_context=0;
+    assert(!kernel_mm_release(&legacy.mm));
     entropy_seed=0;
     assert(!kernel_elf64_source_release(&main_source));
     assert(physical_page_available(&pages)==before);

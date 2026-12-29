@@ -65,18 +65,18 @@ struct kernel_sem_table {
     uint32_t references;
     struct kernel_raw_lock lock;
     struct kernel_avl_node *slots, *keys;
-    struct ipc_slot_bitmap *slot_bitmap;
+    struct ipc_slot_bitmap slot_bitmap;
     uint32_t sets, members, next_slot;
-    uint16_t sequence[KERNEL_SEMMNI];
+    uint16_t *sequence;
 };
-_Static_assert(KERNEL_SEMMNI == IPC_SLOT_LIMIT, "semaphore set slot range");
+_Static_assert(KERNEL_SEMMNI <= IPC_SLOT_LIMIT, "semaphore set slot range");
 static struct kernel_heap *sem_heap;
 
 static void *sem_allocate(size_t size)
 {
     void *p = 0;
     enum kernel_heap_status status = kernel_heap_allocate_zeroed(sem_heap, 1, size, &p);
-    if (status == KERNEL_HEAP_STATUS_EMPTY) return 0;
+    if (status == KERNEL_HEAP_STATUS_EMPTY || status == KERNEL_HEAP_STATUS_OVERFLOW) return 0;
     if (status != KERNEL_HEAP_STATUS_OK) __builtin_trap();
     return p;
 }
@@ -84,7 +84,7 @@ static void sem_free(void *p) { if (p) kernel_heap_release(sem_heap, p); }
 static void sem_table_put(struct kernel_sem_table *table)
 {
     if (__atomic_sub_fetch(&table->references,1,__ATOMIC_ACQ_REL)) return;
-    sem_free(table->slot_bitmap);
+    sem_free(table->sequence);
     sem_free(table);
 }
 static struct kernel_sem_table *sem_namespace_table(struct kernel_namespace *base,int create)
@@ -96,8 +96,8 @@ static struct kernel_sem_table *sem_namespace_table(struct kernel_namespace *bas
     if(!candidate)return 0;
     candidate->references=1;
     /* Keep the bitmap separate so the sequence table fits in 64 KiB. */
-    candidate->slot_bitmap=sem_allocate(sizeof(*candidate->slot_bitmap));
-    if(!candidate->slot_bitmap) { sem_table_put(candidate); return 0; }
+    candidate->sequence=sem_allocate(IPC_SLOT_LIMIT * sizeof(*candidate->sequence));
+    if(!candidate->sequence) { sem_table_put(candidate); return 0; }
     kernel_raw_lock_init(&candidate->lock,25);
     {KERNEL_RAW_SCOPE(g,&ns->lock);
      if(!ns->sem)__atomic_store_n(&ns->sem,candidate,__ATOMIC_RELEASE);
@@ -222,8 +222,9 @@ int64_t kernel_sem_get(struct kernel_task *task, int32_t key, int32_t nsems, int
 {
     (void)task;
     if (!sem_heap) return -KERNEL_ENOSPC;
-    if (nsems < 0 || nsems > (int32_t)KERNEL_SEMMSL) return -KERNEL_EINVAL;
-    struct kernel_sem_table *table=sem_namespace_table(kernel_task_ipc_namespace(),
+    struct kernel_ipc_namespace *ns=kernel_ipc_namespace_state(kernel_task_ipc_namespace());
+    if (nsems < 0 || nsems > (int32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_MSL)) return -KERNEL_EINVAL;
+    struct kernel_sem_table *table=sem_namespace_table(&ns->base,
         key==KERNEL_IPC_PRIVATE || (flags&KERNEL_IPC_CREAT));
     if(!table)return key!=KERNEL_IPC_PRIVATE && !(flags&KERNEL_IPC_CREAT)?-KERNEL_ENOENT:-KERNEL_ENOMEM;
     const struct kernel_credentials *cred = kernel_credentials_current();
@@ -236,16 +237,20 @@ int64_t kernel_sem_get(struct kernel_task *task, int32_t key, int32_t nsems, int
         struct sem_set *found = 0;
         {
             KERNEL_RAW_SCOPE(guard, &table->lock);
+            uint32_t limit=(uint32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_MNI);
             if (key != KERNEL_IPC_PRIVATE)
                 found = key_set(index_find(table->keys, (uint32_t)key));
             if (found) set_get(found);
             else if (key != KERNEL_IPC_PRIVATE && !(flags & KERNEL_IPC_CREAT)) result = -KERNEL_ENOENT;
-            else if (!nsems) result = -KERNEL_EINVAL;
-            else if (table->sets == KERNEL_SEMMNI ||
-                     (uint32_t)nsems > KERNEL_SEMMNS - table->members) result = -KERNEL_ENOSPC;
+            else if (!nsems || nsems > (int32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_MSL))
+                result = -KERNEL_EINVAL;
+            else if (table->sets >= limit ||
+                     (int64_t)table->members+nsems > (int32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_MNS))
+                result = -KERNEL_ENOSPC;
             else if (!candidate) result = key == KERNEL_IPC_PRIVATE ? -KERNEL_ENOMEM : INT64_MIN;
             else {
-                uint32_t slot = ipc_slot_reserve(table->slot_bitmap, &table->next_slot);
+                uint32_t slot = ipc_slot_reserve(&table->slot_bitmap, &table->next_slot,
+                    limit > KERNEL_SEMMNI ? limit : KERNEL_SEMMNI);
                 candidate->slot_node.key = slot;
                 candidate->key_node.key = (uint32_t)key;
                 candidate->permission.seq = table->sequence[slot];
@@ -596,7 +601,8 @@ int64_t kernel_sem_op(struct kernel_task *task, struct kernel_mm *mm, int32_t id
      * vector once before validating ID/timeout values or looking up the set. */
     if (timeout_address &&
         kernel_copy_from_user(mm, &timeout, timeout_address, sizeof(timeout), &copied)) return -KERNEL_EFAULT;
-    if (count > KERNEL_SEMOPM) return -KERNEL_E2BIG;
+    struct kernel_ipc_namespace *ns=kernel_ipc_namespace_state(kernel_task_ipc_namespace());
+    if (count > (uint32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_OPM)) return -KERNEL_E2BIG;
     if (!count) return -KERNEL_EINVAL;
     struct kernel_sem_request *request = request_create(task, 0, (uint32_t)count);
     if (!request) return -KERNEL_ENOMEM;
@@ -605,6 +611,9 @@ int64_t kernel_sem_op(struct kernel_task *task, struct kernel_mm *mm, int32_t id
         goto done;
     result = -KERNEL_EINVAL;
     if (id < 0) goto done;
+    if (count > (uint32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_OPM)) {
+        result = -KERNEL_E2BIG; goto done;
+    }
     uint64_t target_ns = 0;
     int expired = 0;
     if (timeout_address) {
@@ -707,7 +716,7 @@ static int set_remove(struct sem_set *set, const struct kernel_credentials *cred
         table->sets--;
         table->members -= set->nsems;
         table->sequence[set->slot_node.key]++;
-        ipc_slot_release(table->slot_bitmap, (uint32_t)set->slot_node.key);
+        ipc_slot_release(&table->slot_bitmap, (uint32_t)set->slot_node.key);
     }
     struct kernel_sem_request *wake = 0;
     struct sem_undo_entry *retired = 0;
@@ -741,13 +750,17 @@ static void clear_adjustments(struct sem_set *set, int32_t num)
 }
 static int64_t sem_info(struct kernel_mm *mm, int32_t cmd, uint64_t arg)
 {
-    struct kernel_seminfo info = { .semmap = KERNEL_SEMMNS, .semmni = KERNEL_SEMMNI,
-        .semmns = KERNEL_SEMMNS, .semmnu = KERNEL_SEMMNS, .semmsl = KERNEL_SEMMSL,
-        .semopm = KERNEL_SEMOPM, .semume = KERNEL_SEMOPM, .semusz = 20,
+    struct kernel_ipc_namespace *ns=kernel_ipc_namespace_state(kernel_task_ipc_namespace());
+    struct kernel_seminfo info = { .semmap = KERNEL_SEMMNS, .semmnu = KERNEL_SEMMNS,
+        .semmni = (int32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_MNI),
+        .semmns = (int32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_MNS),
+        .semmsl = (int32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_MSL),
+        .semopm = (int32_t)kernel_ipc_limit(ns,KERNEL_SEM_LIMIT_OPM),
+        .semume = KERNEL_SEMOPM, .semusz = 20,
         .semvmx = KERNEL_SEMVMX, .semaem = KERNEL_SEMAEM };
     size_t copied;
     int64_t max_slot=0;
-    struct kernel_sem_table *table=sem_namespace_table(kernel_task_ipc_namespace(),0);
+    struct kernel_sem_table *table=sem_namespace_table(&ns->base,0);
     if(cmd==KERNEL_SEM_INFO)info.semusz=info.semaem=0;
     if(table) {
         KERNEL_RAW_SCOPE(guard, &table->lock);

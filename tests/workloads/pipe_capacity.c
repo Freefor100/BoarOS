@@ -2,6 +2,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/uio.h>
+#include <sys/ioctl.h>
 #include <sys/reboot.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -15,6 +17,34 @@
 static size_t page;
 static long capacity(int fd,int command,uint64_t argument)
 { return syscall(SYS_fcntl,fd,command,argument); }
+#ifndef F_DUPFD_QUERY
+#define F_DUPFD_QUERY 1027
+#endif
+static void packets(void)
+{
+    int fd[2];CHECK(!pipe2(fd,O_DIRECT|O_NONBLOCK));
+    CHECK(!(fcntl(fd[0],F_GETFL)&O_DIRECT) && (fcntl(fd[1],F_GETFL)&O_DIRECT));
+    int alias=dup(fd[1]);CHECK(alias>=0);
+    CHECK(capacity(alias,F_DUPFD_QUERY,fd[1])==1 && capacity(alias,F_DUPFD_QUERY,fd[0])==0);
+    CHECK(capacity(alias,F_DUPFD_QUERY,UINT32_MAX)==-1 && errno==EBADF);
+    struct iovec iov[]={{"aa",2},{"bbb",3}};
+    char *data=calloc(2,page);CHECK(data);
+    CHECK(writev(alias,iov,2)==5 && write(fd[1],"two",3)==3);
+    CHECK(!fcntl(alias,F_SETFL,O_NONBLOCK) && !(fcntl(fd[1],F_GETFL)&O_DIRECT));
+    CHECK(write(fd[1],"tail",4)==4 && read(fd[0],data,3)==3 && !memcmp(data,"aab",3));
+    int left;CHECK(!ioctl(fd[0],FIONREAD,&left) && left==7);
+    CHECK(read(fd[0],data,2*page)==3 && !memcmp(data,"two",3));
+    CHECK(read(fd[0],data,2*page)==4 && !memcmp(data,"tail",4));
+    CHECK(!fcntl(alias,F_SETFL,O_DIRECT|O_NONBLOCK));
+    CHECK(write(alias,data,page+5)==(ssize_t)page+5);
+    CHECK(read(fd[0],data,2*page)==(ssize_t)page && read(fd[0],data,2*page)==5);
+    CHECK(write(alias,"first",5)==5 && write(alias,"second",6)==6);
+    struct iovec dest={data,7};
+    CHECK(syscall(SYS_vmsplice,fd[0],&dest,1,0)==7 && !memcmp(data,"firstse",7));
+    CHECK(read(fd[0],data,2*page)==4 && !memcmp(data,"cond",4));
+    CHECK(!close(alias) && !close(fd[0]) && !close(fd[1]));free(data);
+    puts("PIPE-CAPACITY PASS packet boundaries truncation toggled-writer duplicate-query");
+}
 static void basic(void)
 {
     int fd[2];CHECK(!pipe2(fd,O_NONBLOCK));
@@ -85,7 +115,7 @@ static void quota_child(void)
 int main(void)
 {
     setvbuf(stdout,0,_IONBF,0);alarm(90);page=(size_t)sysconf(_SC_PAGESIZE);
-    CHECK(page==4096 || page==16384);CHECK(!mkdir("/tmp",0777)||errno==EEXIST);basic();wrapped();fifo();
+    CHECK(page==4096 || page==16384);CHECK(!mkdir("/tmp",0777)||errno==EEXIST);basic();packets();wrapped();fifo();
     pid_t child=fork();CHECK(child>=0);
     if(!child) { quota_child();_exit(0); }
     int status;CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));

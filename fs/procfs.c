@@ -6,6 +6,7 @@
 #include "pipe_internal.h"
 #include "vfs_objects.h"
 #include <kernel/credentials.h>
+#include <kernel/fanotify.h>
 #include <kernel/hugetlb.h>
 #include <kernel/mm.h>
 #include <arch/mmu.h>
@@ -98,8 +99,8 @@
 #define PROC_CPUINFO_INODE UINT64_C(37)
 #define PROC_KEYS_INODE UINT64_C(38)
 #define PROC_KEY_QUOTA_FIRST_INODE UINT64_C(39)
-#define PROC_SHM_LIMIT_FIRST_INODE (PROC_KEY_QUOTA_FIRST_INODE + KERNEL_KEY_QUOTA_COUNT)
-#define PROC_STAT_INODE (PROC_SHM_LIMIT_FIRST_INODE + KERNEL_SHM_LIMIT_COUNT)
+#define PROC_IPC_LIMIT_FIRST_INODE (PROC_KEY_QUOTA_FIRST_INODE + KERNEL_KEY_QUOTA_COUNT)
+#define PROC_STAT_INODE (PROC_IPC_LIMIT_FIRST_INODE + KERNEL_SHM_LIMIT_MNI + 1U)
 #define PROC_DISKSTATS_INODE (PROC_STAT_INODE + 1U)
 #define PROC_VERSION_INODE (PROC_DISKSTATS_INODE + 1U)
 #define PROC_TAINTED_INODE (PROC_VERSION_INODE + 1U)
@@ -135,7 +136,31 @@
 #define PROC_INOTIFY_INODE (PROC_MIN_FREE_INODE + 2U)
 #define PROC_INOTIFY_LIMIT_FIRST_INODE (PROC_INOTIFY_INODE + 1U)
 #define PROC_OVERCOMMIT_HUGE_INODE (PROC_INOTIFY_LIMIT_FIRST_INODE + KERNEL_INOTIFY_LIMIT_COUNT)
+#define PROC_PIPE_SOFT_INODE (PROC_OVERCOMMIT_HUGE_INODE + 1U)
+#define PROC_PIPE_HARD_INODE (PROC_PIPE_SOFT_INODE + 1U)
+#define PROC_MQUEUE_INODE (PROC_PIPE_HARD_INODE + 1U)
+#define PROC_MQUEUE_MAX_INODE (PROC_MQUEUE_INODE + 1U)
+#define PROC_MSG_MAX_INODE (PROC_MQUEUE_MAX_INODE + 1U)
+#define PROC_MSG_MNB_INODE (PROC_MSG_MAX_INODE + 1U)
+#define PROC_MSG_MNI_INODE (PROC_MSG_MNB_INODE + 1U)
+#define PROC_SEM_LIMIT_INODE (PROC_MSG_MNI_INODE + 1U)
+#define PROC_THREADS_MAX_INODE (PROC_SEM_LIMIT_INODE + 1U)
+#define PROC_FAN_INODE UINT64_C(460)
+#define PROC_FAN_FIRST (PROC_FAN_INODE + 1U)
+#define PROC_SYS_USER_INODE (PROC_FAN_FIRST + 3U)
+#define PROC_USER_FAN_FIRST (PROC_SYS_USER_INODE + 1U)
+static const char *const fan_global_names[]={"max_user_groups","max_user_marks","max_queued_events"};
+static const char *const fan_user_names[]={"max_fanotify_groups","max_fanotify_marks"};
+static bool proc_fan_local(uint64_t inode)
+{ return inode-PROC_USER_FAN_FIRST<2U; }
+static bool proc_fan_limit(uint64_t inode)
+{ return inode-PROC_FAN_FIRST<3U || proc_fan_local(inode); }
 #include <kernel/swap.h>
+
+static int proc_is_pipe_limit(uint64_t inode)
+{
+    return inode==PROC_PIPE_SOFT_INODE || inode==PROC_PIPE_HARD_INODE;
+}
 
 static int proc_vm_trigger(uint64_t inode)
 {
@@ -246,15 +271,17 @@ static int proc_is_inotify_limit(uint64_t inode)
     return inode - PROC_INOTIFY_LIMIT_FIRST_INODE < KERNEL_INOTIFY_LIMIT_COUNT;
 }
 
-static const char *const proc_shm_limit_names[KERNEL_SHM_LIMIT_COUNT] = {
-    [KERNEL_SHM_LIMIT_MAX] = "shmmax",
-    [KERNEL_SHM_LIMIT_ALL] = "shmall",
-    [KERNEL_SHM_LIMIT_MNI] = "shmmni",
-};
-
-static int proc_is_shm_limit(uint64_t inode)
+static int proc_is_ipc_limit(uint64_t inode)
 {
-    return inode - PROC_SHM_LIMIT_FIRST_INODE < KERNEL_SHM_LIMIT_COUNT;
+    return inode - PROC_IPC_LIMIT_FIRST_INODE <= KERNEL_SHM_LIMIT_MNI ||
+        (inode >= PROC_MQUEUE_MAX_INODE && inode <= PROC_SEM_LIMIT_INODE);
+}
+
+static enum kernel_ipc_limit proc_ipc_field(uint64_t inode)
+{
+    if (inode == PROC_MQUEUE_MAX_INODE) return KERNEL_MQ_LIMIT_QUEUES;
+    if (inode >= PROC_MSG_MAX_INODE) return KERNEL_MSG_LIMIT_MAX + inode - PROC_MSG_MAX_INODE;
+    return inode - PROC_IPC_LIMIT_FIRST_INODE;
 }
 
 static const struct proc_root_entry {
@@ -282,6 +309,16 @@ static const struct proc_root_entry {
     {"boaros_net_stats", PROC_NETWORK_STATS_INODE, 8}, {"boaros_mem_stats", PROC_MEMORY_STATS_INODE, 8},
 #endif
 };
+
+static const struct proc_root_entry proc_kernel_limits[] = {
+    {"shmmax", PROC_IPC_LIMIT_FIRST_INODE + KERNEL_SHM_LIMIT_MAX, 8},
+    {"shmall", PROC_IPC_LIMIT_FIRST_INODE + KERNEL_SHM_LIMIT_ALL, 8},
+    {"shmmni", PROC_IPC_LIMIT_FIRST_INODE + KERNEL_SHM_LIMIT_MNI, 8},
+    {"msgmax", PROC_MSG_MAX_INODE, 8}, {"msgmnb", PROC_MSG_MNB_INODE, 8},
+    {"msgmni", PROC_MSG_MNI_INODE, 8}, {"sem", PROC_SEM_LIMIT_INODE, 8},
+};
+#define PROC_KERNEL_LIMIT_COUNT (sizeof(proc_kernel_limits) / sizeof(proc_kernel_limits[0]))
+
 #define PROC_ROOT_STATIC_COUNT (sizeof(proc_root_entries)/sizeof(proc_root_entries[0]))
 #define PROC_TASK_DIR_KIND 10U
 #define PROC_TID_DIR_KIND 11U
@@ -324,6 +361,8 @@ static const struct proc_root_entry {
 #define PROC_PID_CGROUP_NS_KIND 36U
 #define PROC_PID_OOM_ADJ_KIND 37U
 #define PROC_OOM_ADJ_BITS 0x318U
+#define PROC_PID_SMAPS_KIND 38U
+#define PROC_SMAPS_BITS 0x31aU
 #define PROC_CGROUP_NS_BITS 0x20eU
 #define PROC_USER_NS_BITS 0x20cU
 #define PROC_UID_MAP_BITS 0x312U
@@ -472,6 +511,8 @@ static uint64_t proc_pid_inode_fd(kernel_pid_t pid, uint64_t identity,
 static uint64_t proc_pid_inode(kernel_pid_t pid, uint64_t identity,
                                uint8_t kind)
 {
+    if (kind == PROC_PID_SMAPS_KIND)
+        return proc_pid_inode_fd(pid,identity,PROC_PID_MOUNTS_KIND,PROC_SMAPS_BITS);
     if (kind == PROC_PID_IO_KIND)
         return proc_pid_inode_fd(pid, identity, PROC_PID_MOUNTS_KIND, PROC_IO_BITS);
     if (proc_user_map_kind(kind))
@@ -513,7 +554,8 @@ static uint64_t proc_thread_resource_inode(kernel_pid_t pid, uint64_t identity,
                                             uint8_t kind, uint16_t fd)
 {
     if (kind == PROC_PID_NS_DIR_KIND || proc_namespace_type(kind) || proc_user_map_kind(kind) ||
-        kind == PROC_PID_OOM_ADJ_KIND || kind == PROC_PID_MOUNTINFO_KIND || kind == PROC_PID_IO_KIND || kind == PROC_PID_PAGEMAP_KIND)
+        kind == PROC_PID_SMAPS_KIND || kind == PROC_PID_OOM_ADJ_KIND ||
+        kind == PROC_PID_MOUNTINFO_KIND || kind == PROC_PID_IO_KIND || kind == PROC_PID_PAGEMAP_KIND)
         return proc_pid_inode(pid,identity,kind)|(UINT64_C(1)<<16U);
     if (kind == PROC_PID_FD_LINK_KIND || kind == PROC_PID_FDINFO_KIND)
         return proc_pid_inode_fd(pid, identity,
@@ -553,6 +595,7 @@ static uint8_t proc_inode_kind(uint64_t inode)
         if(encoded==PROC_MOUNTINFO_BITS)return PROC_PID_MOUNTINFO_KIND;
         if(encoded==PROC_TIMERSLACK_BITS)return PROC_PID_TIMERSLACK_KIND;
         if(encoded==PROC_OOM_ADJ_BITS)return PROC_PID_OOM_ADJ_KIND;
+        if(encoded==PROC_SMAPS_BITS)return PROC_PID_SMAPS_KIND;
         if(encoded==PROC_FILTER_BITS)return PROC_PID_FILTER_KIND;
         if(encoded==PROC_IO_BITS)return PROC_PID_IO_KIND;
         if(encoded==PROC_PAGEMAP_BITS)return PROC_PID_PAGEMAP_KIND;
@@ -785,6 +828,7 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
     if (proc_net_control_directory(parent)) return proc_net_control_lookup(parent,name,length,inode,mode);
     if (parent == PROC_SYS_INODE) {
         if (length==6U && !memcmp(name,"kernel",6U)) *inode=PROC_KERNEL_INODE;
+        else if (length==4U && !memcmp(name,"user",4U)) *inode=PROC_SYS_USER_INODE;
         else if (length==2U && !memcmp(name,"fs",2U)) *inode=PROC_FS_INODE;
         else if (length==2U && !memcmp(name,"vm",2U)) *inode=PROC_VM_INODE;
         else if (length==3U && !memcmp(name,"net",3U)) *inode=PROC_SYS_NET_INODE;
@@ -809,7 +853,34 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         return -KERNEL_ENOENT;
     }
 #endif
+    if (parent==PROC_MQUEUE_INODE) {
+        if (length!=10 || memcmp(name,"queues_max",10)) return -KERNEL_ENOENT;
+        *inode=PROC_MQUEUE_MAX_INODE;
+        *mode=KERNEL_VFS_S_IFREG|0644U;
+        return 0;
+    }
+    if (parent==PROC_FAN_INODE || parent==PROC_SYS_USER_INODE) {
+        bool local=parent==PROC_SYS_USER_INODE;
+        const char *const *names=local ? fan_user_names : fan_global_names;
+        for (unsigned i=0;i<(local ? 2U : 3U);i++) {
+            if (strlen(names[i])!=length || memcmp(names[i],name,length)) continue;
+            *inode=(local ? PROC_USER_FAN_FIRST : PROC_FAN_FIRST)+i;
+            *mode=KERNEL_VFS_S_IFREG|0644U;
+            return 0;
+        }
+        return -KERNEL_ENOENT;
+    }
     if (parent==PROC_FS_INODE) {
+        if (length==8 && !memcmp(name,"fanotify",8)) {
+            *inode=PROC_FAN_INODE;
+            *mode=KERNEL_VFS_S_IFDIR|0555U;
+            return 0;
+        }
+        if (length==6 && !memcmp(name,"mqueue",6)) {
+            *inode=PROC_MQUEUE_INODE;
+            *mode=KERNEL_VFS_S_IFDIR|0555U;
+            return 0;
+        }
         if (length==7 && !memcmp(name,"inotify",7)) {
             *inode=PROC_INOTIFY_INODE;
             *mode=KERNEL_VFS_S_IFDIR|0555U;
@@ -819,6 +890,8 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
         else if (length==10 && !memcmp(name,"aio-max-nr",10)) *inode=PROC_AIO_MAX_NR_INODE;
         else if (length==16 && !memcmp(name,"lease-break-time",16)) *inode=PROC_LEASE_BREAK_TIME_INODE;
         else if (length==13 && !memcmp(name,"pipe-max-size",13)) *inode=PROC_PIPE_MAX_SIZE_INODE;
+        else if (length==20 && !memcmp(name,"pipe-user-pages-soft",20)) *inode=PROC_PIPE_SOFT_INODE;
+        else if (length==20 && !memcmp(name,"pipe-user-pages-hard",20)) *inode=PROC_PIPE_HARD_INODE;
         else return -KERNEL_ENOENT;
         *mode=KERNEL_VFS_S_IFREG|(*inode==PROC_AIO_NR_INODE?0444U:0644U);
         return 0;
@@ -853,9 +926,10 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
             *mode = KERNEL_VFS_S_IFDIR | 0555U;
             return 0;
         }
-        for (unsigned i = 0; i < KERNEL_SHM_LIMIT_COUNT; i++) {
-            if (length == 6U && !memcmp(name, proc_shm_limit_names[i], 6U)) {
-                *inode = PROC_SHM_LIMIT_FIRST_INODE + i;
+        for (unsigned i = 0; i < PROC_KERNEL_LIMIT_COUNT; i++) {
+            const struct proc_root_entry *entry = &proc_kernel_limits[i];
+            if (length == strlen(entry->name) && !memcmp(name, entry->name, length)) {
+                *inode = entry->inode;
                 *mode = KERNEL_VFS_S_IFREG | 0644U;
                 return 0;
             }
@@ -868,6 +942,8 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
             *inode = PROC_RR_TIMESLICE_INODE;
         else if (length == 7U && !memcmp(name, "pid_max", 7U))
             *inode = PROC_PID_MAX_INODE;
+        else if (length == 11U && !memcmp(name, "threads-max", 11U))
+            *inode = PROC_THREADS_MAX_INODE;
         else if(length==25U && !memcmp(name,"unprivileged_bpf_disabled",25U))
             *inode=PROC_UNPRIVILEGED_BPF_INODE;
         else if (length==7 && !memcmp(name,"tainted",7))
@@ -878,7 +954,7 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
             *inode = PROC_DOMAINNAME_INODE;
         else return -KERNEL_ENOENT;
         *mode = KERNEL_VFS_S_IFREG |
-            (*inode == PROC_PID_MAX_INODE ? 0444U : 0644U);
+            (*inode == PROC_PID_MAX_INODE || *inode == PROC_THREADS_MAX_INODE ? 0444U : 0644U);
         return 0;
     }
     if (parent != PROC_ROOT_INODE) {
@@ -930,7 +1006,8 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
                 ? PROC_PID_EXE_KIND : length == 3U && !memcmp(name, "cwd", length)
                 ? PROC_PID_CWD_KIND : length == 4U && !memcmp(name, "root", length)
                 ? PROC_PID_ROOT_KIND : length == 4U && !memcmp(name, "maps", length)
-                ? PROC_PID_MAPS_KIND : length == 2U && !memcmp(name, "fd", length)
+                ? PROC_PID_MAPS_KIND : length == 5U && !memcmp(name, "smaps", length)
+                ? PROC_PID_SMAPS_KIND : length == 2U && !memcmp(name, "fd", length)
                 ? PROC_PID_FD_DIR_KIND : length == 6U && !memcmp(name, "fdinfo", length)
                 ? PROC_PID_FDINFO_DIR_KIND : length == 2U && !memcmp(name,"ns",length)
                 ? PROC_PID_NS_DIR_KIND : length == 6U && !memcmp(name,"mounts",length)
@@ -994,6 +1071,8 @@ static int proc_lookup(struct kernel_vfs_instance *instance, uint64_t parent,
             kind = PROC_PID_COMM_KIND;
         else if (length == 4U && !memcmp(name, "maps", length))
             kind = PROC_PID_MAPS_KIND;
+        else if (length == 5U && !memcmp(name, "smaps", length))
+            kind = PROC_PID_SMAPS_KIND;
         else if (length == 4U && !memcmp(name, "task", length))
             kind = PROC_TASK_DIR_KIND;
         else if (length == 2U && !memcmp(name, "fd", length))
@@ -1151,12 +1230,15 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
          inode != PROC_MOUNTS_INODE && inode != PROC_SYS_INODE &&
          inode != PROC_FS_INODE && inode != PROC_AIO_NR_INODE && inode != PROC_AIO_MAX_NR_INODE &&
          inode != PROC_LEASE_BREAK_TIME_INODE && inode != PROC_PIPE_MAX_SIZE_INODE &&
+         !proc_is_pipe_limit(inode) && inode != PROC_MQUEUE_INODE &&
          inode != PROC_KERNEL_INODE && inode != PROC_VM_INODE &&
          inode != PROC_ABI_INODE && !proc_abi_control(inode) &&
          inode != PROC_INOTIFY_INODE && !proc_is_inotify_limit(inode) &&
-         inode != PROC_KEYS_INODE && !proc_is_key_quota(inode) && !proc_is_shm_limit(inode) &&
+         inode != PROC_FAN_INODE && inode != PROC_SYS_USER_INODE && !proc_fan_limit(inode) &&
+         inode != PROC_KEYS_INODE && !proc_is_key_quota(inode) && !proc_is_ipc_limit(inode) &&
          !proc_huge_limit(inode) && inode != PROC_RT_PERIOD_INODE &&
          inode != PROC_RT_RUNTIME_INODE && inode != PROC_RR_TIMESLICE_INODE && inode != PROC_PID_MAX_INODE &&
+         inode != PROC_THREADS_MAX_INODE &&
          inode != PROC_UNPRIVILEGED_BPF_INODE &&
          inode != PROC_HOSTNAME_INODE && inode != PROC_DOMAINNAME_INODE &&
          inode != PROC_SYSVIPC_INODE && inode != PROC_SYSVIPC_SHM_INODE &&
@@ -1191,6 +1273,7 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           proc_inode_kind(inode) != PROC_PID_COMM_KIND &&
           proc_inode_kind(inode) != PROC_TID_COMM_KIND &&
           proc_inode_kind(inode) != PROC_PID_MAPS_KIND &&
+          proc_inode_kind(inode) != PROC_PID_SMAPS_KIND &&
           proc_inode_kind(inode) != PROC_PID_FDINFO_DIR_KIND &&
           proc_inode_kind(inode) != PROC_PID_NS_DIR_KIND &&
           !proc_user_map_kind(proc_inode_kind(inode)) &&
@@ -1198,7 +1281,8 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           !(inode >= (UINT64_C(1)<<30U) && proc_inode_kind(inode)==PROC_PID_FDINFO_KIND))) ||
         ((inode == PROC_ROOT_INODE || inode == PROC_SYSVIPC_INODE || inode == PROC_NET_INODE ||
           inode == PROC_SYS_INODE || inode == PROC_KERNEL_INODE || inode == PROC_VM_INODE || inode == PROC_FS_INODE ||
-          inode == PROC_INOTIFY_INODE || inode == PROC_KEYS_INODE || inode == PROC_ABI_INODE || proc_net_control_directory(inode)) &&
+          inode == PROC_FAN_INODE || inode == PROC_SYS_USER_INODE ||
+          inode == PROC_MQUEUE_INODE || inode == PROC_INOTIFY_INODE || inode == PROC_KEYS_INODE || inode == PROC_ABI_INODE || proc_net_control_directory(inode)) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFDIR) ||
         ((inode == PROC_SELF_INODE || inode == PROC_THREAD_SELF_INODE || inode == PROC_MOUNTS_INODE) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFLNK) ||
@@ -1215,12 +1299,13 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
           inode == PROC_KPAGEFLAGS_INODE || inode == PROC_UPTIME_INODE ||
           proc_vm_trigger(inode) || inode == PROC_CACHE_PRESSURE_INODE || inode == PROC_MIN_FREE_INODE || inode == PROC_FILESYSTEMS_INODE ||
           inode == PROC_AIO_NR_INODE || inode == PROC_AIO_MAX_NR_INODE ||
-          inode == PROC_LEASE_BREAK_TIME_INODE || inode == PROC_PIPE_MAX_SIZE_INODE ||
+          inode == PROC_LEASE_BREAK_TIME_INODE || inode == PROC_PIPE_MAX_SIZE_INODE || proc_is_pipe_limit(inode) ||
           inode == PROC_PID_MAX_INODE || proc_huge_limit(inode) || inode == PROC_SYSVIPC_SHM_INODE ||
+          inode == PROC_THREADS_MAX_INODE ||
           inode == PROC_SYSVIPC_SEM_INODE || inode == PROC_SYSVIPC_MSG_INODE ||
           inode == PROC_NET_ROUTE_INODE || inode == PROC_HOSTNAME_INODE ||
           inode == PROC_DOMAINNAME_INODE || proc_abi_control(inode) ||
-          proc_is_inotify_limit(inode) || proc_is_key_quota(inode) || proc_is_shm_limit(inode) || proc_net_control_value(inode)) &&
+          proc_fan_limit(inode) || proc_is_inotify_limit(inode) || proc_is_key_quota(inode) || proc_is_ipc_limit(inode) || proc_net_control_value(inode)) &&
          (mode & KERNEL_VFS_S_IFMT) != KERNEL_VFS_S_IFREG))
         return -KERNEL_EINVAL;
     if (inode >= (UINT64_C(1) << 30U)) {
@@ -1243,10 +1328,10 @@ static int proc_open(struct kernel_vfs_mount *mount, const char *path,
                               inode == PROC_RT_RUNTIME_INODE || inode == PROC_RR_TIMESLICE_INODE ||
                               inode==PROC_UNPRIVILEGED_BPF_INODE || proc_huge_limit(inode) || inode==PROC_AIO_MAX_NR_INODE ||
                               inode==PROC_LEASE_BREAK_TIME_INODE || inode==PROC_PIPE_MAX_SIZE_INODE ||
-                              inode == PROC_HOSTNAME_INODE || inode == PROC_DOMAINNAME_INODE ||
+                              proc_is_pipe_limit(inode) || inode == PROC_HOSTNAME_INODE || inode == PROC_DOMAINNAME_INODE ||
                               proc_abi_control(inode) ||
-                              proc_is_inotify_limit(inode) || proc_is_key_quota(inode) ||
-                              proc_is_shm_limit(inode) || proc_net_control_value(inode))
+                              proc_fan_limit(inode) || proc_is_inotify_limit(inode) || proc_is_key_quota(inode) ||
+                              proc_is_ipc_limit(inode) || proc_net_control_value(inode))
         ? KERNEL_VFS_CONTROL_READ | KERNEL_VFS_CONTROL_WRITE : 0;
     if (inode==PROC_AIO_NR_INODE || inode==PROC_MIN_FREE_INODE) node->generated_control=KERNEL_VFS_CONTROL_READ;
     if (proc_user_map_kind(proc_inode_kind(inode)))
@@ -1309,16 +1394,28 @@ static int proc_permission(struct kernel_vfs_node *node,const struct kernel_cred
             proc_inode_is_thread(node->inode),1);
         if (error) return error;
     }
+    if (proc_fan_limit(node->inode)) {
+        bool writable=proc_fan_local(node->inode) ?
+            kernel_userns_capable(cred,cred->user_namespace,KERNEL_CAP_SYS_RESOURCE) : cred->euid==0;
+        return mask & ~(writable ? 6U : 4U) & 7U ? -KERNEL_EACCES : 0;
+    }
     if (node->inode == PROC_HOSTNAME_INODE || node->inode == PROC_DOMAINNAME_INODE ||
         proc_huge_limit(node->inode) || node->inode == PROC_AIO_MAX_NR_INODE ||
         node->inode == PROC_AIO_NR_INODE || node->inode==PROC_MIN_FREE_INODE || node->inode == PROC_CACHE_PRESSURE_INODE ||
         node->inode == PROC_LEASE_BREAK_TIME_INODE || node->inode == PROC_PIPE_MAX_SIZE_INODE ||
+        proc_is_pipe_limit(node->inode) ||
         proc_vm_trigger(node->inode) || node->inode == PROC_TAINTED_INODE ||
         proc_abi_control(node->inode) ||
         proc_net_control_value(node->inode) ||
         proc_is_inotify_limit(node->inode) || proc_is_key_quota(node->inode) ||
-        proc_is_shm_limit(node->inode)) {
+        proc_is_ipc_limit(node->inode)) {
         /* sysctl table permissions use effective UID and grant no DAC bypass. */
+        if (proc_is_ipc_limit(node->inode)) {
+            struct kernel_namespace *owner=kernel_task_ipc_namespace()->user_owner;
+            uint32_t root=kernel_userns_id_down(owner,0,0,1);
+            unsigned granted=cred->euid==(root==UINT32_MAX?0:root) ? 6U : 4U;
+            return mask & ~granted & 7U ? -KERNEL_EACCES : 0;
+        }
         if (proc_vm_trigger(node->inode))
             return mask & ~(cred->euid==0 ? 2U : 0U) & 7U ? -KERNEL_EACCES : 0;
         if (proc_socket_buffer_value(node->inode) || proc_redirect_value(node->inode)) {
@@ -1439,7 +1536,7 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
         return 1;
     }
 #if defined(BOAROS_ARCH_AARCH64)
-    if (directory == PROC_ABI_INODE || (directory == PROC_SYS_INODE && position == 6)) {
+    if (directory == PROC_ABI_INODE || (directory == PROC_SYS_INODE && position == 7)) {
         const struct proc_abi_entry abi_directory = {"abi", PROC_ABI_INODE, NULL};
         const struct proc_abi_entry *entry = &abi_directory;
         if (directory == PROC_ABI_INODE) {
@@ -1460,12 +1557,40 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
 #endif
     if (proc_net_control_directory(directory))
         return proc_net_control_readdir(directory,position,name,name_size,next_position,inode,type);
+    if (directory==PROC_MQUEUE_INODE) {
+        static const char *const names[]={".","..","queues_max"};
+        static const uint64_t ids[]={PROC_MQUEUE_INODE,PROC_FS_INODE,PROC_MQUEUE_MAX_INODE};
+        if (position>=3) return 0;
+        size_t length=strlen(names[position])+1;
+        if (name_size<length) return -KERNEL_ERANGE;
+        memcpy(name,names[position],length);
+        *next_position=position+1;
+        *inode=ids[position];
+        *type=position<2 ? 4U : 8U;
+        return 1;
+    }
+    if (directory==PROC_FAN_INODE || directory==PROC_SYS_USER_INODE) {
+        bool local=directory==PROC_SYS_USER_INODE;
+        if (position>=(local ? 4U : 5U)) return 0;
+        const char *entry=position==0 ? "." : position==1 ? ".." :
+            (local ? fan_user_names : fan_global_names)[position-2U];
+        size_t bytes=strlen(entry)+1;
+        if (bytes>name_size) return -KERNEL_ERANGE;
+        memcpy(name,entry,bytes);
+        *inode=position==0 ? directory : position==1 ? (local ? PROC_SYS_INODE : PROC_FS_INODE) :
+            (local ? PROC_USER_FAN_FIRST : PROC_FAN_FIRST)+position-2U;
+        *type=position<2 ? 4U : 8U;
+        *next_position=position+1;
+        return 1;
+    }
     if (directory==PROC_VM_INODE || directory==PROC_FS_INODE || directory==PROC_SYS_INODE) {
-        static const char *const sys[] = {".","..","kernel","vm","fs","net"};
-        static const uint64_t sys_ids[] = {PROC_SYS_INODE,PROC_ROOT_INODE,PROC_KERNEL_INODE,PROC_VM_INODE,PROC_FS_INODE,PROC_SYS_NET_INODE};
-        static const char *const fs[] = {".","..","aio-nr","aio-max-nr","lease-break-time","pipe-max-size","inotify"};
+        static const char *const sys[] = {".","..","kernel","vm","fs","net","user"};
+        static const uint64_t sys_ids[] = {PROC_SYS_INODE,PROC_ROOT_INODE,PROC_KERNEL_INODE,PROC_VM_INODE,PROC_FS_INODE,PROC_SYS_NET_INODE,PROC_SYS_USER_INODE};
+        static const char *const fs[] = {".","..","aio-nr","aio-max-nr","lease-break-time","pipe-max-size","inotify",
+            "pipe-user-pages-soft","pipe-user-pages-hard","mqueue","fanotify"};
         static const uint64_t fs_ids[] = {PROC_FS_INODE,PROC_SYS_INODE,PROC_AIO_NR_INODE,PROC_AIO_MAX_NR_INODE,
-            PROC_LEASE_BREAK_TIME_INODE,PROC_PIPE_MAX_SIZE_INODE,PROC_INOTIFY_INODE};
+            PROC_LEASE_BREAK_TIME_INODE,PROC_PIPE_MAX_SIZE_INODE,PROC_INOTIFY_INODE,
+            PROC_PIPE_SOFT_INODE,PROC_PIPE_HARD_INODE,PROC_MQUEUE_INODE,PROC_FAN_INODE};
         static const char *const vm[] = {".","..","nr_hugepages","drop_caches","vfs_cache_pressure","min_free_kbytes",
             "compact_memory","nr_overcommit_hugepages"};
         static const uint64_t vm_ids[] = {PROC_VM_INODE,PROC_SYS_INODE,PROC_NR_HUGEPAGES_INODE,
@@ -1480,7 +1605,8 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
         if (name_size<length) return -KERNEL_ERANGE;
         memcpy(name,entries[position],length); *next_position=position+1;
         *inode=ids[position];
-        *type=position<2 || directory==PROC_SYS_INODE || *inode==PROC_INOTIFY_INODE ? 4U : 8U;
+        *type=position<2 || directory==PROC_SYS_INODE || *inode==PROC_INOTIFY_INODE ||
+            *inode==PROC_MQUEUE_INODE || *inode==PROC_FAN_INODE ? 4U : 8U;
         return 1;
     }
     if (directory == PROC_KERNEL_INODE) {
@@ -1489,19 +1615,21 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
             {"sched_rt_period_us", PROC_RT_PERIOD_INODE, 8},
             {"sched_rt_runtime_us", PROC_RT_RUNTIME_INODE, 8},
             {"pid_max", PROC_PID_MAX_INODE, 8}, {"unprivileged_bpf_disabled", PROC_UNPRIVILEGED_BPF_INODE, 8},
+            {"threads-max", PROC_THREADS_MAX_INODE, 8},
             {"tainted", PROC_TAINTED_INODE, 8},
             {"hostname", PROC_HOSTNAME_INODE, 8}, {"domainname", PROC_DOMAINNAME_INODE, 8},
             {"sched_rr_timeslice_ms", PROC_RR_TIMESLICE_INODE, 8}, {"keys", PROC_KEYS_INODE, 4},
         };
         const uint64_t fixed = sizeof(entries) / sizeof(entries[0]);
-        if (position >= fixed + KERNEL_SHM_LIMIT_COUNT) return 0;
-        const char *entry = position < fixed ? entries[position].name : proc_shm_limit_names[position - fixed];
+        if (position >= fixed + PROC_KERNEL_LIMIT_COUNT) return 0;
+        const struct proc_root_entry *item = position < fixed ? &entries[position] : &proc_kernel_limits[position - fixed];
+        const char *entry = item->name;
         size_t length = strlen(entry) + 1U;
         if (name_size < length) return -KERNEL_ERANGE;
         memcpy(name, entry, length);
         *next_position = position + 1U;
-        *inode = position < fixed ? entries[position].inode : PROC_SHM_LIMIT_FIRST_INODE + position - fixed;
-        *type = position < fixed ? entries[position].type : 8U;
+        *inode = item->inode;
+        *type = item->type;
         return 1;
     }
     if (directory == PROC_KEYS_INODE || directory == PROC_INOTIFY_INODE) {
@@ -1565,12 +1693,13 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
                 *type = 4U;
                 return 1;
             }
-            if (position > 17U) return 0;
+            if (position > 18U) return 0;
             const char *entry = position == 0 ? "." : position == 1 ? ".." :
                 position == 2 ? "stat" : position == 3 ? "status" :
                 position == 4 ? "exe" : position == 5 ? "cwd" :
                 position == 6 ? "root" : position == 7 ? "maps" :
-                position == 8 ? "fd" : position==9?"fdinfo":position==10?"ns":position==11?"mounts":position==12?"mountinfo":position==13?"comm":position==14?"cgroup":position==15?"io":position==16?"pagemap":"oom_score_adj";
+                position == 8 ? "fd" : position==9?"fdinfo":position==10?"ns":position==11?"mounts":position==12?"mountinfo":position==13?"comm":position==14?"cgroup":position==15?"io":position==16?"pagemap":
+                position==17?"oom_score_adj":"smaps";
             if (name_size <= strlen(entry)) return -KERNEL_ERANGE;
             strcpy(name, entry);
             *next_position = position + 1;
@@ -1593,7 +1722,8 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
                 position == 6 ? PROC_PID_ROOT_KIND : position == 7 ? PROC_PID_MAPS_KIND :
                 position == 8 ? PROC_PID_FD_DIR_KIND : position==9?PROC_PID_FDINFO_DIR_KIND:
                 position==10?PROC_PID_NS_DIR_KIND:position==11?PROC_PID_MOUNTS_KIND:
-                position==12?PROC_PID_MOUNTINFO_KIND:position==15?PROC_PID_IO_KIND:position==16?PROC_PID_PAGEMAP_KIND:PROC_PID_OOM_ADJ_KIND, 0);
+                position==12?PROC_PID_MOUNTINFO_KIND:position==15?PROC_PID_IO_KIND:position==16?PROC_PID_PAGEMAP_KIND:
+                position==17?PROC_PID_OOM_ADJ_KIND:PROC_PID_SMAPS_KIND, 0);
             return 1;
         }
         if (proc_inode_kind(directory) == PROC_PID_FD_DIR_KIND ||
@@ -1625,7 +1755,7 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
             *type = 4U;
             return 1;
         }
-        if (position > 23U) return 0;
+        if (position > 24U) return 0;
         const char *entry = position == 0U ? "." :
                             position == 1U ? ".." :
                             position == 2U ? "exe" :
@@ -1634,7 +1764,8 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
                             position == 5U ? "mounts" :
                             position == 6U ? "stat" :
                             position == 7U ? "status" : position == 8U ? "fd" :
-                            position == 9U ? "task" : position==10U?"maps":position==11U?"fdinfo":position==12U?"ns":position==13U?"mountinfo":position==14U?"comm":position==15U?"cgroup":position==16U?"coredump_filter":position==17U?"io":position==18U?"pagemap":position==19U?"timerslack_ns":position==20U?"uid_map":position==21U?"gid_map":position==22U?"setgroups":"oom_score_adj";
+                            position == 9U ? "task" : position==10U?"maps":position==11U?"fdinfo":position==12U?"ns":position==13U?"mountinfo":position==14U?"comm":position==15U?"cgroup":position==16U?"coredump_filter":position==17U?"io":position==18U?"pagemap":position==19U?"timerslack_ns":position==20U?"uid_map":position==21U?"gid_map":position==22U?"setgroups":
+                            position==23U?"oom_score_adj":"smaps";
         if (name_size < strlen(entry) + 1U) return -KERNEL_ERANGE;
         strcpy(name, entry);
         *next_position = position + 1U;
@@ -1651,7 +1782,8 @@ static int proc_dir_entry(struct kernel_vfs_file *file, uint64_t position,
                      position == 9U ? PROC_TASK_DIR_KIND : position==10U?PROC_PID_MAPS_KIND:
                      position==11U?PROC_PID_FDINFO_DIR_KIND:position==12U?PROC_PID_NS_DIR_KIND:position==13U?PROC_PID_MOUNTINFO_KIND:position==14U?PROC_PID_COMM_KIND:position==15U?PROC_PID_CGROUP_KIND:position==16U?PROC_PID_FILTER_KIND:position==17U?PROC_PID_IO_KIND:
                      position==18U?PROC_PID_PAGEMAP_KIND:position==19U?PROC_PID_TIMERSLACK_KIND:
-                     position==20U?PROC_PID_UID_MAP_KIND:position==21U?PROC_PID_GID_MAP_KIND:position==22U?PROC_PID_SETGROUPS_KIND:PROC_PID_OOM_ADJ_KIND);
+                     position==20U?PROC_PID_UID_MAP_KIND:position==21U?PROC_PID_GID_MAP_KIND:position==22U?PROC_PID_SETGROUPS_KIND:
+                     position==23U?PROC_PID_OOM_ADJ_KIND:PROC_PID_SMAPS_KIND);
         *type = position < 2U || position == 8U || position == 9U || position==11U || position==12U ? 4U :
                 position >= 5U ? 8U : 10U;
         return 1;
@@ -2027,10 +2159,68 @@ static int proc_parse_unsigned(const char *buffer, size_t size, unsigned base,
     return 0;
 }
 
+static int proc_number(const char *buffer, size_t limit, size_t *cursor, int *sign, uint64_t *out)
+{
+    size_t position = *cursor;
+    while (position < limit && proc_space((unsigned char)buffer[position])) position++;
+    size_t start = position;
+    int negative = position < limit && buffer[position] == '-';
+    if (negative) position++;
+    if (position == limit || buffer[position] < '0' || buffer[position] > '9')
+        return -KERNEL_EINVAL;
+    unsigned base = 10;
+    if (buffer[position] == '0') {
+        base = 8;
+        if (position + 2U < limit &&
+            (buffer[position + 1U] == 'x' || buffer[position + 1U] == 'X') &&
+            proc_digit((unsigned char)buffer[position + 2U]) < 16U) {
+            base = 16;
+            position += 2U;
+        }
+    }
+    uint64_t value = 0;
+    while (position < limit && proc_digit((unsigned char)buffer[position]) < base) {
+        unsigned digit = proc_digit((unsigned char)buffer[position]);
+        if (value > (UINT64_MAX - digit) / base) return -KERNEL_EINVAL;
+        value = value * base + digit;
+        if (++position - start >= 21U) return -KERNEL_EINVAL;
+    }
+    if (position < limit && buffer[position] != ' ' &&
+        buffer[position] != '\t' && buffer[position] != '\n') return -KERNEL_EINVAL;
+    *cursor=position;
+    *sign=negative;
+    *out=value;
+    return 0;
+}
+
 static int proc_control(struct kernel_vfs_node *node, void *open_context, int write,
     uint64_t *offset, char *buffer, size_t size, size_t *count)
 {
     unsigned kind=proc_inode_kind(node->inode);
+    if (proc_fan_limit(node->inode)) {
+        bool local=proc_fan_local(node->inode);
+        struct kernel_namespace *ns=local ? ((struct kernel_userns_file *)open_context)->ns : NULL;
+        unsigned which=node->inode-(local ? PROC_USER_FAN_FIRST : PROC_FAN_FIRST);
+        *count=0;
+        if (!size || *offset) return 0;
+        if (write) {
+            if (local && !kernel_userns_capable(kernel_credentials_current(),ns,KERNEL_CAP_SYS_RESOURCE))
+                return -KERNEL_EACCES;
+            uint64_t value;
+            int error=proc_parse_unsigned(buffer,size,0,&value);
+            if (error || value>INT32_MAX) return -KERNEL_EINVAL;
+            kernel_fanotify_limit_set(ns,which,(unsigned)value);
+            *count=size;
+        } else {
+            char text[16];
+            size_t len=decimal(text,kernel_fanotify_limit_get(ns,which));
+            text[len++]='\n';
+            *count=size<len ? size : len;
+            memcpy(buffer,text,*count);
+        }
+        *offset+=*count;
+        return 0;
+    }
     if(proc_user_map_kind(kind)) {
         const struct kernel_userns_file *map=open_context;
         return kernel_userns_control(map->ns,kind-PROC_PID_UID_MAP_KIND,write,map->opener,
@@ -2237,17 +2427,28 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         *offset+=*count;
         return 0;
     }
-    int shm_limit = proc_is_shm_limit(node->inode);
+    int ipc_limit = proc_is_ipc_limit(node->inode);
     if (!write) {
         if (*offset) return 0;
-        if (shm_limit) {
-            uint64_t value;
-            int result = kernel_ipc_shm_limit_read(open_context,
-                node->inode - PROC_SHM_LIMIT_FIRST_INODE, &value);
-            if (result) return result;
-            char text[21];
-            size_t length = decimal(text, value);
-            text[length++] = '\n';
+        if (ipc_limit || proc_is_pipe_limit(node->inode)) {
+            char text[48];
+            size_t length=0;
+            if (ipc_limit) {
+                enum kernel_ipc_limit field=proc_ipc_field(node->inode);
+                unsigned fields=node->inode==PROC_SEM_LIMIT_INODE ? 4U : 1U;
+                for (unsigned i=0; i<fields; ++i) {
+                    uint64_t value;
+                    int error=kernel_ipc_limit_read(open_context,field+i,&value);
+                    if (error) return error;
+                    if (i) text[length++]='\t';
+                    if (field>=KERNEL_SEM_LIMIT_MSL && (int32_t)value<0) {
+                        text[length++]='-';
+                        value=-(int64_t)(int32_t)value;
+                    }
+                    length+=decimal(text+length,value);
+                }
+            } else length=decimal(text,kernel_pipe_user_limit(node->inode==PROC_PIPE_HARD_INODE));
+            text[length++]='\n';
             if (size < length) length = size;
             memcpy(buffer, text, length);
             *count = length;
@@ -2316,33 +2517,31 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
     if (*offset) { *count = size; *offset += size; return 0; }
     size_t limit = size > BOAROS_PAGE_SIZE - 1U ? BOAROS_PAGE_SIZE - 1U : size;
     size_t position = 0;
-    while (position < limit && proc_space((unsigned char)buffer[position])) position++;
-    size_t start = position;
-    int negative = position < limit && buffer[position] == '-';
-    if (negative) position++;
-    if (position == limit || buffer[position] < '0' || buffer[position] > '9')
-        return -KERNEL_EINVAL;
-    unsigned base = 10;
-    if (buffer[position] == '0') {
-        base = 8;
-        if (position + 2U < limit &&
-            (buffer[position + 1U] == 'x' || buffer[position + 1U] == 'X') &&
-            proc_digit((unsigned char)buffer[position + 2U]) < 16U) {
-            base = 16;
-            position += 2U;
+    int negative;
+    uint64_t value;
+    if (proc_number(buffer,limit,&position,&negative,&value)) return -KERNEL_EINVAL;
+    if (ipc_limit) {
+        enum kernel_ipc_limit field=proc_ipc_field(node->inode);
+        unsigned fields=node->inode==PROC_SEM_LIMIT_INODE ? 4U : 1U;
+        /* proc_dointvec commits a valid prefix. Only SEMMNI is rolled
+         * back on a range error, so validate it before storing that item. */
+        for (unsigned i=0; i<fields; ++i) {
+            if (i && proc_number(buffer,limit,&position,&negative,&value)) return -KERNEL_EINVAL;
+            if (field >= KERNEL_MSG_LIMIT_MAX) {
+                if (value>(negative ? UINT64_C(2147483648) : INT32_MAX)) return -KERNEL_EINVAL;
+                if (negative) value=(uint32_t)(-(int64_t)value);
+            } else if (negative) return -KERNEL_EINVAL;
+            int error=kernel_ipc_limit_set(open_context,field+i,value);
+            if (error) return error;
+            while (position < limit && proc_space((unsigned char)buffer[position])) position++;
+            if (position==limit) break;
         }
+        *count=size-(limit-position);
+        *offset+=*count;
+        return 0;
     }
-    uint64_t value = 0;
-    while (position < limit && proc_digit((unsigned char)buffer[position]) < base) {
-        unsigned digit = proc_digit((unsigned char)buffer[position]);
-        if (value > (UINT64_MAX - digit) / base) return -KERNEL_EINVAL;
-        value = value * base + digit;
-        if (++position - start >= 21U) return -KERNEL_EINVAL;
-    }
-    if (position < limit && buffer[position] != ' ' &&
-        buffer[position] != '\t' && buffer[position] != '\n') return -KERNEL_EINVAL;
     if (!proc_huge_limit(node->inode) && node->inode!=PROC_AIO_MAX_NR_INODE &&
-        node->inode!=PROC_PIPE_MAX_SIZE_INODE && !shm_limit &&
+        node->inode!=PROC_PIPE_MAX_SIZE_INODE && !proc_is_pipe_limit(node->inode) &&
         value > (negative ? UINT64_C(2147483648) : INT32_MAX)) return -KERNEL_EINVAL;
     int result;
     if (node->inode==PROC_DROP_CACHES_INODE) {
@@ -2362,9 +2561,10 @@ static int proc_control(struct kernel_vfs_node *node, void *open_context, int wr
         result=0;
     } else if (node->inode==PROC_PIPE_MAX_SIZE_INODE) {
         result=negative ? -KERNEL_EINVAL : kernel_pipe_set_max_size(value);
-    } else if (shm_limit) {
-        result = negative ? -KERNEL_EINVAL : kernel_ipc_shm_limit_set(open_context,
-            node->inode - PROC_SHM_LIMIT_FIRST_INODE, value);
+    } else if (proc_is_pipe_limit(node->inode)) {
+        if (negative) return -KERNEL_EINVAL;
+        kernel_pipe_set_user_limit(node->inode==PROC_PIPE_HARD_INODE,value);
+        result=0;
     } else if (proc_is_key_quota(node->inode)) {
         result = negative ? -KERNEL_EINVAL :
             kernel_keys_quota_set(node->inode - PROC_KEY_QUOTA_FIRST_INODE, (unsigned)value);
@@ -2839,16 +3039,70 @@ static size_t proc_hex(char *text, uint64_t value, unsigned width)
     return digits;
 }
 
+/* At most eight 16-byte labels, 20 digits and " kB\n" per value, followed
+ * by the flag names. No reference count is substituted for a map count. */
+#define PROC_SMAP_LINE_BUDGET 416U
+static size_t proc_smap_fields(char *text,const struct kernel_mm_proc_map *row,
+    const struct kernel_mm_proc_smap *stats)
+{
+    bool huge=row->kind==KERNEL_VMA_KIND_HUGETLB_PRIVATE ||
+              row->kind==KERNEL_VMA_KIND_HUGETLB_SHARED;
+    uint64_t page=huge?ARCH_MMU_HUGE_SIZE:BOAROS_PAGE_SIZE;
+    size_t n=append_kib(text,"Size:           ",row->end-row->start);
+    n+=append_kib(text+n,"KernelPageSize: ",page);
+    n+=append_kib(text+n,"MMUPageSize:    ",page);
+    n+=append_kib(text+n,"Rss:            ",stats->resident);
+    /* ELF boundary pages can combine file bytes and zero-fill and lack
+     * per-leaf provenance. Omit that breakdown instead of guessing. */
+    if(row->kind!=KERNEL_VMA_KIND_ELF_PRIVATE)
+        n+=append_kib(text+n,"Anonymous:      ",stats->anonymous);
+    n+=append_kib(text+n,"LazyFree:       ",stats->lazy_free);
+    n+=append_kib(text+n,"AnonHugePages:  ",stats->anonymous_huge);
+    n+=append_kib(text+n,"Swap:           ",stats->swapped);
+    memcpy(text+n,"VmFlags: ",9);n+=9;
+#define SMAP_FLAG(condition, name) do { if(condition){memcpy(text+n,name " ",3);n+=3;} } while(0)
+    SMAP_FLAG(row->permissions&KERNEL_MM_READ,"rd");
+    SMAP_FLAG(row->permissions&KERNEL_MM_WRITE,"wr");
+    SMAP_FLAG(row->permissions&KERNEL_MM_EXECUTE,"ex");
+    SMAP_FLAG(row->shared,"sh");
+    SMAP_FLAG(stats->maximum_permissions&KERNEL_MM_READ,"mr");
+    SMAP_FLAG(stats->maximum_permissions&KERNEL_MM_WRITE,"mw");
+    SMAP_FLAG(stats->maximum_permissions&KERNEL_MM_EXECUTE,"me");
+    SMAP_FLAG(row->shared,"ms");
+    SMAP_FLAG(row->flags&KERNEL_VMA_GROWSDOWN,"gd");
+    SMAP_FLAG(row->flags&KERNEL_VMA_LOCKED,"lo");
+    SMAP_FLAG(row->flags&KERNEL_VMA_RANDOM_READ,"rr");
+    SMAP_FLAG(row->flags&KERNEL_VMA_DONTFORK,"dc");
+    SMAP_FLAG(row->flags&KERNEL_VMA_LOCK_ONFAULT,"lf");
+    SMAP_FLAG(huge,"ht");
+    SMAP_FLAG(row->flags&KERNEL_VMA_WIPEONFORK,"wf");
+    SMAP_FLAG(row->flags&KERNEL_VMA_DONTDUMP,"dd");
+    SMAP_FLAG(row->flags&KERNEL_VMA_THP_ADVISE,"hg");
+    SMAP_FLAG(row->flags&KERNEL_VMA_THP_DENY,"nh");
+    SMAP_FLAG(row->flags&KERNEL_VMA_USERFAULT_MISSING,"um");
+    SMAP_FLAG(row->flags&KERNEL_VMA_DROPPABLE,"dp");
+#if defined(BOAROS_ARCH_AARCH64)
+    SMAP_FLAG(row->permissions&KERNEL_MM_BTI,"bt");
+    SMAP_FLAG(row->permissions&KERNEL_MM_MTE,"mt");
+    SMAP_FLAG(row->permissions&KERNEL_MM_GCS,"ss");
+#endif
+#undef SMAP_FLAG
+    text[n++]='\n';
+    return n;
+}
+
 static int proc_maps_snapshot(struct kernel_vfs_node *node,
     struct kernel_heap *heap, char **buffer, size_t *length)
 {
     struct kernel_mm_proc_map *rows = 0;
+    struct kernel_mm_proc_smap *details=NULL;
     uint32_t count = 0;
     int error = kernel_proc_maps_snapshot(proc_inode_pid(node->inode),
-        proc_resource_identity(node->inode), heap, &rows, &count);
+        proc_resource_identity(node->inode), heap, &rows, &count,
+        proc_inode_kind(node->inode)==PROC_PID_SMAPS_KIND?&details:NULL);
     if (error) return error;
     char *data = 0, *path_text = 0;
-    size_t capacity = (size_t)count * 80U + 1U, used = 0;
+    size_t capacity = (size_t)count * (details?384U:80U) + 1U, used = 0;
     enum kernel_heap_status allocation = kernel_heap_allocate(heap, capacity, (void **)&data);
     if (allocation) { error = allocation == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO; goto Finish; }
     if (count) {
@@ -2910,7 +3164,7 @@ static int proc_maps_snapshot(struct kernel_vfs_node *node,
         if (*name) while (part < 73U) header[part++] = ' ';
         size_t name_length = strlen(name), escaped = name_length;
         for (size_t j = 0; j < name_length; j++) if (name[j] == '\n') escaped += 3U;
-        size_t needed = used + part + escaped + 2U;
+        size_t needed = used + part + escaped + 2U + (details?PROC_SMAP_LINE_BUDGET:0);
         if (needed > capacity) {
             size_t grown = capacity;
             while (grown < needed) {
@@ -2929,6 +3183,7 @@ static int proc_maps_snapshot(struct kernel_vfs_node *node,
             else data[used++] = name[j];
         }
         data[used++] = '\n';
+        if(details)used+=proc_smap_fields(data+used,row,&details[i]);
     }
     data[used] = 0; *buffer = data; *length = used; data = 0;
 Finish:
@@ -3564,7 +3819,8 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
     if (node->inode == PROC_SYSVIPC_SHM_INODE || node->inode == PROC_SYSVIPC_SEM_INODE ||
         node->inode == PROC_SYSVIPC_MSG_INODE)
         return proc_sysvipc_snapshot(node->inode,ipc_namespace,ipc_pid_view,heap,buffer,length);
-    if (proc_inode_kind(node->inode) == PROC_PID_MAPS_KIND)
+    if (proc_inode_kind(node->inode) == PROC_PID_MAPS_KIND ||
+        proc_inode_kind(node->inode) == PROC_PID_SMAPS_KIND)
         return proc_maps_snapshot(node, heap, buffer, length);
 #if BOAROS_COST_DIAGNOSTICS
     if (node->inode == PROC_MEMORY_STATS_INODE) {
@@ -3629,7 +3885,7 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
     if (node->inode != PROC_MEMINFO_INODE && node->inode!=PROC_SWAPS_INODE && node->inode != PROC_FILESYSTEMS_INODE &&
         node->inode != PROC_VERSION_INODE &&
         node->inode != PROC_UPTIME_INODE &&
-        node->inode != PROC_PID_MAX_INODE) return -KERNEL_EINVAL;
+        node->inode != PROC_PID_MAX_INODE && node->inode != PROC_THREADS_MAX_INODE) return -KERNEL_EINVAL;
     char *data = 0;
     enum kernel_heap_status status = kernel_heap_allocate(heap,
         node->inode==PROC_SWAPS_INODE?KERNEL_SWAP_REPORT_BYTES:1024U,(void **)&data);
@@ -3692,8 +3948,10 @@ static int proc_snapshot(struct kernel_vfs_node *node, struct kernel_heap *heap,
             used+=decimal(data+used,counts[i]); data[used++]='\n';
         }
         used+=append_kib(data+used,"Hugepagesize:    ",ARCH_MMU_HUGE_SIZE);
-    } else if (node->inode == PROC_PID_MAX_INODE) {
-        used = decimal(data, kernel_proc_pid_max());
+    } else if (node->inode == PROC_PID_MAX_INODE || node->inode == PROC_THREADS_MAX_INODE) {
+        /* Each live thread needs one nonzero ID in the initial registry.
+         * pid_max is exclusive. IDs retained by other roles reduce availability. */
+        used = decimal(data, kernel_proc_pid_max() - (node->inode == PROC_THREADS_MAX_INODE));
         data[used++] = '\n';
     } else {
         uint64_t uptime = kernel_time_monotonic_ns() / 10000000U;
@@ -3806,18 +4064,23 @@ int kernel_procfs_ipc_file(const struct kernel_vfs_file *file)
         node->inode==PROC_SYSVIPC_SEM_INODE || node->inode==PROC_SYSVIPC_MSG_INODE);
 }
 
-int kernel_procfs_shm_limits_open(const struct kernel_vfs_file *file, struct kernel_shm_limits **owner)
+int kernel_procfs_ipc_limits_open(const struct kernel_vfs_file *file, struct kernel_ipc_limits **owner)
 {
     if (!file || !kernel_procfs_is_mount(file->mount)) return 0;
     const struct kernel_vfs_node *node = file->private_data;
-    return node && proc_is_shm_limit(node->inode) ?
-        kernel_ipc_shm_limits_open(kernel_task_ipc_namespace(), owner) : 0;
+    return node && proc_is_ipc_limit(node->inode) ?
+        kernel_ipc_limits_open(kernel_task_ipc_namespace(), owner) : 0;
 }
 
 int kernel_procfs_user_map_open(const struct kernel_vfs_file *file,struct kernel_namespace **owner)
 {
     if (!file || !kernel_procfs_is_mount(file->mount)) return 0;
     const struct kernel_vfs_node *node=file->private_data;
+    if (node && proc_fan_local(node->inode)) {
+        struct kernel_namespace *ns=kernel_credentials_current()->user_namespace;
+        *owner=kernel_namespace_get(ns ? ns : kernel_userns_initial());
+        return 0;
+    }
     if (!node || !proc_user_map_kind(proc_inode_kind(node->inode))) return 0;
     return kernel_proc_userns_pin(proc_inode_pid(node->inode),proc_resource_identity(node->inode),owner);
 }

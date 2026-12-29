@@ -73,11 +73,11 @@ const struct kernel_credentials *kernel_credentials_current(void){return NULL;}
 const struct kernel_credentials *kernel_credentials_get(const struct kernel_credentials *cred){assert(!cred);return NULL;}
 struct kernel_namespace *kernel_task_ipc_namespace(void){return &ipc;}
 int kernel_procfs_ipc_file(const struct kernel_vfs_file *f){(void)f;return 1;}
-int kernel_procfs_shm_limits_open(const struct kernel_vfs_file *f, struct kernel_shm_limits **owner)
+int kernel_procfs_ipc_limits_open(const struct kernel_vfs_file *f, struct kernel_ipc_limits **owner)
 { (void)f; assert(!*owner); return 0; }
 int kernel_procfs_user_map_open(const struct kernel_vfs_file *f, struct kernel_namespace **owner)
 { (void)f; assert(!*owner); return 0; }
-void kernel_ipc_shm_limits_put(struct kernel_shm_limits *limits) { assert(!limits); }
+void kernel_ipc_limits_put(struct kernel_ipc_limits *limits) { assert(!limits); }
 int kernel_procfs_kpageflags_file(const struct kernel_vfs_file *f){(void)f;return 0;}
 int kernel_procfs_pagemap_open(const struct kernel_vfs_file *f, struct kernel_heap *heap,
     struct kernel_mm_pagemap **view)
@@ -85,6 +85,7 @@ int kernel_procfs_pagemap_open(const struct kernel_vfs_file *f, struct kernel_he
 void kernel_mm_pagemap_put(struct kernel_mm_pagemap *view)
 { (void)view; assert(!"pagemap is outside this fixture"); }
 int kernel_vfs_file_generated(const struct kernel_vfs_file *f){(void)f;return 1;}
+int kernel_vfs_file_control_open_credentials(const struct kernel_vfs_file *f){(void)f;return 0;}
 uint64_t kernel_vfs_mount_error_sequence(const struct kernel_vfs_mount *m){(void)m;return 0;}
 uint64_t kernel_vfs_error_sequence(const struct kernel_vfs_file *f){(void)f;return 0;}
 int kernel_vfs_close(struct kernel_vfs_file *f){(void)f;if(close_failure){close_failure=0;return -1;}return 0;}

@@ -11,14 +11,22 @@ enum kernel_memory_class {
 };
 struct kernel_cgroup;
 struct physical_page_allocator;
-enum kernel_memory_event { CG_EVENT_LOW, CG_EVENT_MAX, CG_EVENT_OOM, CG_EVENT_KILL, CG_EVENT_GROUP_KILL, CG_EVENT_COUNT };
+enum kernel_memory_event { CG_EVENT_LOW, CG_EVENT_HIGH, CG_EVENT_MAX, CG_EVENT_OOM, CG_EVENT_KILL, CG_EVENT_GROUP_KILL, CG_EVENT_COUNT };
 struct kernel_cgroup *physical_page_charge_owner(struct physical_page_allocator *,uint64_t);
 uint64_t kernel_page_cache_reclaim_group(struct physical_page_allocator *,struct kernel_cgroup *,uint64_t);
 int kernel_cgroup_memory_contains(struct kernel_cgroup *,struct kernel_cgroup *);
 int kernel_cgroup_has_dirty(struct kernel_cgroup *);
 void kernel_cgroup_memory_event(struct kernel_cgroup *,enum kernel_memory_event);
+void kernel_cgroup_high_readahead(struct kernel_cgroup *);
 struct kernel_memory_sweep { uint64_t id,root,revision; };
-struct kernel_memory_scan { struct kernel_cgroup *root; uint64_t id,target; int fallback; enum kernel_memory_class type; };
+struct kernel_memory_scan {
+    struct kernel_cgroup *root;
+    uint64_t id,target;
+    /* The faulting instruction still needs to use this frame after reclaim. */
+    uint64_t fault_frame;
+    int fallback;
+    enum kernel_memory_class type;
+};
 uint64_t kernel_cgroup_reclaim_budget(struct kernel_cgroup *,struct kernel_memory_sweep *,struct kernel_memory_scan *);
 
 int kernel_cgroup_memory_charge(struct physical_page_allocator *,const uint64_t *,unsigned,unsigned,enum kernel_memory_class);
@@ -40,6 +48,7 @@ extern unsigned kernel_cgroup_active_mask;
 #pragma weak kernel_cgroup_memory_contains
 #pragma weak kernel_cgroup_has_dirty
 #pragma weak kernel_cgroup_memory_event
+#pragma weak kernel_cgroup_high_readahead
 #pragma weak kernel_cgroup_memory_release
 #pragma weak kernel_cgroup_memory_adjust
 #pragma weak kernel_cgroup_get

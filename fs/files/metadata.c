@@ -395,14 +395,29 @@ enum kernel_files_status kernel_files_xattr_owned(struct kernel_files *files,
             if (access!=KERNEL_UACCESS_STATUS_OK || copied!=size) goto State;
         }
     }
-    if (request->by_fd) {
-        if (!description) description=kernel_files_hold_fd(files,request->fd,&pin);
-        if (!description || kernel_open_file_kind(description)==KERNEL_OPEN_FILE_KIND_PATH) {result=-KERNEL_EBADF;goto Done;}
-    } else {
-        enum kernel_files_status status=copy_metadata_path(files,fs,mm,KERNEL_FS_AT_FDCWD,
-            request->path,request->nofollow ? KERNEL_FILES_AT_SYMLINK_NOFOLLOW : 0,&path,&result);
+    bool by_fd=request->by_fd;
+    if (!by_fd) {
+        struct kernel_task_io_buffer buffer __attribute__((cleanup(kernel_files_path_buffer_release)))={0};
+        enum kernel_files_status status=KERNEL_FILES_STATUS_OK;
+        if (request->path || !request->empty_path)
+            status=kernel_files_copy_user_path(mm,request->path,&buffer,&result);
         if (status!=KERNEL_FILES_STATUS_OK) {kernel_files_release_allocation(files,value);return status;}
         if (result) goto Done;
+        const char *pathname=buffer.data ? buffer.data : "";
+        int64_t dirfd=request->relative ? request->fd : KERNEL_FS_AT_FDCWD;
+        /* An empty path with a descriptor names the open file itself,
+         * including unnamed files which have no directory entry. */
+        by_fd=request->empty_path && !*pathname && dirfd>=0;
+        if (!by_fd) {
+            uint32_t flags=(request->nofollow ? KERNEL_FILES_AT_SYMLINK_NOFOLLOW : 0) |
+                (request->empty_path ? KERNEL_FILES_AT_EMPTY_PATH : 0);
+            result=metadata_path(files,fs,dirfd,pathname,flags,&path);
+            if (result) goto Done;
+        }
+    }
+    if (by_fd) {
+        if (!description) description=kernel_files_hold_fd(files,request->fd,&pin);
+        if (!description || kernel_open_file_kind(description)==KERNEL_OPEN_FILE_KIND_PATH) {result=-KERNEL_EBADF;goto Done;}
     }
     if (op==KERNEL_XATTR_GET || op==KERNEL_XATTR_LIST) {
         size=request->size>KERNEL_XATTR_SIZE_MAX ? KERNEL_XATTR_SIZE_MAX : request->size;

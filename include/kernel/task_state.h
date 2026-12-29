@@ -111,6 +111,7 @@ struct kernel_signal_table {
 enum kernel_user_return_work {
     KERNEL_USER_RETURN_CPU0 = 1U,
     KERNEL_USER_RETURN_SIGNAL = 2U,
+    KERNEL_USER_RETURN_MEMORY_HIGH = 4U,
 };
 
 struct kernel_cgroup;
@@ -264,6 +265,7 @@ struct kernel_task {
     uint64_t signal_wait_mask;
     uint64_t signal_saved_mask;
     uint32_t signal_restore_mask;
+    uint32_t memory_high_pages; /* Owned by the executing task until lock-free return. */
     uint64_t signal_table_address;
     uint32_t signal_sender[KERNEL_SIGNAL_COUNT];
     int16_t signal_code[KERNEL_SIGNAL_COUNT];
@@ -342,6 +344,7 @@ struct kernel_task {
     struct kernel_fanotify_read *fanotify_read;
     uint64_t scheduled_ticks;
     struct kernel_rseq rseq;
+    struct uring_socket_request *uring_sockets; /* files_access protects submitter borrows. */
 } __attribute__((aligned(16)));
 
 static inline uint64_t kernel_signal_has_user_return_work(const struct kernel_task *task)
@@ -379,7 +382,7 @@ static inline int kernel_task_user_return_work(struct kernel_cpu *cpu, int inclu
     work |= task->user_service |
         __atomic_load_n(&task->user_return_pending, order);
 #else
-    work |= kernel_signal_has_user_return_work(task);
+    work |= kernel_signal_has_user_return_work(task) | task->memory_high_pages;
 #endif
 #if BOAROS_MAX_CPUS == 1
     work |= (uint64_t)__atomic_load_n(&kernel_files_cleanup_pending, order) |

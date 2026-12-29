@@ -481,6 +481,8 @@ enum kernel_mm_status kernel_scheduler_resolve_current_user_fault(
     }
     current->oom_denied=0;
     enum kernel_mm_status result=kernel_mm_resolve_owned_user_fault(&current->mm,current,virtual_address,access);
+    if (__builtin_expect(current->memory_high_pages && result==KERNEL_MM_STATUS_OK,0))
+        kernel_cgroup_high_return(current,virtual_address);
     /* Retry the faulting instruction after another group member has freed
      * pages. No address-space gate or page borrow survives to this point. */
     if (result==KERNEL_MM_STATUS_NO_MEMORY) {
@@ -2477,6 +2479,11 @@ static enum kernel_files_status finish_files_change(struct kernel_task *task)
 {
     struct kernel_files_change *change=task->files_change;
     if (!change) return KERNEL_FILES_STATUS_OK;
+    /* If preparation failed, no descriptor table was moved. Recheck
+     * readiness even if a connection arrived while accept was paused. */
+    if (change->retired.state == KERNEL_FILES_EMPTY &&
+        __atomic_load_n(&task->uring_sockets, __ATOMIC_ACQUIRE))
+        kernel_io_uring_pause_accepts(task, false);
     struct kernel_files *owners[]={&change->candidate,&change->retired};
     for(unsigned i=0;i<2;i++) {
         if(owners[i]->state!=KERNEL_FILES_LIVE && owners[i]->state!=KERNEL_FILES_CLEANUP) continue;
@@ -2498,6 +2505,10 @@ static int prepare_files_change(struct kernel_task *task, const struct kernel_fi
     if(allocated)__builtin_trap();
     change->heap=files->heap;
     task->files_change=change;
+    /* fork_files_range skips reserved slots. Let a multishot accept finish
+     * installing its descriptor before taking the snapshot of this table. */
+    if (__atomic_load_n(&task->uring_sockets, __ATOMIC_ACQUIRE))
+        kernel_io_uring_pause_accepts(task, true);
     enum kernel_files_status status=omit_range ?
         kernel_files_fork_except(&change->candidate,files,first,last) :
         kernel_files_fork(&change->candidate,files);
@@ -2509,6 +2520,8 @@ static int prepare_files_change(struct kernel_task *task, const struct kernel_fi
 static void publish_files_change(struct kernel_task *task)
 {
     struct kernel_files_change *change=task->files_change;
+    if (__atomic_load_n(&task->uring_sockets, __ATOMIC_ACQUIRE))
+        kernel_io_uring_cancel_sockets(task);
     KERNEL_RAW_SCOPE(access,&task->files_access);
     change->retired=task->files;
     task->files=change->candidate;
@@ -3181,6 +3194,8 @@ static void kernel_thread_finish(
     if (current->arch.user_mode) process_core_rendezvous(current);
     if (current->arch.user_mode) ptrace_begin_exit(current,user_wait_status(completion));
     current->rseq = (struct kernel_rseq){0};
+    if (__atomic_load_n(&current->uring_sockets, __ATOMIC_ACQUIRE))
+        kernel_io_uring_cancel_sockets(current);
     process_begin_exit(current, completion);
     uint32_t perf=kernel_bpf_events_active(KERNEL_PERF_TASK|KERNEL_PERF_TRACKED_TASK);
     if (__builtin_expect(perf,0) && current->arch.user_mode) {
@@ -3985,6 +4000,7 @@ int kernel_task_prepare_user_return(void)
     }
     struct kernel_task *task = cpu->current;
     if (task == 0 || task->arch.user_mode != 1U) return 0;
+    if (__builtin_expect(task->memory_high_pages != 0, 0)) kernel_cgroup_high_return(task,0);
     if (kernel_files_has_cleanup(&task->files)) (void)kernel_files_drain_file_cleanup(&task->files);
     if (kernel_mm_has_retired_sources(&task->mm)) kernel_mm_drain_sources(&task->mm);
     if (__atomic_load_n(&kernel_vfs_reap_pending,__ATOMIC_ACQUIRE) || kernel_cgroup_memory_pending())

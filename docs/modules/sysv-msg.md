@@ -27,7 +27,7 @@ flowchart LR
     TypeIdx["自适应类型 AVL 索引 (struct msg_type_block)"]
     WaitQ["发送者/接收者等待链 (send_head / recv_head)"]
 
-    NSTable -- "slots/keys 双 AVL 树 + 32000 槽代次" --> Queue
+    NSTable -- "slots/keys 双 AVL 树 + 32768 槽代次" --> Queue
     Queue --> FIFO
     Queue -- "消息数 >= 64 按需建树" --> TypeIdx
     Queue --> WaitQ
@@ -37,7 +37,9 @@ flowchart LR
 - **默认限额**（定义于 `include/kernel/msg.h`）：
   - `KERNEL_MSGMNI = 32,000`：单命名空间最大队列数；
   - `KERNEL_MSGMAX = 8,192`：单条消息正文最大字节数（不含 8 字节 `mtype`）；
-  - `KERNEL_MSGMNB = 16,384`：新建队列默认字节容量上限（通过 `IPC_SET` 调高超过此值需要 `CAP_SYS_RESOURCE` 能力）。
+  - `KERNEL_MSGMNB = 16,384` 是新队列初始容量的默认字节数。
+
+管理员可在每个进程间通信命名空间的 `/proc/sys/kernel/` 下调整这三个值。`msgmni` 的范围为 0 至 32768，限制并存的队列数。内核在发布新队列前检查计数，用当时的 `msgmnb` 初始化 `msg_qbytes`，调整默认值不会改变已有队列。通过 `IPC_SET` 请求的容量超过当前 `msgmnb` 时，调用者须具有 `CAP_SYS_RESOURCE`。`msgmax` 约束每次发送的正文大小。`IPC_INFO` 和 `MSG_INFO` 均返回调用者所在命名空间的当前限额。
 
 ---
 
@@ -75,7 +77,7 @@ flowchart LR
    - 若无匹配接收者，消息入队尾并递增字节与条数计数。
 3. **锁外零锁拷贝与 `MSG_COPY` 准备**：
    - 普通接收在队列锁内摘下不可变消息并转移所有权给请求，释放队列锁后使用 `kernel_uaccess_write_cursor` 向用户缓冲区依次写入 8 字节 `mtype` 与正文（同一物理页复用 pin，两段分别校验范围；若正文拷贝触发缺页故障则保留已写入的类型并返回 `-EFAULT`，消息已消费）。
-   - `MSG_COPY` 严格遵循 Linux 准备顺序：查询队列前先分配至多 `KERNEL_MSGMAX`（8,192 字节）准备缓冲并探测用户输出区域，再取目标消息的不可变引用并在锁外拷贝；即使拷贝期间并发删除或被其他接收者消费，仍能安全读出一致内容。
+   - `MSG_COPY` 在查询队列前按用户缓冲区长度和当前 `msgmax` 的较小值分配准备缓冲并探测用户输出区域，再取得目标消息的不可变引用并在锁外复制。即使复制期间队列被并发删除或消息被其他接收者取走，持有引用的读取仍能完成。
 
 ---
 

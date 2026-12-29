@@ -47,6 +47,10 @@ enum kernel_syscall_status syscall_handle_uts(
         if (kernel_task_mm_borrow_mutable(caller, &mm) != KERNEL_TASK_STATUS_OK)
             return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
         kernel_uts_snapshot(kernel_task_uts_namespace(),&name);
+#if !defined(BOAROS_ARCH_LOONGARCH) && !defined(BOAROS_ARCH_AARCH64)
+        if ((caller->personality & KERNEL_PERSONALITY_MASK) == KERNEL_PERSONALITY_LINUX32)
+            memcpy(name.machine, "riscv32", sizeof("riscv32"));
+#endif
         if (caller->personality & KERNEL_PERSONALITY_UNAME26)
             project_legacy_release(name.release);
         access = kernel_copy_to_user(mm, request->arguments[0], &name,

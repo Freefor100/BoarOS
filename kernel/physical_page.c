@@ -831,7 +831,7 @@ static int head_valid(const struct physical_page_allocator *a, const struct budd
  * bits; allocator state is sampled independently under its existing lock. */
 enum {
     PAGE_FLAG_DIRTY = 1U << 4, PAGE_FLAG_WRITEBACK = 1U << 8, PAGE_FLAG_BUDDY = 1U << 10,
-    PAGE_STATE_THP = 1U << 15, PAGE_FLAG_COMPOUND_HEAD = 1U << 15,
+    PAGE_STATE_COLD = 1U << 11, PAGE_STATE_THP = 1U << 15, PAGE_FLAG_COMPOUND_HEAD = 1U << 15,
     PAGE_FLAG_COMPOUND_TAIL = 1U << 16, PAGE_FLAG_THP = 1U << 22,
 #if defined(BOAROS_ARCH_AARCH64)
     PAGE_STATE_MTE_PREPARING = 1U << 12, PAGE_STATE_MTE_READY = 1U << 13,
@@ -840,6 +840,25 @@ enum {
     PAGE_STATE_MTE_MASK = 0,
 #endif
 };
+
+int physical_page_mark_cold(struct physical_page_allocator *a,uint64_t address)
+{
+    PAGE_METADATA_SCOPE(work,a);
+    uint32_t index;
+    if(!page_lookup_work(a,address,NULL,&index,&work))__builtin_trap();
+    struct physical_page_metadata *m=&a->metadata[index];
+    if(m->state!=PHYSICAL_PAGE_STATE_ALLOCATED_HEAD || !m->reference_count)__builtin_trap();
+    if(m->order || m->reference_count!=1)return 0;
+    m->cache_state|=PAGE_STATE_COLD;
+    return 1;
+}
+
+int physical_page_is_cold(const struct physical_page_allocator *a,uint64_t address)
+{
+    uint32_t index;
+    if(!page_lookup(a,address,NULL,&index))__builtin_trap();
+    return (__atomic_load_n(&a->metadata[index].cache_state,__ATOMIC_RELAXED)&PAGE_STATE_COLD)!=0;
+}
 
 #if defined(BOAROS_ARCH_AARCH64)
 static void replace_page_state_bits(struct physical_page_metadata *page, uint16_t mask, uint16_t bits)
@@ -958,7 +977,7 @@ unsigned physical_page_flags_snapshot(struct physical_page_allocator *allocator,
         if (!owner_walk(allocator,root,index,&owner,NULL)) __builtin_trap();
         if (owner.state==BUDDY_ALLOCATED) {
             uint16_t flags = __atomic_load_n(&allocator->metadata[owner.first].cache_state, __ATOMIC_RELAXED) &
-                ~(PAGE_STATE_CGROUP | PAGE_CHARGE_MASK | PAGE_STATE_MTE_MASK);
+                ~(PAGE_STATE_CGROUP | PAGE_CHARGE_MASK | PAGE_STATE_MTE_MASK | PAGE_STATE_COLD);
             if (!owner.order && owner.first==index) output[i]=flags;
             else if (flags&PAGE_STATE_THP) output[i]=PAGE_FLAG_THP |
                 (owner.first==index ? PAGE_FLAG_COMPOUND_HEAD : PAGE_FLAG_COMPOUND_TAIL);
@@ -1539,6 +1558,7 @@ int physical_page_compaction_target(struct physical_page_allocator *a,
                 return 0;
             }
             allocate_free_head(a,hole,0,destination,NULL,&work);
+            a->metadata[hole.first].cache_state|=old->cache_state&PAGE_STATE_COLD;
             scan->cursor++;
             /* Transfer the existing charge and owner reference. The two
              * frames coexist only until the MM finishes the translation. */

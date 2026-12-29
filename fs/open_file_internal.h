@@ -16,7 +16,7 @@ struct kernel_block_write_window;
 struct kernel_async_io;
 struct kernel_namespace;
 struct kernel_mm_pagemap;
-struct kernel_shm_limits;
+struct kernel_ipc_limits;
 int kernel_open_file_control_permission(const struct kernel_open_file_description *, int write);
 int kernel_open_file_control(const struct kernel_open_file_description *, int write,
     uint64_t *offset, char *buffer, size_t size, size_t *count);
@@ -87,7 +87,7 @@ struct kernel_open_file_description {
     uint64_t generated_read_offset;
     const struct kernel_credentials *credentials;
     struct kernel_namespace *ipc_proc_namespace; /* /proc/sysvipc discovery owner from open. */
-    struct kernel_shm_limits *proc_shm_limits;
+    struct kernel_ipc_limits *proc_ipc_limits;
     struct kernel_namespace *proc_user_map;
 #if BOAROS_PAGE_CACHE_READAHEAD_PAGES
     uint64_t read_end,readahead_cookie,readahead_end; /* Last field is a page boundary. */
@@ -103,6 +103,14 @@ struct kernel_open_file_description {
     struct kernel_vfs_path *mapping_path; /* Visible name of an internal backing description. */
 };
 enum { KERNEL_READ_RANDOM=1, KERNEL_READ_SEQUENTIAL=2, KERNEL_READ_NOREUSE=4 };
+/* Caller has an OFD reference or a stable installed slot. Creation and
+ * descriptor-only flags are hidden, except the pidfd-specific use of O_EXCL. */
+static inline uint32_t kernel_open_file_owned_flags(const struct kernel_open_file_description *file)
+{
+    const uint32_t open_only = 0100U | 0200U | 0400U | 01000U | 02000000U;
+    return __atomic_load_n(&file->open_flags, __ATOMIC_RELAXED) &
+        ~(file->kind==KERNEL_OPEN_FILE_KIND_PIDFD ? (open_only & ~0200U) : open_only);
+}
 static inline int kernel_open_file_has_epoll_watches(const struct kernel_open_file_description *file)
 { return __atomic_load_n(&file->ep_items, __ATOMIC_ACQUIRE) != 0; }
 static inline int kernel_open_file_read_no_reuse(const struct kernel_open_file_description *file)

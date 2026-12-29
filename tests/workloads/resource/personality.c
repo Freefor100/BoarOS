@@ -20,6 +20,8 @@
 #define QUERY UINT32_MAX
 #define UNAME26_VALUE 0x20000U
 #define NO_RANDOM 0x40000U
+#define PAGE_ZERO 0x100000U
+#define COMPAT_LAYOUT 0x200000U
 #define READ_EXEC 0x400000U
 #define STICKY 0x4000000U
 static long persona(uint64_t value) { return syscall(SYS_personality,value); }
@@ -73,7 +75,7 @@ static void setid_exec(void)
     int in=open("/proc/self/exe",O_RDONLY),out=open("/tmp/personality-setid",O_CREAT|O_TRUNC|O_WRONLY,0755);CHECK(in>=0 && out>=0);
     char bytes[8192];ssize_t n;while((n=read(in,bytes,sizeof(bytes)))>0)CHECK(write(out,bytes,(size_t)n)==n);
     CHECK(!n && !close(in) && !close(out) && !chmod("/tmp/personality-setid",04755));
-    unsigned flags=UNAME26_VALUE|NO_RANDOM|READ_EXEC|STICKY;CHECK(persona(flags)>=0);
+    unsigned flags=UNAME26_VALUE|NO_RANDOM|READ_EXEC|STICKY|PAGE_ZERO|COMPAT_LAYOUT;CHECK(persona(flags)>=0);
     int fds[2];CHECK(!pipe(fds));pid_t p=fork();CHECK(p>=0);
     if(!p){CHECK(!close(fds[0]));char fd[24];snprintf(fd,sizeof(fd),"%d",fds[1]);char *av[]={"personality","query",fd,0};execv("/tmp/personality-setid",av);_exit(99);}
     CHECK(!close(fds[1]));long got;CHECK(read(fds[0],&got,sizeof(got))==sizeof(got));CHECK(!close(fds[0]));joined(p);
@@ -84,6 +86,18 @@ int main(int argc,char **argv)
     if(argc==3 && !strcmp(argv[1],"query")){long value=persona(QUERY);CHECK(write(atoi(argv[2]),&value,sizeof(value))==sizeof(value));return 0;}
     if(argc==3 && !strcmp(argv[1],"layout")){CHECK((persona(QUERY)&NO_RANDOM)!=0);get_layout(atoi(argv[2]));return 0;}
     setvbuf(stdout,0,_IONBF,0);long initial=persona(QUERY);CHECK(initial>=0);
+    CHECK(persona(STICKY|PAGE_ZERO|1)==initial && persona(QUERY)==(STICKY|PAGE_ZERO|1));
+#if defined(__aarch64__)
+    errno=0;long changed=persona(8);
+    if (changed<0) CHECK(errno==EINVAL && persona(QUERY)==(STICKY|PAGE_ZERO|1));
+    else CHECK(changed==(STICKY|PAGE_ZERO|1) && persona(QUERY)==8);
+#else
+    CHECK(persona(8)==(STICKY|PAGE_ZERO|1));
+#if defined(__riscv)
+    struct utsname compat;CHECK(!uname(&compat) && !strcmp(compat.machine,"riscv32"));
+#endif
+#endif
+    CHECK(persona(initial)>=0);
     CHECK(persona(UNAME26_VALUE)==initial);CHECK(persona(UINT64_C(0x100000000)|QUERY)==UNAME26_VALUE);
     struct utsname u,v;CHECK(!uname(&u));CHECK(!strncmp(u.release,"2.6.",4));
     pid_t p=fork();CHECK(p>=0);if(!p){CHECK(persona(QUERY)==UNAME26_VALUE);CHECK(persona(0)==UNAME26_VALUE);CHECK(!uname(&v));CHECK(strncmp(v.release,"2.6.",4));_exit(0);}joined(p);

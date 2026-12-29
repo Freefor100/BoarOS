@@ -75,7 +75,9 @@ $$\text{budget} = \max\left(128\ \text{KiB},\ \min\left(\frac{\text{RLIMIT\_STAC
   其中 $B$ 为能力边界集（Bounding），$I$ 为可继承集（Inheritable）。若文件能力启用了有效标志（Effective）但边界集裁剪了部分 $P_{\text{file}}$，则拒绝执行并返回 `-EPERM`。随后按超级用户兼容规则（受 `SECBIT_NOROOT` 约束）、不安全执行限制及环境能力集（Ambient）收口，并清除 `SECBIT_KEEP_CAPS` 位。
 - **不安全执行与特权抑制**：若挂载点带有 `MS_NOSUID`、线程已启用不可提权标记（`no_new_privs`）、文件系统上下文与线程组外进程共享（`CLONE_FS`），或当前正被不具备 `CAP_SYS_PTRACE` 能力的跟踪者调试（`kernel_ptrace_exec_unsafe()`），内核会抑制提权增益。组内共享 `CLONE_FS` 时，事务通过 `kernel_fs_context_exec_begin()` 登记执行锁，阻止准备期间有组外进程新加入共享。
 - **`AT_SECURE` 与 `dumpable` 分离**：两者独立计算。`AT_SECURE` 通过辅助向量通知动态链接器开启安全装载模式（忽略 `LD_PRELOAD` 等敏感环境变量）；`dumpable` 则保存在独立的 `kernel_exec_security` 对象中（共享 MM 的线程与 `vfork` 子进程共用，并在进程退出为僵尸后仍保留至最后查询结束），综合考量旧身份关系、主程序与解释器是否可读以及权限是否提升，决定其他进程能否通过 `ptrace` 或 `/proc` 访问该映像。
-- **关联属性清理**：当 `setuid`/`setgid` 生效时清除 `personality` 中的受限标志（`KERNEL_PERSONALITY_CLEAR_ON_SETID`）；当 `AT_SECURE` 为真时清除父进程死亡信号（`parent_death_signal`）。
+- 当可执行文件的 `setuid` 或 `setgid` 生效时，内核从候选 `personality` 中清除 `ADDR_NO_RANDOMIZE`、`ADDR_COMPAT_LAYOUT`、`READ_IMPLIES_EXEC` 和 `MMAP_PAGE_ZERO`。当 `AT_SECURE` 为真时，内核清除父进程死亡信号 `parent_death_signal`。
+- `kernel_personality_exec()` 按架构调整原生程序的执行域。RISC-V 清除低 8 位并保留其余标志。LoongArch 保留 `PER_LINUX` 与 `PER_LINUX32` 及其标志，其他域连同标志一起归零。AArch64 保留执行域并清除 `READ_IMPLIES_EXEC`。加载失败时原线程的设置保持不变。
+- `ADDR_COMPAT_LAYOUT` 使新地址空间按地址递增顺序查找映射空隙。调用者指定的可用地址提示仍优先。该选择由地址空间保存并由子进程继承，运行中的线程再次调用 `personality` 不改变当前映射的搜索顺序。
 
 ---
 

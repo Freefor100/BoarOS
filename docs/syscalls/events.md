@@ -161,7 +161,7 @@
   ```c
   int fanotify_init(unsigned int flags, unsigned int event_f_flags);
   ```
-- **支持范围与限制**：支持通知类别 `NOTIF(0)`、`CONTENT(4)`、`PRE_CONTENT(8)`，控制位 `CLOEXEC`/`NONBLOCK`/`UNLIMITED_QUEUE`/`UNLIMITED_MARKS` 及报告标识 `REPORT_PIDFD`/`TID`/`FID`/`DIR_FID`/`NAME`/`TARGET_FID`（其余未知/扩展标志 `0x40`/`0x2000`/`0x4000` 返 `-EOPNOTSUPP`）；无 `CAP_SYS_ADMIN` 仅可非特权使用 FID 通知。上限每 UID 128 组 / 8192 标记 / 16384 队列事件。
+- **支持范围与限制**：支持通知类别 `NOTIF(0)`、`CONTENT(4)`、`PRE_CONTENT(8)`，控制位 `CLOEXEC`/`NONBLOCK`/`UNLIMITED_QUEUE`/`UNLIMITED_MARKS` 及报告标识 `REPORT_PIDFD`/`TID`/`FID`/`DIR_FID`/`NAME`/`TARGET_FID`（其余未知/扩展标志 `0x40`/`0x2000`/`0x4000` 返 `-EOPNOTSUPP`）；无 `CAP_SYS_ADMIN` 仅可非特权使用 FID 通知。每个通知组在创建时记下队列上限。添加标记时还要检查创建者在各级用户命名空间的[通知额度](../modules/kernel-files.md#六文件系统事件监控inotify-与-fanotify)。
 
 ## `fanotify_mark`
 
@@ -198,6 +198,18 @@
   long ret = syscall(SYS_io_uring_enter, ring_fd, to_submit, min_complete, IORING_ENTER_GETEVENTS, NULL, 0UL);
   ```
 - **支持范围与限制**：`flags` 支持 **`IORING_ENTER_GETEVENTS(1)`、`EXT_ARG(8)`、`ABS_TIMER(32)`**（`SQ_WAKEUP`/`REGISTERED_RING` 等返 `-EINVAL`）。内核已接入 **51 种操作码**（读写/向量/固定缓冲读写、`FSYNC`/`SYNC_FILE_RANGE`、`POLL_*`、`TIMEOUT*`/`LINK_TIMEOUT`、`ASYNC_CANCEL`、`OPENAT*`/`CLOSE`/`STATX`/`FALLOCATE`/`FTRUNCATE`、`RENAMEAT`/`UNLINKAT`/`MKDIRAT`/`SYMLINKAT`/`LINKAT`/`PIPE`、`SET/GET/F*XATTR`、`EPOLL_CTL`、`FADVISE`/`MADVISE`、`SPLICE`/`TEE`、`PROVIDE/REMOVE_BUFFERS`、全部基础套接字 I/O 与连接管理、`FIXED_FD_INSTALL`、`RECV_ZC` 零拷贝接收及 NVMe `URING_CMD`）；其余操作码返 `-EINVAL`。
+
+**一次提交，多次完成。** 应用用同一个 `user_data` 识别同一请求的各个完成条目。条目带 `IORING_CQE_F_MORE` 时请求仍有效，应用无需重新提交。最后一条不带此标志。完成环没有可用槽位时，内核保留本次结果作为最后一条，等待应用释放槽位后交付。
+
+| 操作 | 提交条件和完成结果 |
+|---|---|
+| `IORING_OP_TIMEOUT` | 在 `timeout_flags` 设置 `IORING_TIMEOUT_MULTISHOT` 并指定相对时间间隔。`off` 表示总到期次数，零表示不限次数。每次到期返回 `-ETIME`，即定时器已到期。与绝对时间标志 `IORING_TIMEOUT_ABS` 同时设置会返回 `-EINVAL`，表示参数无效。 |
+| `IORING_OP_ACCEPT` | 在 `ioprio` 设置 `IORING_ACCEPT_MULTISHOT`。每次成功接纳连接后，内核返回提交线程文件描述符表中的新描述符。`accept_flags` 决定新描述符是否在执行新程序时关闭，以及新套接字是否采用非阻塞模式。多次接纳目前不支持直接把结果安装到固定文件槽。 |
+| `IORING_OP_RECV` | 先用 `IORING_OP_PROVIDE_BUFFERS` 提供缓冲区，在 `ioprio` 设置 `IORING_RECV_MULTISHOT`，在 `flags` 设置 `IOSQE_BUFFER_SELECT`，并用 `buf_group` 指定组号。每次收到正数字节时，完成条目的 `res` 是接收结果，`flags` 带 `IORING_CQE_F_BUFFER`，高 16 位是本次使用的缓冲区编号。缓冲区耗尽时请求以 `-ENOBUFS` 结束，此次未读取的数据仍在套接字中。接收返回零时请求结束，内核归还未使用的缓冲区。此模式不能与 `MSG_WAITALL` 合用。 |
+
+多次接纳同时指定 `IORING_ACCEPT_POLL_FIRST` 和 `IORING_ACCEPT_DONTWAIT`，或多次接收同时指定 `IORING_RECVSEND_POLL_FIRST` 和 `MSG_DONTWAIT` 时，`POLL_FIRST` 要求跳过首次操作，`DONTWAIT` 禁止等待重试。即使套接字已就绪，请求也会立即以 `-EAGAIN` 结束，连接、数据和缓冲区都保持可用。
+
+应用可以用 `IORING_OP_ASYNC_CANCEL` 按 `user_data` 取消等待中的请求，也可以用 `IORING_OP_TIMEOUT_REMOVE` 撤销定时器。取消操作与原请求分别报告结果。仍在等待的原请求以 `-ECANCELED` 表示已取消。如果取消时内核已接纳连接或读到数据，应用仍要处理这次操作的结果。应用应等原请求的最后一条完成记录到达，再释放其仍可能访问的地址和缓冲区。
 
 `IORING_OP_SENDMSG` 和 `IORING_OP_RECVMSG` 从 `struct msghdr` 的 `msg_iovlen` 读取缓冲区个数。提交条目的 `len` 可以为零。对于不带辅助控制消息的 Unix 域数据报，`IOSQE_ASYNC` 把发送交给工作线程，`IOSQE_IO_DRAIN` 要求等待之前的请求完成后再发送。目标路径按提交进程的根目录和当前目录解析。接收队列已满时，完成项返回 `-EAGAIN`，程序可在队列腾出空间后重试。
 

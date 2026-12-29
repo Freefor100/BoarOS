@@ -83,6 +83,7 @@ struct kernel_files_statistics {
 #define KERNEL_FILES_F_OFD_SETLKW UINT64_C(38)
 #define KERNEL_FILES_F_SETLEASE UINT64_C(1024)
 #define KERNEL_FILES_F_GETLEASE UINT64_C(1025)
+#define KERNEL_FILES_F_DUPFD_QUERY UINT64_C(1027)
 #define KERNEL_FILES_F_DUPFD_CLOEXEC UINT64_C(1030)
 #define KERNEL_FILES_FIONREAD UINT32_C(0x541b)
 #define KERNEL_FILES_FIOASYNC UINT32_C(0x5452)
@@ -719,7 +720,7 @@ enum kernel_files_status kernel_files_epoll_pwait2(struct kernel_files *,
 
 struct kernel_files_xattr_request {
     enum kernel_xattr_operation operation;
-    uint8_t by_fd,nofollow;
+    uint8_t by_fd,nofollow,relative,empty_path;
     int64_t fd;
     uint64_t path,name,value,size;
     uint32_t flags;

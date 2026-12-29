@@ -1610,6 +1610,29 @@ int kernel_io_uring_socket_needs_file(unsigned op)
 
 int kernel_io_uring_socket_validate(const struct uring_sqe *sqe)
 {
+    if (sqe->opcode == URING_ACCEPT) {
+        if (sqe->length || sqe->buffer ||
+            (sqe->op_flags & ~(LINUX_SOCK_CLOEXEC | LINUX_SOCK_NONBLOCK)) ||
+            (sqe->ioprio & ~(URING_ACCEPT_MULTISHOT | URING_ACCEPT_DONTWAIT | URING_ACCEPT_POLL_FIRST)))
+            return -KERNEL_EINVAL;
+        if (sqe->file_index) {
+            if ((sqe->op_flags & LINUX_SOCK_CLOEXEC) ||
+                ((sqe->ioprio & URING_ACCEPT_MULTISHOT) && sqe->file_index != UINT32_MAX))
+                return -KERNEL_EINVAL;
+            return -KERNEL_EOPNOTSUPP;
+        }
+        if (!(sqe->ioprio & URING_ACCEPT_MULTISHOT) && (sqe->ioprio & URING_ACCEPT_POLL_FIRST))
+            return -KERNEL_EOPNOTSUPP;
+        return 0;
+    }
+    if (sqe->opcode == URING_RECV && (sqe->ioprio & URING_RECV_MULTISHOT)) {
+        if (sqe->offset || (int32_t)sqe->length < 0 || !(sqe->flags & URING_BUFFER_SELECT) ||
+            (sqe->op_flags & KERNEL_SOCKET_MSG_WAITALL) ||
+            (sqe->ioprio & ~(URING_RECV_MULTISHOT | URING_RECV_POLL_FIRST)))
+            return -KERNEL_EINVAL;
+        return 0;
+    }
+    if (sqe->flags & URING_BUFFER_SELECT) return -KERNEL_EOPNOTSUPP;
     if (sqe->ioprio || (sqe->opcode != URING_SEND && sqe->file_index))
         return -KERNEL_EOPNOTSUPP;
     if (sqe->buffer || (sqe->opcode == URING_SEND && sqe->file_index >> 16))
@@ -1624,9 +1647,6 @@ int kernel_io_uring_socket_validate(const struct uring_sqe *sqe)
         return sqe->address || sqe->offset || sqe->op_flags ? -KERNEL_EINVAL : 0;
     case URING_SOCKET:
         return sqe->address || sqe->op_flags ? -KERNEL_EINVAL : 0;
-    case URING_ACCEPT:
-        return (sqe->length || (sqe->op_flags & ~(LINUX_SOCK_CLOEXEC | LINUX_SOCK_NONBLOCK))) ?
-            -KERNEL_EINVAL : 0;
     default:
         return 0;
     }

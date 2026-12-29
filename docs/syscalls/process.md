@@ -46,7 +46,10 @@
   ```c
   int personality(unsigned long persona);
   ```
-- **支持与不支持范围**：传 `0xffffffff` 只读查询当前人格；设置仅支持 `UNAME26(0x20000)`、`ADDR_NO_RANDOMIZE(0x40000)`、`READ_IMPLIES_EXEC(0x400000)` 与 `STICKY_TIMEOUTS(0x4000000)`（在 set-ID `execve` 时自动清除 `ADDR_NO_RANDOMIZE | READ_IMPLIES_EXEC`）。其它未知标志或旧执行域（`PER_LINUX32` 等）返回 **`-EOPNOTSUPP`**。
+- 内核只读取参数的低 32 位。`0xffffffff` 查询调用线程当前值，其他值在成功时替换当前设置并返回旧值。低 8 位选择执行域，高 24 位保存兼容标志。新线程和子进程继承创建者当时的值，之后各自修改。
+- `PER_SVR4`、`PER_BSD` 等旧执行域及其组合标志可以设置和查询。RISC-V 上的 `PER_LINUX32` 还会使 `uname` 报告 `riscv32`。AArch64 要求所有在线处理器都能在用户态执行 32 位指令，否则设置 `PER_LINUX32` 返回 `-EINVAL` 并保留原值。切换执行域后，三个架构仍使用原生 64 位系统调用和程序加载器。
+- `UNAME26` 使 `uname` 报告兼容版本号。`STICKY_TIMEOUTS` 抑制 `pselect6` 和 `ppoll` 的剩余超时写回。`READ_IMPLIES_EXEC` 在映射允许执行时为读权限附加执行权限。`ADDR_NO_RANDOMIZE` 和 `ADDR_COMPAT_LAYOUT` 在下次成功加载程序时分别关闭地址随机化、将自动映射的搜索方向改为从低地址到高地址。BoarOS 保留 `MMAP_PAGE_ZERO` 的位值，仍禁止映射虚拟地址零所在的页面。
+- 执行文件的设置用户或组身份位生效时，内核清除上述两项地址布局标志、`READ_IMPLIES_EXEC` 和 `MMAP_PAGE_ZERO`。原生程序加载时各架构对执行域的处理见[程序加载](../modules/kernel-exec.md)。
 
 ## `exit`
 
@@ -291,7 +294,7 @@
   ```c
   pid_t getpid(void);
   ```
-- **支持范围**：返回调用线程所属线程组在活动 PID 命名空间内的 TGID。
+- **返回值。** 同一进程的线程共享线程组标识符（Thread Group Identifier，TGID）。`getpid()` 返回当前进程号命名空间中可见的这个编号。调用 `unshare(CLONE_NEWPID)` 后，调用者仍在原命名空间，返回值保持不变。在新命名空间中创建的第一个子进程调用 `getpid()` 则会得到 1。
 
 ## `getppid`
 
@@ -307,7 +310,7 @@
   ```c
   pid_t tid = (pid_t)syscall(SYS_gettid);
   ```
-- **支持范围**：返回调用线程自身在活动 PID 命名空间内的 TID。
+- **返回值。** `gettid()` 返回当前进程号命名空间内调用线程自己的线程标识符（Thread Identifier，TID）。同一进程的不同线程调用 `getpid()` 得到相同结果，调用 `gettid()` 得到各自的编号。
 
 ## `clone`
 

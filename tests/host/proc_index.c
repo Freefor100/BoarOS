@@ -453,9 +453,11 @@ enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_de
     assert(!active->raw_locks && maps_file_refs && (uintptr_t)*file == 3);
     maps_file_refs--; *file = 0; return 0;
 }
-enum kernel_mm_status kernel_mm_proc_maps_snapshot(const struct kernel_mm *mm,
-    struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count)
+enum kernel_mm_status kernel_mm_proc_maps_snapshot_full(const struct kernel_mm *mm,
+    struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count,
+    struct kernel_mm_proc_smap **details)
 {
+    assert(!details);
     assert(!active->raw_locks && maps_mm_refs && mm->record == (void *)(uintptr_t)1);
     maps_calls++;
     assert(!kernel_heap_allocate_zeroed(heap, 1, sizeof(**rows), (void **)rows));
@@ -499,13 +501,13 @@ static void maps_access_cases(void)
         unsigned before = maps_calls;
         kernel_exec_security_set_dumpable(tasks[1].exec_security, 0);
         assert(kernel_proc_maps_snapshot(2, ids[1].generation, &scheduler.identity_heap,
-            &rows, &count) == -KERNEL_EACCES);
+            &rows, &count, NULL) == -KERNEL_EACCES);
         assert(maps_calls == before && !rows && !maps_mm_refs && !maps_file_refs);
         kernel_exec_security_set_dumpable(tasks[1].exec_security, 1);
         assert(!pthread_barrier_init(&maps_barrier, 0, 2));
         pthread_t remote; assert(!pthread_create(&remote, 0, maps_remote_change, 0));
         int result = kernel_proc_maps_snapshot(2, ids[1].generation,
-            &scheduler.identity_heap, &rows, &count);
+            &scheduler.identity_heap, &rows, &count, NULL);
         assert(!pthread_join(remote, 0)); assert(!pthread_barrier_destroy(&maps_barrier));
         if (!maps_change) {
             assert(!result && count == 1 && rows && maps_file_refs == 1);

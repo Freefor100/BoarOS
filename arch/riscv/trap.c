@@ -195,8 +195,7 @@ void riscv_trap_dispatch(struct riscv_trap_frame *frame)
             if (number == LINUX_SYSCALL_GETPID) {
                 if (__builtin_expect(kernel_bpf_event_active(KERNEL_TRACE_SYS_ENTER),0))
                     riscv_trace_getpid_enter(caller,frame);
-                kernel_pid_t pid;
-                if (kernel_task_user_tgid(caller, &pid) != KERNEL_TASK_STATUS_OK) riscv_trap_fatal(frame);
+                kernel_pid_t pid = kernel_syscall_current_pid(caller);
                 riscv_return_scalar_syscall(caller,frame,LINUX_SYSCALL_GETPID,pid);
                 return;
             }

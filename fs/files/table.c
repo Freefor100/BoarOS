@@ -1,4 +1,5 @@
 #include <kernel/bitops.h>
+#include <arch/context.h>
 #include <kernel/scheduler.h>
 #include <kernel/async_io.h>
 #include "private.h"
@@ -1416,7 +1417,7 @@ enum kernel_files_status kernel_files_pipe2(
     if (!kernel_files_is_live(files) || mm == 0 || linux_result == 0) {
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     }
-    if ((flags & ~(KERNEL_FILES_O_CLOEXEC | KERNEL_FILES_O_NONBLOCK)) !=
+    if ((flags & ~(KERNEL_FILES_O_CLOEXEC | KERNEL_FILES_O_NONBLOCK | KERNEL_FILES_O_DIRECT)) !=
         0U) {
         *linux_result = -KERNEL_EINVAL;
         return KERNEL_FILES_STATUS_OK;
@@ -1429,14 +1430,14 @@ enum kernel_files_status kernel_files_pipe2(
     pipe_status = kernel_pipe_create(files->heap, &pipe);
     if (pipe_status != KERNEL_PIPE_STATUS_OK) {
         *linux_result = pipe_status == KERNEL_PIPE_STATUS_NO_MEMORY
-                            ? -KERNEL_ENOMEM
+                            ? -KERNEL_ENFILE
                             : -KERNEL_EIO;
         return KERNEL_FILES_STATUS_OK;
     }
     open_status = kernel_open_file_create_pipe(files->heap,
                                                pipe,
                                                KERNEL_PIPE_ENDPOINT_READ,
-                                               flags,
+                                               flags & KERNEL_FILES_O_NONBLOCK,
                                                &read_description);
     if (open_status != KERNEL_OPEN_FILE_STATUS_OK) {
         status = kernel_files_release_uninstalled_description(files, &read_description);
@@ -1452,7 +1453,7 @@ enum kernel_files_status kernel_files_pipe2(
     open_status = kernel_open_file_create_pipe(files->heap,
                                                pipe,
                                                KERNEL_PIPE_ENDPOINT_WRITE,
-                                               flags,
+                                               flags & (KERNEL_FILES_O_NONBLOCK | KERNEL_FILES_O_DIRECT),
                                                &write_description);
     if (open_status != KERNEL_OPEN_FILE_STATUS_OK) {
         enum kernel_files_status write_cleanup_status;
@@ -1593,10 +1594,32 @@ enum kernel_files_status kernel_files_memfd(struct kernel_files *files,const cha
     return KERNEL_FILES_STATUS_OK;
 }
 
+static inline int64_t read_fd_flags(struct kernel_files *files, int64_t fd, uint64_t command)
+{
+    struct kernel_open_file_description *file=lookup_locked(files,fd);
+    if (!file) return -KERNEL_EBADF;
+    if (command==KERNEL_FILES_F_GETFL) return kernel_open_file_owned_flags(file);
+    return !!(files->record->slots[fd].flags & KERNEL_FILES_FD_CLOEXEC);
+}
+
 enum kernel_files_status kernel_files_fcntl(
     struct kernel_files *files, int64_t fd, uint64_t command, uint64_t argument, int64_t *result)
 {
     if (!kernel_files_is_live(files) || !result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
+    if (command==KERNEL_FILES_F_GETFL || command==KERNEL_FILES_F_GETFD) {
+        /* As in scalar_data_file, only the executing owner can replace a
+         * slot of its unshared table. F_SETFL on another OFD alias remains
+         * visible through the atomic status load. No reference escapes. */
+        struct kernel_task *task=arch_current_thread_get();
+        if (task && files==&task->files && task->arch.user_mode==1U &&
+            __atomic_load_n(&files->record->references,__ATOMIC_ACQUIRE)==1U) {
+            *result=read_fd_flags(files,fd,command);
+        } else {
+            FILE_SLOT_SCOPE(guard,files);
+            *result=read_fd_flags(files,fd,command);
+        }
+        return KERNEL_FILES_STATUS_OK;
+    }
     if (command==KERNEL_FILES_F_DUPFD || command==KERNEL_FILES_F_DUPFD_CLOEXEC) {
         return dup_from(files, fd, (uint32_t)argument, true,
             command==KERNEL_FILES_F_DUPFD_CLOEXEC ? KERNEL_FILES_FD_CLOEXEC : 0, result);
@@ -1646,6 +1669,7 @@ enum kernel_files_status kernel_files_fcntl(
         else if((argument&KERNEL_FILES_O_NOATIME) && !(kernel_open_file_flags(file)&KERNEL_FILES_O_NOATIME) &&
             !kernel_open_file_noatime_allowed(file))*result=-KERNEL_EPERM;
         else if((argument&KERNEL_FILES_O_DIRECT) && file->kind!=KERNEL_OPEN_FILE_KIND_BLOCK &&
+            file->kind!=KERNEL_OPEN_FILE_KIND_PIPE &&
             !kernel_vfs_direct_alignment(&file->file))
             *result=-KERNEL_EINVAL;
         else *result=kernel_open_file_async_flags(file,(int)fd,(uint32_t)argument);
@@ -1667,20 +1691,22 @@ enum kernel_files_status kernel_files_fcntl(
     KERNEL_FILES_SCOPE(guard, files);
     struct kernel_open_file_description *source=lookup_locked(files, fd);
     if (!source) { *result=-KERNEL_EBADF; return KERNEL_FILES_STATUS_OK; }
+    if (command==KERNEL_FILES_F_DUPFD_QUERY) {
+        struct kernel_open_file_description *other=lookup_locked(files,(int32_t)argument);
+        *result=other ? source==other : -KERNEL_EBADF;
+        return KERNEL_FILES_STATUS_OK;
+    }
     struct kernel_file_slot *slot=&files->record->slots[fd];
-    if (source->kind==KERNEL_OPEN_FILE_KIND_PATH && command!=KERNEL_FILES_F_GETFD &&
-        command!=KERNEL_FILES_F_SETFD && command!=KERNEL_FILES_F_GETFL) {
+    if (source->kind==KERNEL_OPEN_FILE_KIND_PATH && command!=KERNEL_FILES_F_SETFD) {
         *result=-KERNEL_EBADF; return KERNEL_FILES_STATUS_OK;
     }
     switch (command) {
-    case KERNEL_FILES_F_GETFD: *result=!!(slot->flags & KERNEL_FILES_FD_CLOEXEC); break;
     case KERNEL_FILES_F_SETFD: {
         uint32_t flags=argument & 1 ? KERNEL_FILES_FD_CLOEXEC : 0;
         if (flags && !slot->flags) files->record->statistics.close_on_exec_fds++;
         if (!flags && slot->flags) files->record->statistics.close_on_exec_fds--;
         slot->flags=flags; *result=0; break;
     }
-    case KERNEL_FILES_F_GETFL: *result=kernel_open_file_flags(source); break;
     default: *result=-KERNEL_EINVAL; break;
     }
     return KERNEL_FILES_STATUS_OK;

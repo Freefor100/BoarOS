@@ -143,12 +143,27 @@ uint64_t kernel_cgroup_reclaim_budget(struct kernel_cgroup *owner,
 static struct kernel_cgroup *reserve_memory_locked(struct kernel_cgroup *owner,
     uint64_t pages,unsigned references,enum kernel_memory_class type)
 {
+    bool high=false;
     for(struct kernel_cgroup *g=owner;g->parent;g=g->parent) {
         uint64_t used=cgroup_resident_pages(g);
         uint64_t limit=__atomic_load_n(&g->memory_limit,__ATOMIC_RELAXED);
         if(used>=limit || pages>limit-used)return g;
+        if(used+pages>g->memory_high)high=true;
     }
     kernel_cgroup_memory_adjust(owner,type,pages);
+    /* The caller may own MM or cache locks. Defer all reclaim until the
+     * fault, system call or asynchronous readahead job has dropped them. */
+    if(__builtin_expect(high,0)) {
+        struct kernel_task *task=kernel_task_current();
+        if(task && (!task->arch.user_mode || kernel_cgroup_memory_contains(owner,task->cgroup))) {
+#if BOAROS_USER_SMP
+            if(task->arch.user_mode && !task->memory_high_pages)
+                __atomic_fetch_or(&task->user_return_pending,KERNEL_USER_RETURN_MEMORY_HIGH,__ATOMIC_RELEASE);
+#endif
+            uint64_t total=task->memory_high_pages+pages;
+            task->memory_high_pages=total>UINT32_MAX?UINT32_MAX:total;
+        }
+    }
     if(__atomic_fetch_add(&owner->refs,references,__ATOMIC_RELAXED)>UINT32_MAX-references)
         __builtin_trap();
     return NULL;
@@ -476,9 +491,10 @@ void kernel_memory_compact(struct physical_page_allocator *allocator)
     }
 }
 
-static uint64_t swap_scan_tasks(struct kernel_cgroup *scope,uint64_t target,int fallback)
+static uint64_t swap_scan_tasks(struct kernel_cgroup *scope,uint64_t target,int fallback,uint64_t fault_frame)
 {
-    struct kernel_memory_scan scan={.root=scope,.target=target,.fallback=fallback,.type=CG_MEM_ANON};
+    struct kernel_memory_scan scan={.root=scope,.target=target,.fallback=fallback,
+        .fault_frame=fault_frame,.type=CG_MEM_ANON};
     if(!kernel_swap_active() || !kernel_scheduler_can_sleep() ||
        kernel_io_context_current()->user_pins)return 0;
     struct kernel_lock_guard *held=kernel_io_context_current()->locks;
@@ -513,15 +529,104 @@ static uint64_t swap_scan_tasks(struct kernel_cgroup *scope,uint64_t target,int 
     return freed;
 }
 
-uint64_t kernel_swap_reclaim(struct kernel_cgroup *scope,uint64_t target)
+static uint64_t swap_reclaim(struct kernel_cgroup *scope,uint64_t target,uint64_t fault_frame)
 {
     if(!scope && kernel_swap_cached_bytes()) {
         uint64_t freed=kernel_swap_cache_reclaim(NULL,target);
         if(freed)return freed;
     }
-    uint64_t freed=swap_scan_tasks(scope,target,0);
+    uint64_t freed=swap_scan_tasks(scope,target,0,fault_frame);
     if(!freed && scope && kernel_swap_cached_bytes())freed=kernel_swap_cache_reclaim(scope,target);
-    return freed?freed:swap_scan_tasks(scope,target,1);
+    return freed?freed:swap_scan_tasks(scope,target,1,fault_frame);
+}
+
+uint64_t kernel_swap_reclaim(struct kernel_cgroup *scope,uint64_t target)
+{
+    return swap_reclaim(scope,target,0);
+}
+
+/* memory.high is allowed to remain exceeded. Each pass rechecks both
+ * usage and the published threshold after writeback or swap may have slept.
+ * No part of this path selects an OOM victim or denies the charge. */
+static void reclaim_high(struct kernel_cgroup *scope,uint64_t fault_frame,bool writer)
+{
+    struct kernel_task *task=kernel_task_current();
+    uint64_t budget=UINT64_MAX;
+    while(budget && !task->terminate_requested) {
+        uint64_t needed;
+        if(writer && kernel_signal_has_pending(task))break;
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            uint64_t used=cgroup_resident_pages(scope);
+            if(!scope->linked || !scope->memory_inode || used<=scope->memory_high)break;
+            needed=used-scope->memory_high;
+            /* Count the reclaim attempts made on behalf of the allocating
+             * task, including subsequent passes that still have work. */
+            if(!writer)kernel_cgroup_memory_event(scope,CG_EVENT_HIGH);
+            if(needed<budget)budget=needed;
+        }
+        uint64_t freed=kernel_page_cache_reclaim_group(scope->heap->page_allocator,scope,budget);
+        if(!freed && kernel_swap_active())freed=swap_reclaim(scope,budget,fault_frame);
+        if(!freed || freed>=budget)break;
+        budget-=freed;
+    }
+}
+
+void kernel_cgroup_enforce_high(struct kernel_cgroup *scope)
+{
+    reclaim_high(scope,0,true);
+}
+
+void kernel_cgroup_high_readahead(struct kernel_cgroup *owner)
+{
+    struct kernel_task *task=kernel_task_current();
+    if(!task->memory_high_pages)return;
+    task->memory_high_pages=0;
+    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
+        reclaim_high(g,0,false);
+}
+
+/* Linux's quadratic delay, in milliseconds. The 64-page charge unit
+ * cancels the factor 64 in the relative overage formula. Saturate before
+ * multiplying so even a zero threshold or a huge charge cannot wrap. */
+static uint64_t high_delay(struct kernel_cgroup *owner,uint32_t pages)
+{
+    uint64_t ratio=0;
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent) {
+        uint64_t used=cgroup_resident_pages(g),high=g->memory_high?:1;
+        if(!g->linked || !g->memory_inode || used<=high)continue;
+        uint64_t over=((used-high)<<10)/high;
+        if(over>ratio)ratio=over;
+    }
+    if(ratio>=2048)return 2000;
+    uint64_t scaled=ratio*ratio*pages;
+    return scaled>=(2U<<20)?2000:(scaled*1000)>>20;
+}
+
+void kernel_cgroup_high_return(struct kernel_task *task,uint64_t fault)
+{
+    uint32_t pages=task->memory_high_pages;
+    task->memory_high_pages=0;
+#if BOAROS_USER_SMP
+    __atomic_fetch_and(&task->user_return_pending,~KERNEL_USER_RETURN_MEMORY_HIGH,__ATOMIC_ACQ_REL);
+#endif
+    if(task->terminate_requested)return;
+    struct kernel_cgroup *owner=kernel_cgroup_memory_owner();
+    if(!owner)return;
+    uint64_t frame=0;
+    struct kernel_mm_mapping mapping;
+    if(fault && kernel_swap_active() && !kernel_mm_lookup(&task->mm,fault,&mapping))
+        frame=mapping.physical_address&~BOAROS_PAGE_MASK;
+    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
+        reclaim_high(g,frame,false);
+    uint64_t delay=high_delay(owner,pages);
+    kernel_cgroup_put(owner);
+    if(delay<=10 || task->terminate_requested)return;
+    uint64_t deadline;
+    enum kernel_wait_wake_reason reason;
+    if(!kernel_time_deadline_from_monotonic(kernel_time_monotonic_ns()+delay*1000000,&deadline) &&
+       kernel_scheduler_block_current(NULL,deadline,KERNEL_WAIT_KILLABLE,&reason))__builtin_trap();
 }
 
 /* Wait for MM release, not waitpid(): a parent may be the allocating task

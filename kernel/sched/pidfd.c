@@ -253,6 +253,40 @@ int kernel_pidfd_wait_target(struct kernel_files *files,int32_t fd,struct kernel
     *nonblock=!!(kernel_open_file_flags(file)&PIDFD_NONBLOCK);
     return 0;
 }
+
+/* pidfd_get_task resolves ordinary descriptors via their thread-group
+ * identity. Keep that identity through the MM and FS-credential check,
+ * including for transferred descriptors with no local numeric PID. */
+int kernel_pidfd_mm_acquire(struct kernel_task *caller,int32_t fd,struct kernel_mm *owner)
+{
+    struct kernel_pid *id __attribute__((cleanup(kernel_task_identity_end)))=NULL;
+    if(fd==-10000 || (fd==-10001 && caller==caller->group_leader)) {
+        if(kernel_mm_acquire(owner,&caller->mm))__builtin_trap();
+        return 0;
+    }
+    if(fd==-10001) {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        id=process_identity(caller,KERNEL_PID_TGID);
+        kernel_pid_get(id);
+    } else {
+        int unused;
+        int error=kernel_pidfd_wait_target(&caller->files,fd,&id,&unused);
+        if(error)return error;
+    }
+    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+    struct kernel_pid_member *member=id->members[KERNEL_PID_TGID];
+    if(!member)return -KERNEL_ESRCH;
+    struct kernel_task *target=member->task;
+    if(!target->accounted || target->retirement || target->proc_exiting ||
+       target->mm.state!=KERNEL_MM_LIVE)return -KERNEL_ESRCH;
+    if(target->mm.record!=caller->mm.record &&
+       !kernel_credentials_may_access_locked(caller,target,1) &&
+       !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_PERFMON) &&
+       !kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_ADMIN))
+        return -KERNEL_EACCES;
+    if(kernel_mm_acquire(owner,&target->mm))__builtin_trap();
+    return 0;
+}
 struct kernel_pid *kernel_pidfd_identity_ref(const struct kernel_open_file_description *file)
 {
     if (!file || file->kind!=KERNEL_OPEN_FILE_KIND_PIDFD) return NULL;

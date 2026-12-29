@@ -363,7 +363,7 @@ static int swap_join_cow(struct kernel_mm_record *r,uint64_t record_page,uint64_
 
 static __attribute__((noinline)) int swap_evict(struct kernel_mm_record *r,uint64_t record_page,
     const struct kernel_vma *v,uint64_t va,struct kernel_memory_scan *scan,
-    struct kernel_memory_sweep *sweep,uint64_t limit)
+    struct kernel_memory_sweep *sweep,uint64_t limit,bool cold_only)
 {
     struct physical_page_allocator *a=r->space.allocator;
     struct kernel_block_span writes[SWAP_BATCH];
@@ -377,7 +377,9 @@ static __attribute__((noinline)) int swap_evict(struct kernel_mm_record *r,uint6
         uint64_t addr=va+(uint64_t)n*BOAROS_PAGE_SIZE;
         uint32_t refs;
         if(arch_mmu_user_leaf_snapshot(&r->space,addr,&leaf) || leaf.order || leaf.file_backed ||
-           !leaf.permissions || leaf.physical_address==r->anonymous_zero_page || lazy_find(r,addr) ||
+           !leaf.permissions || leaf.physical_address==r->anonymous_zero_page ||
+           (scan && leaf.physical_address==scan->fault_frame) ||
+           (cold_only && !physical_page_is_cold(a,leaf.physical_address)) || lazy_find(r,addr) ||
            physical_page_reference_count(a,leaf.physical_address,&refs) || (!leaf.cow && refs!=1))break;
         if(n && (unsigned)cow!=leaf.cow)break;
         cow=leaf.cow;
@@ -561,17 +563,19 @@ static enum kernel_mm_status swap_restore_range(struct kernel_mm_record *r,uint6
 }
 
 static uint64_t swap_range(struct kernel_mm_record *r,uint64_t record_page,
-    const struct kernel_vma *v,uint64_t start,uint64_t end,struct kernel_memory_scan *scan,uint64_t target)
+    const struct kernel_vma *v,uint64_t start,uint64_t end,struct kernel_memory_scan *scan,
+    uint64_t target,bool cold_only)
 {
     struct kernel_memory_sweep sweep={0};
     uint64_t freed=0,va;
     while(freed<target && !arch_mmu_user_next_owned(&r->space,&start,end,&va)) {
         uint64_t limit=(end-va)>>BOAROS_PAGE_SHIFT;
         if(limit>target-freed)limit=target-freed;
-        int status=swap_evict(r,record_page,v,va,scan,&sweep,limit);
+        int status=swap_evict(r,record_page,v,va,scan,&sweep,limit,cold_only);
         if(status>0) {
             start=va+(uint64_t)status*BOAROS_PAGE_SIZE;
-            if(scan)r->swap_cursor=start;
+            if(cold_only)r->cold_start=start;
+            else if(scan)r->swap_cursor=start;
         }
         if(status<0)break;
         freed+=status;
@@ -608,16 +612,19 @@ static uint64_t scan_private(struct kernel_mm_pagemap *view,struct kernel_memory
     /* Continue past the last victim so that a fault does not immediately
      * evict its predecessor. Wrap at most once per scan. */
     uint64_t cursor=r->swap_cursor,freed=0;
-    for(unsigned pass=0;pass<2 && freed<target;pass++) {
-        uint64_t va=pass?0:cursor,limit=pass?cursor:UINT64_MAX;
+    for(unsigned pass=r->cold_end?0:1;pass<3 && freed<target;pass++) {
+        bool cold=pass==0;
+        uint64_t va=cold?r->cold_start:pass==1?cursor:0;
+        uint64_t limit=cold?r->cold_end:pass==1?UINT64_MAX:cursor;
         struct kernel_vma v;
         while(va<limit && freed<target && (!kernel_vma_set_lookup(r->vmas,va,&v) ||
               !kernel_vma_set_next(r->vmas,va,&v))) {
             if(v.start>=limit)break;
             if(movable_private_vma(&v))freed+=swap_range(r,view->record_page,&v,
-                va>v.start?va:v.start,v.end<limit?v.end:limit,scan,target-freed);
+                va>v.start?va:v.start,v.end<limit?v.end:limit,scan,target-freed,cold);
             va=v.end;
         }
+        if(cold && (freed<target || r->cold_start>=r->cold_end))r->cold_end=0;
     }
     return freed;
 }

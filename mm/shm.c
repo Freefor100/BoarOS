@@ -289,14 +289,14 @@ static int shm_find_existing(struct kernel_shm_segment *seg, uint64_t size,
 static int shm_check_limits(const struct kernel_ipc_namespace *ns,
     const struct kernel_shm_table *table, uint64_t size, uint64_t pages, int32_t flags)
 {
-    if (size < KERNEL_SHMMIN || size > kernel_ipc_shm_limit(ns, KERNEL_SHM_LIMIT_MAX))
+    if (size < KERNEL_SHMMIN || size > kernel_ipc_limit(ns, KERNEL_SHM_LIMIT_MAX))
         return -KERNEL_EINVAL;
     uint64_t used = table ? table->total_pages : 0;
-    uint64_t maximum = kernel_ipc_shm_limit(ns, KERNEL_SHM_LIMIT_ALL);
+    uint64_t maximum = kernel_ipc_limit(ns, KERNEL_SHM_LIMIT_ALL);
     if (size > UINT64_MAX - BOAROS_PAGE_MASK || used > maximum || pages > maximum - used)
         return -KERNEL_ENOSPC;
     if (!(flags & KERNEL_SHM_HUGETLB) && size > INT64_MAX) return -KERNEL_EINVAL;
-    return (table ? table->used_ids : 0) >= kernel_ipc_shm_limit(ns, KERNEL_SHM_LIMIT_MNI) ?
+    return (table ? table->used_ids : 0) >= kernel_ipc_limit(ns, KERNEL_SHM_LIMIT_MNI) ?
         -KERNEL_ENOSPC : 0;
 }
 
@@ -647,9 +647,9 @@ int kernel_shm_ctl_mm(struct kernel_mm *mm, int32_t shmid, int32_t cmd,
         int64_t result = 0;
         if (pure_cmd == KERNEL_IPC_INFO) {
             snapshot.limits = (struct kernel_shminfo64){
-                .shmmax = kernel_ipc_shm_limit(ns, KERNEL_SHM_LIMIT_MAX), .shmmin = KERNEL_SHMMIN,
-                .shmmni = kernel_ipc_shm_limit(ns, KERNEL_SHM_LIMIT_MNI),
-                .shmall = kernel_ipc_shm_limit(ns, KERNEL_SHM_LIMIT_ALL),
+                .shmmax = kernel_ipc_limit(ns, KERNEL_SHM_LIMIT_MAX), .shmmin = KERNEL_SHMMIN,
+                .shmmni = kernel_ipc_limit(ns, KERNEL_SHM_LIMIT_MNI),
+                .shmall = kernel_ipc_limit(ns, KERNEL_SHM_LIMIT_ALL),
             };
             snapshot.limits.shmseg = snapshot.limits.shmmni;
             result = shm_highest_slot(table);

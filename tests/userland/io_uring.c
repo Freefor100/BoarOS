@@ -920,6 +920,215 @@ static void network(void)
     destroy(&r);
 }
 
+static void multishot_cancel(struct ring *r, unsigned operation, unsigned tag)
+{
+    push(r, &(struct io_uring_sqe){.opcode=operation, .fd=-1, .addr=tag, .user_data=tag+1});
+    CHECK(enter(r, 1, 0, 0) == 1);
+    unsigned found = 0;
+    for (int i = 0; i < 2; i++) {
+        struct completion c = pop(r);
+        CHECK(!c.flags);
+        if (c.data == tag && c.result == -ECANCELED) found |= 1;
+        if (c.data == tag + 1 && !c.result) found |= 2;
+    }
+    CHECK(found == 3);
+}
+
+/* Use numeric flag values for sysroots with older Linux headers. */
+enum {
+    timeout_multi = 1U << 6, accept_multi = 1U, recv_multi = 2U,
+    accept_dontwait = 2U, accept_poll_first = 4U, recv_poll_first = 1U,
+    cqe_buffer = 1U, cqe_more = 2U, sq_cq_overflow = 2U,
+};
+
+static void multishot_poll_nowait(void)
+{
+    struct ring r = setup(4);
+    int listener = socket(AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, 0);
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr = {.sun_family=AF_UNIX, .sun_path="\0uring-nowait"};
+    CHECK(listener >= 0 && client >= 0 && !bind(listener, (void *)&addr, sizeof(addr)));
+    CHECK(!listen(listener, 2));
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+    char buf[16] = {0};
+    CHECK(!op(&r, (struct io_uring_sqe){.opcode=IORING_OP_PROVIDE_BUFFERS, .fd=1,
+        .addr=(uintptr_t)buf, .len=sizeof(buf), .buf_group=11, .off=17}));
+    struct io_uring_sqe requests[] = {
+        {.opcode=IORING_OP_ACCEPT, .fd=listener, .user_data=7,
+         .ioprio=accept_multi|accept_poll_first|accept_dontwait},
+        {.opcode=IORING_OP_RECV, .fd=pair[1], .user_data=8, .ioprio=recv_multi|recv_poll_first,
+         .flags=IOSQE_BUFFER_SELECT, .buf_group=11, .msg_flags=MSG_DONTWAIT},
+    };
+    for (int ready = 0; ready < 2; ready++) {
+        if (ready) {
+            CHECK(!connect(client, (void *)&addr, sizeof(addr)));
+            CHECK(write(pair[0], "v", 1) == 1);
+        }
+        for (int i = 0; i < 2; i++) {
+            push(&r, &requests[i]);
+            CHECK(enter(&r, 1, 0, 0) == 1);
+            struct pollfd p = {.fd=r.fd, .events=POLLIN};
+            CHECK(poll(&p, 1, 500) == 1 && (p.revents & POLLIN));
+            expect(&r, requests[i].user_data, -EAGAIN);
+        }
+    }
+    /* Even a ready socket is untouched when poll cannot be armed. */
+    CHECK(!buf[0] && op(&r, (struct io_uring_sqe){.opcode=IORING_OP_REMOVE_BUFFERS,
+        .fd=1, .buf_group=11}) == 1);
+    int accepted = accept(listener, NULL, NULL);
+    CHECK(accepted >= 0 && recv(pair[1], buf, 1, MSG_DONTWAIT) == 1 && buf[0] == 'v');
+    CHECK(!close(accepted) && !close(listener) && !close(client));
+    CHECK(!close(pair[0]) && !close(pair[1]));
+    destroy(&r);
+}
+
+static void multishot_timers(void)
+{
+    struct ring r = setup(4);
+    struct timespec ts = {.tv_nsec=1000000};
+    struct io_uring_sqe t = {.opcode=IORING_OP_TIMEOUT, .fd=-1, .addr=(uintptr_t)&ts,
+        .len=1, .timeout_flags=timeout_multi, .off=3, .user_data=1};
+    push(&r, &t);
+    CHECK(enter(&r, 1, 0, 0) == 1);
+    for (unsigned i = 0; i < 3; i++) {
+        struct completion c = pop(&r);
+        CHECK(c.data == 1 && c.result == -ETIME && c.flags == (i == 2 ? 0U : cqe_more));
+    }
+    t.timeout_flags |= IORING_TIMEOUT_ABS;
+    CHECK(op(&r, t) == -EINVAL);
+    ts.tv_sec = 20;
+    t.timeout_flags = timeout_multi;
+    t.off = 0;
+    t.user_data = 3;
+    push(&r, &t);
+    CHECK(enter(&r, 1, 0, 0) == 1);
+    multishot_cancel(&r, IORING_OP_TIMEOUT_REMOVE, 3);
+    destroy(&r);
+}
+
+static void multishot_accept(void)
+{
+    struct ring r = setup(4);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr = {.sun_family=AF_UNIX, .sun_path="\0uring-multishot"};
+    CHECK(listener >= 0 && !bind(listener, (void *)&addr, sizeof(addr)) && !listen(listener, 3));
+    struct sockaddr_un peer = {0};
+    socklen_t len = sizeof(peer);
+    struct io_uring_sqe s = {.opcode=IORING_OP_ACCEPT, .fd=listener, .user_data=8,
+        .ioprio=accept_multi, .accept_flags=SOCK_CLOEXEC|SOCK_NONBLOCK,
+        .addr=(uintptr_t)&peer, .off=(uintptr_t)&len};
+    push(&r, &s);
+    CHECK(enter(&r, 1, 0, 0) == 1);
+    for (int i = 0; i < 2; i++) {
+        int client = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(client >= 0 && !connect(client, (void *)&addr, sizeof(addr)));
+        struct completion c = pop(&r);
+        CHECK(c.data == 8 && c.result >= 0 && (c.flags & cqe_more));
+        CHECK(fcntl(c.result, F_GETFD) == FD_CLOEXEC && (fcntl(c.result, F_GETFL) & O_NONBLOCK));
+        CHECK(len == sizeof(sa_family_t) && peer.sun_family == AF_UNIX);
+        char x;
+        CHECK(write(client, "b", 1) == 1 && read(c.result, &x, 1) == 1 && x == 'b');
+        CHECK(!close(client) && !close(c.result));
+    }
+    multishot_cancel(&r, IORING_OP_ASYNC_CANCEL, 8);
+    destroy(&r);
+    CHECK(!close(listener));
+}
+
+static void multishot_receive(void)
+{
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+    struct ring r = setup(4);
+    char buffers[2][16] = {{0}};
+    struct io_uring_sqe receive = {.opcode=IORING_OP_RECV, .fd=pair[1], .ioprio=recv_multi, .user_data=11};
+    CHECK(op(&r, receive) == -EINVAL);
+    receive.flags = IOSQE_BUFFER_SELECT;
+    receive.buf_group = 7;
+    receive.msg_flags = MSG_WAITALL;
+    CHECK(op(&r, receive) == -EINVAL);
+    receive.msg_flags = 0;
+    struct io_uring_sqe supply = {.opcode=IORING_OP_PROVIDE_BUFFERS, .fd=2,
+        .addr=(uintptr_t)buffers, .len=16, .buf_group=7, .off=14};
+    struct io_uring_sqe remove = {.opcode=IORING_OP_REMOVE_BUFFERS, .fd=2, .buf_group=7};
+    CHECK(!op(&r, supply));
+    push(&r, &receive);
+    CHECK(enter(&r, 1, 0, 0) == 1);
+    for (unsigned i = 0; i < 2; i++) {
+        char x = 'a' + i;
+        CHECK(write(pair[0], &x, 1) == 1);
+        struct completion c = pop(&r);
+        CHECK(c.data == 11 && c.result == 1 && (c.flags & (cqe_buffer|cqe_more)) ==
+            (cqe_buffer|cqe_more) && (c.flags >> 16) == 14 + i && buffers[i][0] == x);
+    }
+    CHECK(write(pair[0], "w", 1) == 1);
+    expect(&r, 11, -ENOBUFS);
+    char x = 0;
+    CHECK(read(pair[1], &x, 1) == 1 && x == 'w');
+    CHECK(!op(&r, supply));
+    push(&r, &receive);
+    CHECK(enter(&r, 1, 0, 0) == 1);
+    multishot_cancel(&r, IORING_OP_ASYNC_CANCEL, 11);
+    CHECK(op(&r, remove) == 2);
+    CHECK(!close(pair[0]) && !close(pair[1]));
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    CHECK(!op(&r, supply));
+    receive.fd = pair[1];
+    push(&r, &receive);
+    CHECK(enter(&r, 1, 0, 0) == 1);
+    CHECK(!close(pair[0]));
+    expect(&r, 11, 0);
+    CHECK(op(&r, remove) == 2);
+    destroy(&r);
+    CHECK(!close(pair[1]));
+
+    /* DEFER_TASKRUN reserves delivery space until the submitting task enters.
+     * Leave the request armed when closing its final ring mapping. */
+    r = setup_flags(4, (1U << 12) | (1U << 13));
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    supply.len = 4;
+    receive.fd = pair[1];
+    CHECK(!op(&r, supply));
+    push(&r, &receive);
+    CHECK(enter(&r, 1, 0, 0) == 1);
+    CHECK(write(pair[0], "abcd1234", 8) == 8);
+    for (unsigned i = 0; i < 2; i++) {
+        struct completion c = pop(&r);
+        CHECK(c.data == 11 && c.result == 4 && (c.flags & cqe_more) &&
+            (c.flags >> 16) == 14 + i && !memcmp((char *)buffers + i * 4, i ? "1234" : "abcd", 4));
+    }
+    destroy(&r);
+    CHECK(!close(pair[0]) && !close(pair[1]));
+}
+
+static void multishot_overflow(void)
+{
+    struct ring r = setup(1);
+    CHECK(r.params.cq_entries == 2);
+    int s[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, s));
+    char b[4][8] = {{0}};
+    CHECK(!op(&r, (struct io_uring_sqe){.opcode=IORING_OP_PROVIDE_BUFFERS, .fd=4,
+        .addr=(uintptr_t)b, .len=8, .buf_group=9}));
+    for (int i = 0; i < 4; i++) CHECK(write(s[0], "abc", 3) == 3);
+    push(&r, &(struct io_uring_sqe){.opcode=IORING_OP_RECV, .ioprio=recv_multi,
+        .flags=IOSQE_BUFFER_SELECT, .buf_group=9, .fd=s[1], .user_data=13});
+    CHECK(enter(&r, 1, 2, IORING_ENTER_GETEVENTS) == 1);
+    /* Keep both CQ slots occupied until the third result has overflowed. */
+    for (int i = 0; i < 200 && !(__atomic_load_n(r.sq_flags, __ATOMIC_ACQUIRE) & sq_cq_overflow); i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(r.sq_flags, __ATOMIC_ACQUIRE) & sq_cq_overflow);
+    for (unsigned i = 0; i < 3; i++) {
+        struct completion c = pop(&r);
+        CHECK(c.data == 13 && c.result == 3 && (c.flags & cqe_buffer) &&
+            !!(c.flags & cqe_more) == (i < 2) && (c.flags >> 16) == i && !memcmp(b[i], "abc", 3));
+    }
+    CHECK(recv(s[1], b[3], 8, MSG_DONTWAIT) == 3);
+    CHECK(!close(s[0]) && !close(s[1]));
+    destroy(&r);
+}
+
 static void ring_transfer(void)
 {
     struct ring r = setup(4);
@@ -1139,6 +1348,12 @@ int main(void)
     fixed_buffers();
     filesystem();
     network();
+    multishot_timers();
+    multishot_poll_nowait();
+    multishot_accept();
+    multishot_receive();
+    multishot_overflow();
+    puts("IO_URING PASS multishot timers, accept, receive and overflow");
     fixed_slots();
     ring_transfer();
     puts("IO_URING PASS");

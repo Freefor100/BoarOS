@@ -15,6 +15,7 @@ enum {
     CG_PIDS_MAX, CG_PIDS_CURRENT, CG_PIDS_PEAK, CG_PIDS_EVENTS, CG_PIDS_EVENTS_LOCAL,
     CG_CPU_MAX, CG_CPU_WEIGHT, CG_MEMORY_CURRENT, CG_MEMORY_MAX, CG_MEMORY_STAT,
     CG_MEMORY_MIN, CG_MEMORY_LOW, CG_MEMORY_SWAP_MAX, CG_MEMORY_EVENTS, CG_MEMORY_OOM_GROUP, CG_MEMORY_SWAP_CURRENT,
+    CG_MEMORY_HIGH,
 };
 #define CGROUP_CONTROLLERS (CGROUP_PIDS|CGROUP_CPU|CGROUP_MEMORY)
 #define CG_PIDS_UNLIMITED UINT64_C(4194305)
@@ -22,9 +23,10 @@ static const char *names[KERNEL_CGROUP_FILES]={"", "cgroup.procs", "cgroup.threa
     "cgroup.controllers", "cgroup.subtree_control", "cgroup.type", "cgroup.events",
     "pids.max", "pids.current", "pids.peak", "pids.events", "pids.events.local",
     "cpu.max", "cpu.weight", "memory.current", "memory.max", "memory.stat",
-    "memory.min", "memory.low", "memory.swap.max", "memory.events", "memory.oom.group", "memory.swap.current"};
+    "memory.min", "memory.low", "memory.swap.max", "memory.events", "memory.oom.group", "memory.swap.current",
+    "memory.high"};
 static const uint32_t modes[KERNEL_CGROUP_FILES]={0755,0644,0644,0444,0644,0644,0444,
-    0644,0444,0444,0444,0444,0644,0644,0444,0644,0444,0644,0644,0644,0444,0644,0444};
+    0644,0444,0444,0444,0444,0644,0644,0444,0644,0444,0644,0644,0644,0444,0644,0444,0644};
 static struct kernel_cgroup root_group={.refs=1,.id=1,.linked=1};
 struct cgroup_namespace {
     struct kernel_namespace base;
@@ -221,6 +223,7 @@ static void enable_controller(struct kernel_cgroup *g,unsigned bit,
         __atomic_store_n(&g->cpu_weight,100,__ATOMIC_RELAXED);
     } else {
         __atomic_store_n(&g->memory_limit,UINT64_MAX,__ATOMIC_RELAXED);
+        g->memory_high=UINT64_MAX;
         g->memory_min=g->memory_low=0;
         g->oom_group=false;
         g->swap_limit=UINT64_MAX;
@@ -381,7 +384,7 @@ static int open_inode(struct kernel_vfs_mount *m,const char *path,uint64_t id,ui
             n->inode=id;n->backend_data=kernel_cgroup_get(g);n->mode=g->stat[k].mode;n->uid=g->stat[k].uid;n->gid=g->stat[k].gid;
             if(k){
                 if(modes[k]&0222)n->generated_control=KERNEL_VFS_CONTROL_WRITE;
-                if(k==CG_MEMORY_MAX)n->generated_control|=KERNEL_VFS_CONTROL_SYSTEM;
+                if(k==CG_MEMORY_MAX || k==CG_MEMORY_HIGH)n->generated_control|=KERNEL_VFS_CONTROL_SYSTEM;
                 if(k!=CG_PROCS && k!=CG_THREADS)n->generated_control|=KERNEL_VFS_CONTROL_READ;
                 n->max_size=UINT64_MAX;}
             cn->next=g->nodes;g->nodes=cn;
@@ -701,7 +704,8 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
             KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
             if(!node_live(n,g))return -KERNEL_ENODEV;
             g->oom_group=bytes[begin]=='1';
-        }else if(k==CG_MEMORY_MAX || k==CG_MEMORY_MIN || k==CG_MEMORY_LOW || k==CG_MEMORY_SWAP_MAX) {
+        }else if(k==CG_MEMORY_MAX || k==CG_MEMORY_MIN || k==CG_MEMORY_LOW ||
+                 k==CG_MEMORY_HIGH || k==CG_MEMORY_SWAP_MAX) {
             uint64_t max;
             int error=memory_limit_value(bytes+begin,end-begin,&max);
             if(error)return error;
@@ -711,19 +715,22 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
                 ++kernel_memory_revision;
                 if(k==CG_MEMORY_MIN)g->memory_min=max;
                 else if(k==CG_MEMORY_LOW)g->memory_low=max;
+                else if(k==CG_MEMORY_HIGH)g->memory_high=max;
                 else if(k==CG_MEMORY_SWAP_MAX)g->swap_limit=max;
                 else __atomic_store_n(&g->memory_limit,max,__ATOMIC_RELEASE);
             }
-            if(k==CG_MEMORY_MAX && !(open && (open->flags&KERNEL_FILES_O_NONBLOCK)) &&
-               cgroup_resident_pages(g)>max)
-                kernel_cgroup_enforce_max(g);
+            if((k==CG_MEMORY_MAX || k==CG_MEMORY_HIGH) &&
+               !(open && (open->flags&KERNEL_FILES_O_NONBLOCK)) && cgroup_resident_pages(g)>max) {
+                if(k==CG_MEMORY_HIGH)kernel_cgroup_enforce_high(g);
+                else kernel_cgroup_enforce_max(g);
+            }
         }else if(k==CG_TYPE){return end-begin==8&&!memcmp(bytes+begin,"threaded",8)?-KERNEL_EOPNOTSUPP:-KERNEL_EINVAL;}
         else return -KERNEL_EACCES;
         *count=size;*offset+=size;return 0;
     }
     if(k==CG_PROCS || k==CG_THREADS)return -KERNEL_EINVAL;
     const char *text="";
-    uint64_t value=0,period=0,stats[CG_MEM_COUNT];
+    uint64_t value=0,period=0,stats[(unsigned)CG_MEM_COUNT>(unsigned)CG_EVENT_COUNT?CG_MEM_COUNT:CG_EVENT_COUNT];
     char list[24];
     {
         KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
@@ -758,10 +765,12 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
             break;
         case CG_MEMORY_MIN:
         case CG_MEMORY_LOW:
+        case CG_MEMORY_HIGH:
         case CG_MEMORY_SWAP_MAX:
         case CG_MEMORY_MAX:
             value=k==CG_MEMORY_MIN?g->memory_min:k==CG_MEMORY_LOW?g->memory_low:
-                k==CG_MEMORY_SWAP_MAX?g->swap_limit:__atomic_load_n(&g->memory_limit,__ATOMIC_RELAXED);
+                k==CG_MEMORY_HIGH?g->memory_high:k==CG_MEMORY_SWAP_MAX?g->swap_limit:
+                __atomic_load_n(&g->memory_limit,__ATOMIC_RELAXED);
             if(value!=UINT64_MAX)value<<=BOAROS_PAGE_SHIFT;
             break;
         }
@@ -769,7 +778,8 @@ static int control(struct kernel_vfs_node *n,void *context,int write,uint64_t *o
     char number[32],limits[48];
     if(k==CG_MEMORY_STAT || k==CG_MEMORY_EVENTS) {
         static const char *const event_keys[CG_EVENT_COUNT]={
-            [CG_EVENT_LOW]="low ", [CG_EVENT_MAX]="max ", [CG_EVENT_OOM]="oom ", [CG_EVENT_KILL]="oom_kill ",
+            [CG_EVENT_LOW]="low ", [CG_EVENT_HIGH]="high ", [CG_EVENT_MAX]="max ",
+            [CG_EVENT_OOM]="oom ", [CG_EVENT_KILL]="oom_kill ",
             [CG_EVENT_GROUP_KILL]="oom_group_kill ",
         };
         static const char *const keys[CG_MEM_COUNT]={

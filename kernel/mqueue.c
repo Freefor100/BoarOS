@@ -361,7 +361,8 @@ int kernel_mqueue_create_name(struct kernel_mqueue_tree *tree,struct kernel_task
           found=*name_slot;
           if(found){kernel_mqueue_get(found);}
           else if((result=kernel_vfs_dac_permission(tree->root_mode,tree->root_uid,tree->root_gid,3,c))){}
-          else if(!privileged && tree->queues>=256)result=-KERNEL_ENOSPC;
+          else if(!privileged && tree->queues>=kernel_ipc_limit(
+              kernel_ipc_namespace_state(tree->namespace),KERNEL_MQ_LIMIT_QUEUES))result=-KERNEL_ENOSPC;
           else if(!candidate)result=1;
           else {
               if(tree->next_inode==UINT64_MAX)__builtin_trap();

@@ -12,7 +12,7 @@ struct kernel_credentials;
 struct kernel_open_file_description;
 struct kernel_namespace;
 struct cgroup_node;
-#define KERNEL_CGROUP_FILES 23U
+#define KERNEL_CGROUP_FILES 24U
 enum { CGROUP_PIDS=1U, CGROUP_CPU=2U, CGROUP_MEMORY=4U };
 struct kernel_cgroup_control {
     const struct kernel_namespace *ns;
@@ -37,7 +37,7 @@ struct kernel_cgroup {
     uint64_t cpu_vruntime[BOAROS_MAX_CPUS],cpu_child_clock[BOAROS_MAX_CPUS];
     uint32_t cpu_weight;
     uint64_t memory_pages[CG_MEM_COUNT],memory_limit;
-    uint64_t memory_min,memory_low,swap_limit,swap_pages;
+    uint64_t memory_min,memory_low,memory_high,swap_limit,swap_pages;
     uint64_t memory_events[CG_EVENT_COUNT];
     bool oom_group;
     uint64_t protection_epoch,effective_min,effective_low,low_scan,low_floor;
@@ -82,6 +82,8 @@ int kernel_cgroup_mount(struct kernel_heap *,uint64_t,struct kernel_vfs_mount **
 extern unsigned kernel_cgroup_active_mask;
 extern uint64_t kernel_memory_revision;
 void kernel_cgroup_enforce_max(struct kernel_cgroup *);
+void kernel_cgroup_enforce_high(struct kernel_cgroup *);
+void kernel_cgroup_high_return(struct kernel_task *,uint64_t);
 int kernel_cgroup_fault_pressure(struct kernel_task *);
 void kernel_cgroup_oom_done(struct kernel_task *);
 void kernel_cgroup_cpu_changed_locked(void);
@@ -95,6 +97,7 @@ int kernel_cgroup_cpu_compare(const struct kernel_task *,const struct kernel_tas
 void kernel_cgroup_cpu_pick(const struct kernel_task *,unsigned);
 #if !defined(__riscv) && !defined(__loongarch__) && !defined(__aarch64__)
 #pragma weak kernel_cgroup_enforce_max
+#pragma weak kernel_cgroup_enforce_high
 #pragma weak kernel_cgroup_active_mask
 #pragma weak kernel_cgroup_cpu_changed_locked
 #endif

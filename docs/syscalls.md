@@ -13,13 +13,13 @@
 
 ### 三架构覆盖统计
 
-统计范围包括架构陷入入口、公共快速路径和通用分派器。按架构分别统计不同的系统调用编号。比如 `ioctl()` 无论处理多少设备命令，都计作一个入口。三种架构共有 287 个编号，其中包括通过旧编号调用的兼容入口。
+统计范围包括架构陷入入口、公共快速路径和通用分派器。按架构分别统计不同的系统调用编号。比如 `ioctl()` 无论处理多少设备命令，都计作一个入口。三种架构共有 292 个编号，其中包括通过旧编号调用的兼容入口。
 
 | 目标架构 | 已接入 | 部分支持 | BoarOS 旧入口 | 合计 | 公共集合以外的编号 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| RISC-V 64（RV64） | 226 | 64 | 1 | **291** | `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)`、`riscv_flush_icache(259)` |
-| LoongArch 64（LA64） | 224 | 62 | 1 | **287** | 资源限额通过公共入口 `prlimit64(261)` 访问 |
-| AArch64（ARM64） | 228 | 62 | 0 | **290** | `getrlimit(163)`、`setrlimit(164)`、`map_shadow_stack(453)` |
+| RISC-V 64（RV64） | 231 | 64 | 1 | **296** | `getrlimit(163)`、`setrlimit(164)`、`riscv_hwprobe(258)`、`riscv_flush_icache(259)` |
+| LoongArch 64（LA64） | 229 | 62 | 1 | **292** | 资源限额通过公共入口 `prlimit64(261)` 访问 |
+| AArch64（ARM64） | 233 | 62 | 0 | **295** | `getrlimit(163)`、`setrlimit(164)`、`map_shadow_stack(453)` |
 
 `renameat(38)` 在 AArch64 上属于原生入口，在 RISC-V 和 LoongArch 上属于 BoarOS 保留的旧入口。统计时每个架构只计算一次。三种架构的陷入指令分别见[系统调用分派](modules/kernel-syscall.md)。
 
@@ -88,7 +88,7 @@
 | [`getcwd`](syscalls/files.md#getcwd) | 17，已接入 | 17，已接入 | 17，已接入 | 读取当前工作目录绝对路径到 `buf`（含 NUL 字节数，最大 `4096`）；处于 `chroot`/`pivot_root` 外部时前缀为 `(unreachable)`。 |
 | [`dup`](syscalls/files.md#dup) | 23，已接入 | 23，已接入 | 23，已接入 | 为 `oldfd` 分配最小可用空闲描述符，共享同一个打开文件描述，新描述符清除 `FD_CLOEXEC`。 |
 | [`dup3`](syscalls/files.md#dup3) | 24，已接入 | 24，已接入 | 24，已接入 | 将 `oldfd` 原子复制到指定 `newfd`（必要时先关闭原 `newfd`）；`flags` 仅允许 `0` 或 `O_CLOEXEC`，`oldfd == newfd` 返回 `-EINVAL`。 |
-| [`fcntl`](syscalls/files.md#fcntl) | 25，部分支持 | 25，部分支持 | 25，部分支持 | 支持描述符与文件状态控制（`F_DUPFD*`、`F_GET/SETFD`、`F_GET/SETFL`）、记录锁与 OFD 锁（`F_GETLK/SETLK*`、`F_OFD_*`）、异步属主与信号（`F_SETOWN*`、`F_SETSIG`）、文件租约（`F_GET/SETLEASE`）、tmpfs/hugetlbfs 密封（`F_ADD/GET_SEALS`）及管道容量（`F_SETPIPE_SZ/GETPIPE_SZ`）；`O_PATH` 仅允许 `GETFD/SETFD/GETFL/DUPFD*`。 |
+| [`fcntl`](syscalls/files.md#fcntl) | 25，部分支持 | 25，部分支持 | 25，部分支持 | 支持描述符与文件状态控制（`F_DUPFD*`、`F_DUPFD_QUERY`、`F_GET/SETFD`、`F_GET/SETFL`）、记录锁与 OFD 锁（`F_GETLK/SETLK*`、`F_OFD_*`）、异步属主与信号（`F_SETOWN*`、`F_SETSIG`）、文件租约（`F_GET/SETLEASE`）、tmpfs/hugetlbfs 密封（`F_ADD/GET_SEALS`）及管道容量（`F_SETPIPE_SZ/GETPIPE_SZ`）；`O_PATH` 仅允许 `GETFD/SETFD/GETFL/DUPFD*`。 |
 | [`ioctl`](syscalls/files.md#ioctl) | 29，部分支持 | 29，部分支持 | 29，部分支持 | 按对象分派控制命令：覆盖 `FIONBIO`/`FIOASYNC`/`FIONREAD`/`FIOSETOWN`/`FS_IOC_*`、网络接口与默认路由（`SIOC*`）、命名空间查询（`NS_GET_*`）、块设备（`BLK*`）、回环（`LOOP_*`）、TTY/PTY（`TC*`/`TIOC*`）、随机数池（`RND*`）、RTC（`RTC_*`）、`seccomp` 通知与 `perf_event` 控制；不支持命令返回 `-ENOTTY` / `-ENOTSUP`。 |
 | [`flock`](syscalls/files.md#flock) | 32，已接入 | 32，已接入 | 32，已接入 | 对打开文件描述施加或释放协作锁：支持 `LOCK_SH`（共享锁）、`LOCK_EX`（排他锁）、`LOCK_UN`（解锁）与 `LOCK_NB`（非阻塞）；过时 `LOCK_MAND` 作为空操作返回 `0`。 |
 | [`mknodat`](syscalls/files.md#mknodat) | 33，已接入 | 33，已接入 | 33，已接入 | 在 `dirfd` 目录下创建特殊/普通文件节点：支持 `S_IFREG`、`S_IFCHR`、`S_IFBLK`（后两者需 `CAP_MKNOD`）、`S_IFIFO`、`S_IFSOCK`；禁止 `S_IFDIR`（`-EPERM`）。 |
@@ -112,7 +112,7 @@
 | [`fchown`](syscalls/files.md#fchown) | 55，已接入 | 55，已接入 | 55，已接入 | 按 `fd` 修改目标对象的 UID 与 GID。 |
 | [`openat`](syscalls/files.md#openat) | 56，部分支持 | 56，部分支持 | 56，部分支持 | 支持常用读写与创建标志（`O_RDONLY/WRONLY/RDWR`、`O_CREAT`、`O_EXCL`、`O_TRUNC`、`O_APPEND`、`O_NONBLOCK`、`O_SYNC/DSYNC`、`O_DIRECTORY`、`O_NOFOLLOW`、`O_NOATIME`、`O_CLOEXEC`、`O_PATH`）；`O_TMPFILE` 仅限 `tmpfs`/`hugetlbfs`/`ext4`，`O_DIRECT` 仅限块设备及实现直接对齐的 `ext4`/`vfat`。 |
 | [`close`](syscalls/files.md#close) | 57，已接入 | 57，已接入 | 57，已接入 | 释放进程描述符表槽位；最后一个引用退出时刷新并销毁底层打开文件描述。 |
-| [`pipe2`](syscalls/files.md#pipe2) | 59，已接入 | 59，已接入 | 59，已接入 | 创建单向匿名管道并将 `[read_fd, write_fd]` 写入用户数组；`flags` 仅支持 `0`、`O_CLOEXEC`、`O_NONBLOCK` 组合。 |
+| [`pipe2`](syscalls/files.md#pipe2) | 59，已接入 | 59，已接入 | 59，已接入 | 创建匿名管道。`O_DIRECT` 保留写入的包边界，`O_NONBLOCK` 启用非阻塞操作，`O_CLOEXEC` 在执行新程序时关闭两个描述符。 |
 | [`getdents64`](syscalls/files.md#getdents64) | 61，已接入 | 61，已接入 | 61，已接入 | 从目录描述符当前偏移读取若干 8 字节对齐、变长 `struct linux_dirent64` 目录项记录。 |
 | [`lseek`](syscalls/files.md#lseek) | 62，已接入 | 62，已接入 | 62，已接入 | 调整打开文件描述的读写偏移量（快路径入口）；支持 `SEEK_SET(0)`、`SEEK_CUR(1)`、`SEEK_END(2)`、`SEEK_DATA(3)`、`SEEK_HOLE(4)`，不可定位对象返回 `-ESPIPE`。 |
 | [`read`](syscalls/files.md#read) | 63，已接入 | 63，已接入 | 63，已接入 | 从 `fd` 读取至多 `count` 字节到 `buf`（快路径入口）；单次上限受 `KERNEL_FILES_MAX_RW_COUNT`（页对齐 `INT32_MAX`）约束。 |
@@ -152,6 +152,10 @@
 | [`faccessat2`](syscalls/files.md#faccessat2) | 439，已接入 | 439，已接入 | 439，已接入 | 带 `flags` 的访问权限检查；`mode` 支持 `F_OK`/`R_OK`/`W_OK`/`X_OK`，`flags` 支持 `AT_EACCESS`（改用有效 UID/GID）、`AT_SYMLINK_NOFOLLOW`、`AT_EMPTY_PATH`。 |
 | [`cachestat`](syscalls/files.md#cachestat) | 451，部分支持 | 451，部分支持 | 451，部分支持 | 统计支持页缓存报告的普通文件区间内缓存/脏页/回写/逐出页数；`flags` 须为 `0`，需可写描述符或可读权限，不支持对象返回 `-EOPNOTSUPP`。 |
 | [`fchmodat2`](syscalls/files.md#fchmodat2) | 452，已接入 | 452，已接入 | 452，已接入 | 带 `flags` 修改权限位，支持 `AT_SYMLINK_NOFOLLOW` 与 `AT_EMPTY_PATH`；目标为符号链接时按 Linux 规则返回 `-EOPNOTSUPP`。 |
+| [`setxattrat`](syscalls/files.md#setxattrat) | 463，已接入 | 463，已接入 | 463，已接入 | 相对于目录描述符设置扩展属性。`xattr_args.flags` 可要求只新建或只替换。 |
+| [`getxattrat`](syscalls/files.md#getxattrat) | 464，已接入 | 464，已接入 | 464，已接入 | 查询属性长度或将属性值写入指定缓冲区。`xattr_args.flags` 必须为零。 |
+| [`listxattrat`](syscalls/files.md#listxattrat) | 465，已接入 | 465，已接入 | 465，已接入 | 列出调用者可见的属性名，返回包含各个字符串结束符的总字节数。 |
+| [`removexattrat`](syscalls/files.md#removexattrat) | 466，已接入 | 466，已接入 | 466，已接入 | 按目录描述符和路径删除指定扩展属性。支持直接操作已打开的文件。 |
 
 ---
 
@@ -196,7 +200,7 @@
 | [`mincore`](syscalls/memory.md#mincore) | 232，已接入 | 232，已接入 | 232，已接入 | 按页检测从页对齐 `start` 起区间内页框、大页、内存对象、文件缓存及交换缓存的实际驻留状态，每页写入 1 字节 `0/1`（不触发缺页）。 |
 | [`swapon`](syscalls/memory.md#swapon) | 224，部分支持 | 224，部分支持 | 224，部分支持 | 在专用设备、分区或已分配磁盘块的普通文件上启用交换区。 |
 | [`swapoff`](syscalls/memory.md#swapoff) | 225，部分支持 | 225，部分支持 | 225，部分支持 | 将指定交换区仍在使用的页读回内存后，解除对文件或设备的占用。 |
-| [`madvise`](syscalls/memory.md#madvise) | 233，部分支持 | 233，部分支持 | 233，部分支持 | 支持 `MADV_NORMAL/RANDOM/SEQUENTIAL`、`WILLNEED`、`DONTNEED`、`FREE`、`REMOVE`、`DONTFORK/DOFORK`、`WIPEONFORK/KEEPONFORK`、`DONTDUMP/DODUMP`、`HUGEPAGE/NOHUGEPAGE/COLLAPSE` 与 `POPULATE_READ/WRITE`；支持以 `MADV_PAGEOUT` 换出私有匿名页、共享匿名页和 System V 共享内存的基页。`MADV_COLD`/`MERGEABLE`/`DONTNEED_LOCKED` 返回 `-EINVAL`。 |
+| [`madvise`](syscalls/memory.md#madvise) | 233，部分支持 | 233，部分支持 | 233，部分支持 | 支持 `MADV_NORMAL/RANDOM/SEQUENTIAL`、`WILLNEED`、`DONTNEED`、`FREE`、`REMOVE`、`DONTFORK/DOFORK`、`WIPEONFORK/KEEPONFORK`、`DONTDUMP/DODUMP`、`HUGEPAGE/NOHUGEPAGE/COLLAPSE` 与 `POPULATE_READ/WRITE`；支持以 `MADV_PAGEOUT` 换出私有匿名页、共享匿名页和 System V 共享内存的基页。`MADV_COLD` 降低页面保留优先级，`MADV_DONTNEED_LOCKED` 允许在锁定范围丢弃内容。 |
 | [`riscv_hwprobe`](syscalls/memory.md#riscv_hwprobe) | 258，部分支持 | 无编号 | 无编号 | 仅限 RV64；支持键 `0..10`（`MVENDORID/MARCHID/MIMPID`、基础行为 `IMA`、拓展位 `FD/C/V/Zba/Zbb/Zbs/Zicboz`、`ZICBOZ_BLOCK_SIZE`、性能查询、最大用户虚地址与时间基频）及 `RISCV_HWPROBE_WHICH_CPUS`；未知键设 `key = -1`。 |
 | [`riscv_flush_icache`](syscalls/memory.md#riscv_flush_icache) | 259，部分支持 | 无编号 | 无编号 | 仅限 RV64；支持全局同步（`flags = 0`）或当前核心局部刷新（`SYS_RISCV_FLUSH_ICACHE_LOCAL = 1`），每次均刷新整个当前地址空间（忽略局部起止参数）。 |
 | [`process_vm_readv`](syscalls/memory.md#process_vm_readv) | 270，已接入 | 270，已接入 | 270，已接入 | 从目标进程 `pid` 远程向量 `rvec` 跨空间直接读取内存到本地向量 `lvec`，执行 ptrace 等级权限检查，每侧上限 `1024` 段。 |
@@ -204,6 +208,7 @@
 | [`userfaultfd`](syscalls/memory.md#userfaultfd) | 282，部分支持 | 282，部分支持 | 282，部分支持 | 支持 `UFFD_USER_MODE_ONLY`（无之需 `CAP_SYS_PTRACE`）、`O_NONBLOCK`、`O_CLOEXEC`；`ioctl` 支持 `UFFDIO_API`（`features` 须为 `0`）、`REGISTER`（仅 `MISSING` 模式）、`UNREGISTER`、`WAKE`、`COPY` 与 `ZEROPAGE`；不支持 `WP`/`MINOR`/`CONTINUE` 特性。 |
 | [`membarrier`](syscalls/memory.md#membarrier) | 283，部分支持 | 283，部分支持 | 283，部分支持 | 跨核内存屏障；支持 `QUERY`、`GLOBAL`、`GLOBAL_EXPEDITED`/`REGISTER_*`、`PRIVATE_EXPEDITED`/`REGISTER_*`、`PRIVATE_EXPEDITED_RSEQ`/`REGISTER_*`（含 `FLAG_CPU`）与 `GET_REGISTRATIONS`；不支持 `SYNC_CORE` 变体（`-EINVAL`）。 |
 | [`mlock2`](syscalls/memory.md#mlock2) | 284，已接入 | 284，已接入 | 284，已接入 | 锁定指定内存范围；`flags` 支持 `0`（等价 `mlock`）与 `MLOCK_ONFAULT(1)`（仅在后续缺页时再锁定）。 |
+| [`process_madvise`](syscalls/memory.md#process_madvise) | 440，已接入 | 440，已接入 | 440，已接入 | 按向量顺序向进程的地址空间提交内存建议。跨地址空间时同时检查目标读取权限、建议类型和 `CAP_SYS_NICE`，返回已完成的字节数。 |
 | [`rseq`](syscalls/memory.md#rseq) | 293，部分支持 | 293，部分支持 | 293，部分支持 | 为当前线程注册或注销固定 `32` 字节对齐的 `struct rseq` 可重启临界区（提供 `cpu_id`/`cpu_id_start` 更新与 `rseq_cs` 中止校验）；不支持大于 32 字节的可扩展版本。 |
 | [`memfd_secret`](syscalls/memory.md#memfd_secret) | 447，部分支持 | 447，部分支持 | 447，部分支持 | 创建移出内核直接映射区的秘密内存描述符（`flags` 仅支持 `0` 或 `O_CLOEXEC(02000000)`，误传 `FD_CLOEXEC(1)` 返 `-EINVAL`；页面仅允许 `MAP_SHARED` 映射并计入 `RLIMIT_MEMLOCK`）；内核直映隔离未开启时返回 `-ENOSYS`。 |
 | [`futex_waitv`](syscalls/memory.md#futex_waitv) | 449，部分支持 | 449，部分支持 | 449，部分支持 | 同时等待 `1..128` 个 `32` 位字（`FUTEX_32`，支持进程间共享及按需附加 `FUTEX_PRIVATE_FLAG` 的私有等待，支持可选 `CLOCK_REALTIME`/`MONOTONIC` 绝对超时）；不支持 NUMA `WAITV_MPOL` 位（`-EOPNOTSUPP`）。 |
@@ -222,7 +227,7 @@
 | [`ioprio_get`](syscalls/process.md#ioprio_get) | 31，已接入 | 31，已接入 | 31，已接入 | 查询进程、进程组或用户所有任务中编码的最高 I/O 优先级。 |
 | [`vhangup`](syscalls/process.md#vhangup) | 58，已接入 | 58，已接入 | 58，已接入 | 需 `CAP_SYS_TTY_CONFIG`；将控制终端标记挂断并唤醒异步等待者，解绑会话终端绑定并向会话首进程发送 `SIGHUP`/`SIGCONT`。 |
 | [`acct`](syscalls/process.md#acct) | 89，已接入 | 89，已接入 | 89，已接入 | 需 `CAP_SYS_PACCT`；为当前 PID 命名空间启用写向 `filename` 的 `acct_v3`（64 字节）进程退出记账，传 `NULL` 关闭。 |
-| [`personality`](syscalls/process.md#personality) | 92，部分支持 | 92，部分支持 | 92，部分支持 | 传 `0xffffffff` 查询当前人格；设置支持 `UNAME26`、`ADDR_NO_RANDOMIZE`、`READ_IMPLIES_EXEC` 与 `STICKY_TIMEOUTS` 标志位；不支持旧执行域（如 `PER_LINUX32` 等，返回 `-EOPNOTSUPP`）。 |
+| [`personality`](syscalls/process.md#personality) | 92，部分支持 | 92，部分支持 | 92，部分支持 | 传 `0xffffffff` 查询调用线程的执行域和兼容标志。设置成功时返回旧值。各架构的程序加载与地址布局限制见分卷。 |
 | [`exit`](syscalls/process.md#exit) | 93，已接入 | 93，已接入 | 93，已接入 | 立即终止当前线程（其余兄弟线程继续存在），将退出码截断为 `status & 0xff`。 |
 | [`exit_group`](syscalls/process.md#exit_group) | 94，已接入 | 94，已接入 | 94，已接入 | 立即终止当前线程所属整个线程组，保存 `status & 0xff` 并触发父进程回收通知。 |
 | [`waitid`](syscalls/process.md#waitid) | 95，已接入 | 95，已接入 | 95，已接入 | 按 `P_ALL(0)`/`P_PID(1)`/`P_PGID(2)`/`P_PIDFD(3)` 等待状态变化并填充 `siginfo_t` 与可选 `rusage`；支持 `WEXITED`/`WSTOPPED`/`WCONTINUED`/`WNOHANG`/`WNOWAIT`/`__WALL`/`__WCLONE`/`__WNOTHREAD`。 |
@@ -335,11 +340,11 @@
 | [`ppoll`](syscalls/events.md#ppoll) | 73，已接入 | 73，已接入 | 73，已接入 | 多路等待 `struct pollfd` 数组（项数受当前 `RLIMIT_NOFILE` 软限约束），支持可选 8 字节临时信号掩码与剩余时间写回。 |
 | [`signalfd4`](syscalls/events.md#signalfd4) | 74，已接入 | 74，已接入 | 74，已接入 | 创建或更新接收指定信号（`128` 字节 `signalfd_siginfo`）的描述符；支持 `SFD_NONBLOCK`/`SFD_CLOEXEC` 创建（修改已有 `ufd` 仅替换监听信号集）。 |
 | [`perf_event_open`](syscalls/events.md#perf_event_open) | 241，部分支持 | 241，部分支持 | 241，部分支持 | 支持软件时钟/占位/`BPF_OUTPUT` 及 `6` 个内核跟踪点（`sys_enter/exit`、`sched_wakeup/switch`、`block_rq_issue/complete`）；AArch64 已接入硬件 PMUv3（`HARDWARE`/`RAW`）与硬件断点（`BREAKPOINT`）计数及采样，RV64 / LA64 返 `-ENOENT`，`group_fd` 须为 `-1`；支持 `read`/`mmap`/`poll`/`ioctl`。 |
-| [`fanotify_init`](syscalls/events.md#fanotify_init) | 262，部分支持 | 262，部分支持 | 262，部分支持 | 创建通知组；支持 `NOTIF/CONTENT/PRE_CONTENT`、`CLOEXEC/NONBLOCK/UNLIMITED_*`、`REPORT_PIDFD/TID/FID/DIR_FID/NAME/TARGET_FID`；部分新特性标志返回 `-EOPNOTSUPP`。 |
+| [`fanotify_init`](syscalls/events.md#fanotify_init) | 262，部分支持 | 262，部分支持 | 262，部分支持 | 创建通知组，按有效用户和各级用户命名空间计费；支持 `NOTIF/CONTENT/PRE_CONTENT`、`CLOEXEC/NONBLOCK/UNLIMITED_*`、`REPORT_PIDFD/TID/FID/DIR_FID/NAME/TARGET_FID`；部分新特性标志返回 `-EOPNOTSUPP`。 |
 | [`fanotify_mark`](syscalls/events.md#fanotify_mark) | 263，部分支持 | 263，部分支持 | 263，部分支持 | 添加/移除 inode/挂载/文件系统监视掩码（支持读写/权限事件、`FAN_RENAME`、`FAN_FS_ERROR` 等及写回 `FAN_ALLOW/DENY` 响应）；挂载/文件系统监视需 `CAP_SYS_ADMIN`。 |
 | [`io_pgetevents`](syscalls/events.md#io_pgetevents) | 292，已接入 | 292，已接入 | 292，已接入 | 原子替换信号掩码并收取 AIO 完成事件；零事件时受信号打断返回 `-ERESTARTSYS` 并登记重启。 |
 | [`io_uring_setup`](syscalls/events.md#io_uring_setup) | 425，部分支持 | 425，部分支持 | 425，部分支持 | 建立共享 SQ/CQ 环；支持 `CQSIZE`、`CLAMP`、`R_DISABLED`、`SUBMIT_ALL`、`SQE128`、`CQE32`、`SINGLE_ISSUER`、`DEFER_TASKRUN`、`NO_MMAP`、`NO_SQARRAY`；不支持 `SQPOLL`/`IOPOLL`（`-EINVAL`）。 |
-| [`io_uring_enter`](syscalls/events.md#io_uring_enter) | 426，部分支持 | 426，部分支持 | 426，部分支持 | 提交 SQE 并可选等待 CQ 完成；支持 `GETEVENTS`/`EXT_ARG`/`ABS_TIMER` 及 **51 种常用操作码**（读写、文件/套接字、`timeout`、`poll`、`zcrx`、`uring_cmd` 等）；不支持操作码返 `-EINVAL`。 |
+| [`io_uring_enter`](syscalls/events.md#io_uring_enter) | 426，部分支持 | 426，部分支持 | 426，部分支持 | 提交 SQE 并可选等待 CQ 完成；支持 `GETEVENTS`/`EXT_ARG`/`ABS_TIMER` 及 **51 种常用操作码**（读写、文件/套接字、`timeout`、`poll`、`zcrx`、`uring_cmd` 等）。超时、接纳连接和接收数据支持一次提交、多次完成。未知操作码返回 `-EINVAL`。 |
 | [`io_uring_register`](syscalls/events.md#io_uring_register) | 427，部分支持 | 427，部分支持 | 427，部分支持 | 注册与解绑固定缓冲区/文件表/`eventfd`/探针/人格/限制/环激活/`zcrx` 零拷贝接收队列及控制操作；其余注册操作返 `-EINVAL`。 |
 | [`epoll_pwait2`](syscalls/events.md#epoll_pwait2) | 441，已接入 | 441，已接入 | 441，已接入 | 使用纳秒级 `struct __kernel_timespec` 超时精度并支持临时信号掩码切换的 epoll 等待。 |
 
@@ -454,7 +459,6 @@
 | `pkey_alloc` | 289，尚未接入 | 289，尚未接入 | 289，尚未接入 | [Linux pkey_alloc(2)](https://man7.org/linux/man-pages/man2/pkey_alloc.2.html) |
 | `pkey_free` | 290，尚未接入 | 290，尚未接入 | 290，尚未接入 | [Linux pkey_free(2)](https://man7.org/linux/man-pages/man2/pkey_free.2.html) |
 | `kexec_file_load` | 294，尚未接入 | 294，尚未接入 | 294，尚未接入 | [Linux kexec_file_load(2)](https://man7.org/linux/man-pages/man2/kexec_file_load.2.html) |
-| `process_madvise` | 440，尚未接入 | 440，尚未接入 | 440，尚未接入 | [Linux process_madvise(2)](https://man7.org/linux/man-pages/man2/process_madvise.2.html) |
 | `quotactl_fd` | 443，尚未接入 | 443，尚未接入 | 443，尚未接入 | [Linux quotactl_fd(2)](https://man7.org/linux/man-pages/man2/quotactl_fd.2.html) |
 | `landlock_create_ruleset` | 444，尚未接入 | 444，尚未接入 | 444，尚未接入 | [Linux landlock_create_ruleset(2)](https://man7.org/linux/man-pages/man2/landlock_create_ruleset.2.html) |
 | `landlock_add_rule` | 445，尚未接入 | 445，尚未接入 | 445，尚未接入 | [Linux landlock_add_rule(2)](https://man7.org/linux/man-pages/man2/landlock_add_rule.2.html) |
@@ -465,10 +469,6 @@
 | `lsm_set_self_attr` | 460，尚未接入 | 460，尚未接入 | 460，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L403) |
 | `lsm_list_modules` | 461，尚未接入 | 461，尚未接入 | 461，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L404) |
 | `mseal` | 462，尚未接入 | 462，尚未接入 | 462，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L405) |
-| `setxattrat` | 463，尚未接入 | 463，尚未接入 | 463，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L406) |
-| `getxattrat` | 464，尚未接入 | 464，尚未接入 | 464，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L407) |
-| `listxattrat` | 465，尚未接入 | 465，尚未接入 | 465，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L408) |
-| `removexattrat` | 466，尚未接入 | 466，尚未接入 | 466，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L409) |
 | `open_tree_attr` | 467，尚未接入 | 467，尚未接入 | 467，尚未接入 | [Linux open_tree_attr(2)](https://man7.org/linux/man-pages/man2/open_tree_attr.2.html) |
 | `file_getattr` | 468，尚未接入 | 468，尚未接入 | 468，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L411) |
 | `file_setattr` | 469，尚未接入 | 469，尚未接入 | 469，尚未接入 | [Linux 编号和入口](https://github.com/torvalds/linux/blob/f4cdf7ca9a1fdcca413157df19753f388a5a224e/scripts/syscall.tbl#L412) |

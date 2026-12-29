@@ -121,6 +121,7 @@ unsigned kernel_memory_object_try_borrow_adopted(struct kernel_memory_object *,
 /* Add published resident bits to one bounded mincore batch. */
 void kernel_memory_object_mincore(struct kernel_memory_object *, uint64_t first,
     unsigned count, unsigned char *present);
+void kernel_memory_object_cold(struct kernel_memory_object *,uint64_t index,uint64_t physical);
 /* Query published backing without adopting, allocating or pinning a page. */
 int kernel_memory_object_seek_sparse(struct kernel_memory_object *, uint64_t start,
     uint64_t end, int seek_hole, uint64_t *position);
@@ -143,6 +144,7 @@ void kernel_memory_object_wait(struct kernel_memory_object *);
 /* The caller drops MM qualification and keeps an actual object reference. */
 void kernel_memory_object_remove(struct kernel_memory_object *, uint64_t start, uint64_t end);
 uint64_t kernel_memory_object_swapped_pages(const struct kernel_memory_object *);
+uint64_t kernel_memory_object_swapped_range(struct kernel_memory_object *,uint64_t first,uint64_t end);
 void kernel_memory_object_swap_lock(struct kernel_memory_object *,int);
 uint64_t kernel_memory_object_resident_pages(const struct kernel_memory_object *object);
 

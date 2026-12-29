@@ -839,6 +839,35 @@ static int huge_edit_aligned(const struct kernel_vma_set *set,
          right->kind != KERNEL_VMA_KIND_HUGETLB_SHARED);
 }
 
+enum kernel_vma_status kernel_vma_set_find_bottomup_gap(
+    const struct kernel_vma_set *set, uint64_t hint, uint64_t lower,
+    uint64_t upper, uint64_t length, uint64_t alignment, uint64_t *address)
+{
+    if (!set_valid(set) || !length || !address || !alignment ||
+        (alignment & (alignment-1))) return KERNEL_VMA_STATUS_INVALID_ARGUMENT;
+    if (length > upper) return KERNEL_VMA_STATUS_NOT_FOUND;
+    /* A valid user hint takes precedence even below the legacy search base. */
+    uint64_t mask=alignment-1;
+    if (hint && !(hint & mask) && hint <= upper-length) {
+        uint32_t i=first_overlap(set,hint);
+        if (i==set->count || hint+length<=unmapped_start(&set->entries[i])) {
+            *address=hint;
+            return KERNEL_VMA_STATUS_OK;
+        }
+    }
+    uint32_t i=first_overlap(set,lower);
+    while (lower<=upper-length && lower<=UINT64_MAX-mask) {
+        uint64_t start=(lower+mask)&~mask;
+        if (start>upper-length) break;
+        if (i==set->count || start+length<=unmapped_start(&set->entries[i])) {
+            *address=start;
+            return KERNEL_VMA_STATUS_OK;
+        }
+        lower=set->entries[i++].end;
+    }
+    return KERNEL_VMA_STATUS_NOT_FOUND;
+}
+
 enum kernel_vma_status kernel_vma_set_find_topdown_gap(
     const struct kernel_vma_set *set,
     uint64_t hint,

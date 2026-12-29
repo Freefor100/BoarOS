@@ -38,6 +38,8 @@ int kernel_io_uring_mmap_page(struct kernel_open_file_description *, uint64_t of
     int writable, uint64_t *physical);
 int kernel_io_uring_release_file(struct kernel_open_file_description *);
 int kernel_io_uring_abort(struct kernel_task *);
+void kernel_io_uring_cancel_sockets(struct kernel_task *);
+void kernel_io_uring_pause_accepts(struct kernel_task *, bool pause);
 int kernel_io_uring_mm_cleanup_pending(void);
 int kernel_io_uring_mm_cleanup(void);
 void kernel_io_uring_clock_changed(void);

@@ -22,14 +22,20 @@
 | `/proc/kpageflags` | 二进制只读（属主可读） | 按物理页帧号（PFN × 8）查询 `KPF_DIRTY`、`KPF_WRITEBACK`、`KPF_BUDDY` 三项真实标志 |
 | `/proc/sysvipc/{shm,sem,msg}` | 只读快照（`0444`） | 打开时捕获当前 IPC 与 PID 命名空间，按槽位枚举共享内存、信号量与消息队列元数据。共享段的 `rss` 和 `swap` 列分别以字节报告驻留量和换出量，见[共享段统计示例](sysv-shm.md#怎样读懂统计数字) |
 | `/proc/net/route` | 只读快照（`0444`） | 当前网络接口的默认路由与直连子网路由表 |
-| `/proc/sys/kernel/*` | 控制文件（`0644`；`pid_max` 为 `0444`） | `sched_rt_period_us`、`sched_rt_runtime_us`、`sched_rr_timeslice_ms`、`pid_max`、`unprivileged_bpf_disabled`、`hostname`、`domainname` |
+| `/proc/sys/kernel/*` | 控制文件（`0644`） | `sched_rt_period_us`、`sched_rt_runtime_us`、`sched_rr_timeslice_ms`、`unprivileged_bpf_disabled`、`hostname`、`domainname` |
+| `/proc/sys/kernel/{pid_max,threads-max}` | 只读快照（`0444`） | `pid_max` 是进程号的排他上界。每个线程都须占用初始命名空间中的一个非零编号，因此 `threads-max` 取该编号表的容量，即 `pid_max - 1`。当前可创建的线程数还受已用编号、内存和账户额度限制。 |
+| `/proc/sys/kernel/{msgmni,msgmax,msgmnb,sem}` | 控制文件（`0644`） | 前三项设置 System V 消息队列数、单条消息正文字节数和新队列的默认容量。`sem` 从左到右设置每个集合的信号量数、信号量总数、单次操作数、集合数的上限。 |
+| `/proc/sys/fs/mqueue/queues_max` | 控制文件（`0644`） | 当前进程间通信命名空间内存活的可移植操作系统接口（Portable Operating System Interface，POSIX）消息队列数上限。已删除名称但仍有引用的队列继续计数。 |
 | `/proc/sys/kernel/{shmmax,shmall,shmmni}` | 控制文件（`0644`） | 当前进程间通信命名空间的 System V 共享内存单段字节数、总基础页面数与段数上限。打开的文件描述符保留原配置，命名空间销毁后访问返回 `ENOENT`。 |
 | `/proc/sys/kernel/keys/{maxkeys,maxbytes,root_maxkeys,root_maxbytes}` | 控制文件（`0644`） | 按真实用户标识执行的密钥数量和计费字节上限，分别配置普通用户和用户标识为 0 的账户。 |
 | `/proc/key-users` | 只读快照（`0444`） | 按用户标识列出账户引用数、密钥总数与已实例化数、计入额度的密钥数和字节数及各自上限。数据分批从密钥服务的额度账本复制，格式化在锁外完成。 |
 | `/proc/sys/vm/*` | `compact_memory` 和 `drop_caches` 仅允许根用户写入（`0200`），`min_free_kbytes` 只读（`0444`），其余为 `0644` | 向 `compact_memory` 写入 `1` 触发[物理内存规整](physical-pages.md#32-规整碎片腾出连续物理内存)。`nr_hugepages` 调整持久大页池容量，`nr_overcommit_hugepages` 限制[按需临时增加的大页数](hugepages.md#31-持久大页和临时增加的大页)。`drop_caches` 的值 1 回收干净页缓存，2 回收目录项与后端元数据，3 同时回收两类缓存。`vfs_cache_pressure` 默认值为 100，设为 0 停用自动元数据回收。 |
 | `/proc/sys/fs/*` | 控制文件（`aio-nr` `0444`、`aio-max-nr` `0644`） | 异步 I/O 全局在途请求计数与上限控制 |
+| `/proc/sys/fs/{pipe-max-size,pipe-user-pages-soft,pipe-user-pages-hard}` | 控制文件（`0644`） | 首项按字节限制单条管道容量，后两项按基础页限制同一真实用户创建的全部管道容量。软、硬限额设为零时分别停用该项检查。 |
 | `/proc/sys/fs/inotify/` | 三个可读控制文件，管理员可写（`0644`） | [文件通知限额](../syscalls/events.md#inotify_init1)中的 `max_user_instances` 和 `max_user_watches` 限制同一用户新建实例和监视项。`max_queued_events` 指定新实例最多积压多少条事件。 |
-| `/proc/<pid>/*` | 进程目录与子项 | `stat`（前 41 个标准字段）、`status`、`comm`、`maps`、`io`、`pagemap`、`mounts`、`mountinfo`、`cgroup`、`coredump_filter`、对象链接 `exe`/`cwd`/`root`、目录 `fd/`、`fdinfo/`、`ns/`、`task/` |
+| `/proc/sys/fs/fanotify/` | 三个控制文件（`0644`） | `max_user_groups` 和 `max_user_marks` 限制初始用户命名空间内每个有效用户的监视组和标记数。`max_queued_events` 设定以后创建的每个组可以积压的事件数。 |
+| `/proc/sys/user/` | 两个控制文件（`0644`） | `max_fanotify_groups` 和 `max_fanotify_marks` 控制本用户命名空间的额度。写入需要该命名空间内的 `CAP_SYS_RESOURCE` 能力。文件打开时确定所属命名空间，子空间调高自己的上限后，祖先的额度仍然生效。 |
+| `/proc/<pid>/*` | 进程目录与子项 | `stat`（前 41 个标准字段）、`status`、`comm`、`maps`、`smaps`、`io`、`pagemap`、`mounts`、`mountinfo`、`cgroup`、`coredump_filter`、对象链接 `exe`/`cwd`/`root`、目录 `fd/`、`fdinfo/`、`ns/`、`task/` |
 | `/proc/<pid>/task/<tid>/*` | 线程目录与子项 | 除 `task/` 与 `coredump_filter` 外与进程目录一致，所有统计与资源精确绑定目标线程 `TID` |
 | `/proc/sys/abi/*`（AArch64） | 控制文件（`0644`） | `sve_default_vector_length`、`sme_default_vector_length`（控制后续 `execve` 默认 SVE/SME 向量长度）与 `tagged_addr_disabled` |
 | `/proc/boaros_*`（仅诊断构建） | 只读 / 控制文件 | 开启 `BOAROS_COST_DIAGNOSTICS` 时提供 `boaros_cost`、`boaros_cost_control`、`boaros_net_stats`、`boaros_mem_stats`（详见[成本观测模块](kernel-cost.md)） |
@@ -81,7 +87,7 @@ flowchart LR
 
 | 文件类型 | 代表节点 | 读取与寻址（`lseek`）语义 | 写入与并发锁策略 |
 | :--- | :--- | :--- | :--- |
-| **生成式快照文件**（`seq_file` 语义） | `cpuinfo`、`meminfo`、`stat`、`status`、`maps`、`mounts`、`mountinfo`、`io`、`sysvipc/*` | 首次非空顺序读或非零 `lseek` 时生成堆缓冲并归属于当前 OFD；后续连续短读、`readv`/`pread` 直接复用快照；`lseek` 回 0 后释放并在下次读取重新采样；`SEEK_END` 返回 `-EINVAL`；`fstat` 报告 `st_size == 0` | 所有内核元数据在短锁内抓取后立即释放锁，文本格式化、堆分配与用户空间拷贝均在锁外执行，不持锁睡眠 |
+| **生成式快照文件**（`seq_file` 语义） | `cpuinfo`、`meminfo`、`stat`、`status`、`maps`、`smaps`、`mounts`、`mountinfo`、`io`、`sysvipc/*` | 首次非空顺序读或非零 `lseek` 时生成堆缓冲并归属于当前 OFD；后续连续短读、`readv`/`pread` 直接复用快照；`lseek` 回 0 后释放并在下次读取重新采样；`SEEK_END` 返回 `-EINVAL`；`fstat` 报告 `st_size == 0` | 所有内核元数据在短锁内抓取后立即释放锁，文本格式化、堆分配与用户空间拷贝均在锁外执行，不持锁睡眠 |
 | **动态控制文件**（`generated_control`） | `sched_rt_*`、`sched_rr_timeslice_ms`、`hostname`、`domainname`、`nr_hugepages`、`drop_caches`、`vfs_cache_pressure`、`aio-max-nr`、`unprivileged_bpf_disabled`、`comm`、`coredump_filter` | 不缓存 OFD 快照；数值型 sysctl 在偏移 0 实时读出当前值，非零偏移直接 EOF；字符串型（`hostname`/`domainname`）按当前偏移续读；`lseek` 采用 Linux `default_llseek`（`SEEK_END` 以 0 为基准，`SEEK_DATA/HOLE` 返回 `-ENXIO`） | 先在锁外完整拷贝用户数据，再在原子 setter 或短锁内校验并发布；`drop_caches` 校验权限后先释放 proc 重配置锁再遍历各挂载回收；`hostname`/`domainname` 按每次操作实时取调用者 UTS 命名空间且仅 `euid == 0` 可写 |
 
 `cpuinfo` 依据已上线的处理器记录生成快照，枚举范围与读取线程的处理器亲和性无关。RISC-V 的 `hart` 为硬件线程编号，`isa` 列出各在线硬件线程共同支持且内核已探测的指令集架构（Instruction Set Architecture，ISA）扩展，`hart isa` 列出当前记录的扩展。`mmu` 显示 Sv39 分页模式，固件能提供厂商、架构和实现编号时才输出对应字段。LoongArch 输出逻辑编号、硬件编号 `global_id` 和指令集架构 `loongarch64`。
@@ -102,6 +108,11 @@ flowchart LR
 
 - **`stat` 与 `status`**：进程与线程共用统一快照路径。`stat` 输出前 41 个标准字段（含 `utime`/`stime`/`cutime`/`cstime` 100 Hz 节拍计数、`minflt`/`majflt` 缺页计数、真实 `priority`/`rt_priority`/`policy`、主 ELF 代码段边界 `start_code`/`end_code` 与初始栈 `start_stack`、`tty_nr`/`tpgid` 及 `wchan`）；`status` 输出 `Name`、`State`、`Tgid`、`Pid`、`PPid`、`Threads`、`VmSize`、`VmRSS`、`VmSwap`（无 swap 恒为 0）、`SigQ`、五组 64 位信号掩码、四组 `Uid`/`Gid`、`Groups`、五组能力集与 `NoNewPrivs`。
 - **`maps` 内存映射表**：在地址空间门控（MM gate）内一次性捕获所有 VMA 元数据与后备 OFD 引用，随后在门控外渲染路径与文件标识；自动标注 `[heap]`、`[stack]`、`[vdso]` 与已删除文件的 `(deleted)` 后缀，换行转义为 `\012`。
+- **`smaps` 逐映射统计**。进程目录和线程目录都提供此文件。每段以 `maps` 的地址范围、权限和后备来源开头，以 `VmFlags` 结束。只有读取 `smaps` 才需要遍历页表和交换槽。内核在同一次地址空间快照中读取区域属性和页面状态，读取统计不会换入页面。
+  - `Size` 表示虚拟地址范围长度。`KernelPageSize` 和 `MMUPageSize` 分别表示内核和内存管理单元（Memory Management Unit，MMU）在该映射中使用的页大小。原生大页映射报告大页大小，普通映射按基页报告。
+  - 驻留集大小（Resident Set Size，`Rss`）统计该映射中已建立页表项的页面，包含暂时禁止访问的页，排除共享零页和原生大页。`AnonHugePages` 统计匿名透明大页，`LazyFree` 统计仍可按 `MADV_FREE` 建议回收的页面。`Anonymous` 统计私有匿名页和私有文件映射的写时复制页。程序装载段的边界页可能混合文件内容和零填充，无法逐页辨认来源时省略该字段。
+  - `Swap` 按映射统计换出字节数。私有映射按虚拟页所引用的交换槽计数，共享匿名映射和 System V 共享内存按后备对象在该区间内的已换出页计数。两个映射若覆盖同一交换槽，各自的 `Swap` 都包含它，控制组的 `memory.swap.current` 只对该槽计费一次。上述容量字段以 1024 字节为单位，沿用 Linux 的 `kB` 标记。
+  - `VmFlags` 根据当前权限、允许的最大权限和映射属性列出相应标志。例如 `rd` 表示当前可读，`mw` 表示允许改为可写，`lo` 表示已设置锁页属性，`dd` 表示不纳入核心转储。当前不输出依赖精确映射引用计数或页面访问历史的分摊量、共享与私有脏页分类等字段。
 - **`io` 输入输出记账**：进程目录汇总整个线程组（含已退出成员与已回收子进程），线程目录仅报告单线程，涵盖 `rchar`、`wchar`、`syscr`、`syscw`、`read_bytes`、`write_bytes` 与截断撤脏记账 `cancelled_write_bytes`。
 - **`mounts` 与 `mountinfo`**：共享单次挂载拓扑快照，捕获目标进程根目录与挂载命名空间顶点的路径引用后无锁格式化；`mountinfo` 输出挂载 ID、父 ID、设备号、`bind` 根路径、相对挂载点及 `shared`/`master`/`propagate_from`/`unbindable` 真实传播属性，自动裁剪目标 `chroot` 根之外的挂载项。
 - **对象链接（`exe`、`cwd`、`root`、`fd/`、`ns/`）**：
@@ -125,7 +136,7 @@ flowchart LR
 
 ### 跨进程权限校验与特殊规则
 
-- **进程观察权限**：敏感的 `maps`、`io`、`pagemap` 以及 `exe`/`cwd`/`root`/`fd`/`fdinfo`/`ns` 链接复用跨任务访问校验（与 `get_robust_list` 同源）：同线程组直接放行，跨进程按调用者文件系统凭据（`fsuid`/`fsgid`）、目标三组凭据、可转储状态（`dumpable`）与能力集裁决；不可转储进程的非 `0555` 节点动态归属 `root`。获取对象前与获取后双次复核 PID 代次、凭据与执行安全状态，防止把 `exec` 前的权限沿用到新映像。
+- **进程观察权限**：敏感的 `maps`、`smaps`、`io`、`pagemap` 以及 `exe`/`cwd`/`root`/`fd`/`fdinfo`/`ns` 链接复用跨任务访问校验（与 `get_robust_list` 同源）：同线程组直接放行，跨进程按调用者文件系统凭据（`fsuid`/`fsgid`）、目标三组凭据、可转储状态（`dumpable`）与能力集裁决；不可转储进程的非 `0555` 节点动态归属 `root`。获取对象前与获取后双次复核 PID 代次、凭据与执行安全状态，防止把 `exec` 前的权限沿用到新映像。
 - **`/proc/<pid>/comm` 写入规则**：与 `prctl(PR_SET_NAME / PR_GET_NAME)` 共享 16 字节线程名（最多 15 字节 + 终止 NUL），仅允许同线程组写入，每次取前 15 字节（超长部分不访存但计入返回长度），定位写返回 `-ESPIPE`。
 - **`/proc/sysvipc/*` 命名空间捕获**：普通 `open` 固定打开者当时的 IPC 与 PID 命名空间，后续 `unshare`/`setns` 不影响旧 FD 观察范围；`O_PATH` 不建立该引用。
 - **已知边界**：`mounts`/`mountinfo` 当前在快照生成时读取目标实时根目录，尚未像 Linux 那样在 FD 打开时冻结根目录；`pagemap` 的软脏位、独占映射计数与 `ioctl` 扫描尚待实现。

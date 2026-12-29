@@ -2,6 +2,7 @@
 #define BOAROS_KERNEL_PIDFD_H
 #include <stdint.h>
 struct kernel_task;
+struct kernel_mm;
 struct kernel_pid;
 struct kernel_files;
 struct kernel_open_file_description;
@@ -25,6 +26,7 @@ struct kernel_raw_lock *kernel_pidfd_clone_files_lock(struct kernel_pidfd_prepar
 void kernel_pidfd_install_prepared_locked(struct kernel_pidfd_prepared *);
 int64_t kernel_pidfd_open(struct kernel_task *, int32_t, uint32_t);
 int64_t kernel_pidfd_getfd(struct kernel_task *, int32_t, int32_t, uint32_t);
+int kernel_pidfd_mm_acquire(struct kernel_task *, int32_t, struct kernel_mm *);
 int kernel_pidfd_signal_target(struct kernel_task *,int32_t,uint32_t,struct kernel_pid **,unsigned *);
 int64_t kernel_pidfd_send(struct kernel_task *, struct kernel_pid *,unsigned,uint32_t,
                           const struct kernel_signal_wait_info *);

@@ -26,8 +26,8 @@ int kernel_procfs_create(struct kernel_heap *heap, uint64_t flags,
 int kernel_procfs_is_mount(const struct kernel_vfs_mount *mount);
 /* Only these generated files retain the opener's IPC namespace in their OFD. */
 int kernel_procfs_ipc_file(const struct kernel_vfs_file *file);
-struct kernel_shm_limits;
-int kernel_procfs_shm_limits_open(const struct kernel_vfs_file *, struct kernel_shm_limits **);
+struct kernel_ipc_limits;
+int kernel_procfs_ipc_limits_open(const struct kernel_vfs_file *, struct kernel_ipc_limits **);
 int kernel_procfs_user_map_open(const struct kernel_vfs_file *, struct kernel_namespace **);
 int kernel_proc_userns_pin(int32_t, uint64_t, struct kernel_namespace **);
 int kernel_procfs_kpageflags_file(const struct kernel_vfs_file *file);

@@ -1,8 +1,8 @@
 # 虚拟内存与地址同步
 
-本页说明 BoarOS 在虚拟内存区间管理、内存映射与保护、物理锁定与驻留探查、跨进程拷贝、用户态同步原语（`futex` / `futex2` / `rseq` / `membarrier`）、`userfaultfd`、秘密内存、AArch64 受保护控制栈（GCS）以及 RISC-V 专用探测/指令缓存同步接口方面的 **29 个**系统调用。
+本页说明 BoarOS 在虚拟内存区间管理、内存映射与保护、物理锁定与驻留探查、跨进程内存建议与拷贝、用户态同步原语（`futex` / `futex2` / `rseq` / `membarrier`）、`userfaultfd`、秘密内存、AArch64 受保护控制栈（Guarded Control Stack，GCS）以及 RISC-V 专用探测和指令缓存同步接口方面的 **32 个**系统调用。
 
-另见 [内存管理模块](../modules/kernel-mm.md)、[VMA 与缺页](../modules/kernel-vma.md)、[AArch64 扩展手册](../modules/aarch64-extensions.md) 与 [系统调用索引](../syscalls.md)。其中 `riscv_hwprobe(258)` 与 `riscv_flush_icache(259)` 为 **RV64 独有**，`map_shadow_stack(453)` 为 **AArch64 独有**。下文 `-EINVAL` 等负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（例如多数返回 `-1` 并置 `errno`，`mmap` 返回 `MAP_FAILED`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
+另见 [内存管理模块](../modules/kernel-mm.md)、[虚拟内存区域（Virtual Memory Area，VMA）与缺页](../modules/kernel-vma.md)、[AArch64 扩展手册](../modules/aarch64-extensions.md) 与 [系统调用索引](../syscalls.md)。其中 `riscv_hwprobe(258)` 与 `riscv_flush_icache(259)` 为 **RV64 独有**，`map_shadow_stack(453)` 为 **AArch64 独有**。下文 `-EINVAL` 等负错误码均指内核陷入指令在寄存器中的返回值；经由标准 C 库 `syscall(2)` 调用时统一返回 `-1` 并设置 `errno`，具名库函数按各自接口约定返回错误（例如多数返回 `-1` 并置 `errno`，`mmap` 返回 `MAP_FAILED`，见 [调用层说明](../syscalls.md#原始系统调用层与标准-c-库封装层的区别)）。
 
 ---
 
@@ -196,7 +196,39 @@
   ```c
   int madvise(void *addr, size_t length, int advice);
   ```
-- **支持与不支持**：支持 `NORMAL(0)`、`RANDOM(1)`、`SEQUENTIAL(2)`、`WILLNEED(3，文件预读或匿名页换入)`、`DONTNEED(4)`、`FREE(8)`、`REMOVE(9)`、`DONTFORK(10)`、`DOFORK(11)`、`HUGEPAGE(14)`、`NOHUGEPAGE(15)`、`DONTDUMP(16)`、`DODUMP(17)`、`WIPEONFORK(18)`、`KEEPONFORK(19)`、`PAGEOUT(21，私有匿名页、共享匿名页和 System V 共享内存基页)`、`POPULATE_READ(22)`、`POPULATE_WRITE(23)` 与 `COLLAPSE(25)`；**`MERGEABLE(12)`、`UNMERGEABLE(13)`、`COLD(20)`、`DONTNEED_LOCKED(24)`、`HWPOISON(100)` 与 `SOFT_OFFLINE(101)` 返 `-EINVAL`**。含空洞返 `-ENOMEM`。
+
+起始地址须按基页对齐，长度向上取整到基页边界。范围包含未映射的空洞时，内核仍会处理空洞两侧的映射，最后返回 `ENOMEM`。建议编号无效、起始地址未对齐或区间溢出时返回 `EINVAL`。长度为零时仍检查编号和起始地址。
+
+| 建议的用途 | 支持的 `MADV_` 常量及编号 |
+| --- | --- |
+| 访问模式与预读 | `NORMAL(0)`、`RANDOM(1)`、`SEQUENTIAL(2)`、`WILLNEED(3)` |
+| 撤销驻留页或打洞 | `DONTNEED(4)`、`FREE(8)`、`REMOVE(9)`、`DONTNEED_LOCKED(24)` |
+| 子进程继承和核心转储 | `DONTFORK(10)`、`DOFORK(11)`、`DONTDUMP(16)`、`DODUMP(17)`、`WIPEONFORK(18)`、`KEEPONFORK(19)` |
+| 透明大页 | `HUGEPAGE(14)`、`NOHUGEPAGE(15)`、`COLLAPSE(25)` |
+| 优先回收和换出 | `COLD(20)`、`PAGEOUT(21)` |
+| 预先建立页表项 | `POPULATE_READ(22)`、`POPULATE_WRITE(23)` |
+
+`MADV_COLD` 告知内核应用近期不打算使用这些页面。内核保留映射和数据，调整[后续回收顺序](../modules/kernel-mm.md#冷页和主动换出)。`MADV_PAGEOUT` 则在启用交换区后尝试直接换出私有匿名页、共享匿名页和 System V 共享内存的基页。两条建议遇到锁定区域或原生大页都返回 `EINVAL`。应用可通过 `mincore()` 检查建议范围内各页是否仍然驻留。
+
+`MADV_DONTNEED_LOCKED` 允许应用在已锁定的区域上执行 `MADV_DONTNEED`，保留区域的锁定属性和锁页额度。丢弃私有匿名页后，再次访问会得到零页。共享映射保留后备对象的数据。原生大页要求起点按大页对齐，只处理范围内的完整大页。
+
+`MADV_MERGEABLE(12)`、`MADV_UNMERGEABLE(13)`、`MADV_HWPOISON(100)` 和 `MADV_SOFT_OFFLINE(101)` 暂不支持，返回 `EINVAL`。
+
+## `process_madvise`
+
+RISC-V、LoongArch 和 AArch64 均使用系统调用号 `440`。[系统调用入口](../../kernel/syscall/process_vm.c)导入调用者提供的地址向量，按顺序向同一个目标地址空间提交内存建议。
+
+```c
+ssize_t process_madvise(int pidfd, const struct iovec *vec, size_t vlen,
+                        int advice, unsigned int flags);
+```
+
+进程文件描述符（Process File Descriptor，pidfd）由 [`pidfd_open`](process.md#pidfd_open) 等接口取得。`PIDFD_SELF_THREAD`（−10000）指定调用线程，`PIDFD_SELF_THREAD_GROUP`（−10001）指定其线程组。`flags` 必须为零，向量元素数 `vlen` 最多为 1024。无效描述符返回 `EBADF`，目标已退出或没有可用地址空间时返回 `ESRCH`。
+
+- 目标与调用者共享地址空间时，支持上表中的全部建议。
+- 目标地址空间不同时，内核先按调用者的文件系统凭据检查读取权限。拥有 `CAP_PERFMON` 或 `CAP_SYS_ADMIN` 能力也可通过此检查。读取权限不足返回 `EACCES`。只允许 `MADV_COLD`、`MADV_PAGEOUT`、`MADV_WILLNEED` 和 `MADV_COLLAPSE`，其他建议返回 `EINVAL`。调用者还须在初始用户命名空间具有 `CAP_SYS_NICE` 能力，否则返回 `EPERM`。
+
+内核先校验整个向量的长度和用户地址范围，再按各元素处理目标映射。向量不可读或地址超出用户空间范围时返回 `EFAULT`。返回值累计完整处理的元素字节数，按导入后的长度计算，不计入页面对齐产生的额外字节。若第一段长度为 3 字节且成功，第二段起点未对齐，调用返回 3。尚未完成任何字节时直接返回错误。空向量仍须通过目标身份、建议和权限检查。
 
 ## `riscv_hwprobe`
 

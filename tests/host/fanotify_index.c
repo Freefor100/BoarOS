@@ -12,6 +12,10 @@ static _Thread_local struct kernel_cpu cpu = {.initialized = KERNEL_CPU_INITIALI
 static _Thread_local struct kernel_io_context io_context;
 static struct kernel_heap heap;
 static struct kernel_uid_account account;
+static struct kernel_fan_limits limits = {128,8192};
+struct kernel_fan_limits *kernel_userns_fan_limits(struct kernel_namespace *ns)
+{ assert(!ns);return &limits; }
+void kernel_namespace_put(struct kernel_namespace *ns) { (void)ns;abort(); }
 static struct kernel_pid sender_a, sender_b;
 static unsigned allocations, wakes;
 static bool fail_heap_allocation;
@@ -253,6 +257,7 @@ static struct fan_group *group_create(void)
     kernel_heap_allocate_nosleep(&heap, sizeof(*group), (void **)&group);
     group->heap = &heap;
     group->account = &account;
+    group->queue_limit = FAN_MAX_EVENTS;
     group->references = 1;
     group->serial = ++last_group;
     group->fid = true;

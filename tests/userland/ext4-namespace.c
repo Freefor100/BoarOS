@@ -192,12 +192,47 @@ static void file_handle(void)
     CHECK(!close(fan));
 }
 
+static void relative_attributes(void)
+{
+    struct xattr_argument { uint64_t value; uint32_t size, flags; };
+    enum { set_at=463, get_at, list_at, remove_at };
+    const char name[]="user.relative", value[]="abc";
+    char bytes[64]={0};
+    CHECK(!mkdir("attrs",0700));
+    int dir=open("attrs",O_DIRECTORY|O_RDONLY);
+    int file=openat(dir,"entry",O_CREAT|O_RDWR|O_EXCL,0600);
+    CHECK(dir>=0 && file>=0);
+    struct xattr_argument arg={(uintptr_t)value,sizeof(value),XATTR_CREATE};
+    CHECK(!syscall(set_at,dir,"entry",0,name,&arg,sizeof(arg)));
+    FAIL(EEXIST,syscall(set_at,dir,"entry",0,name,&arg,sizeof(arg)));
+    FAIL(EINVAL,syscall(get_at,dir,"entry",0,name,&arg,sizeof(arg)));
+    arg=(struct xattr_argument){(uintptr_t)bytes,sizeof(bytes),0};
+    CHECK(syscall(get_at,dir,"entry",AT_SYMLINK_NOFOLLOW,name,&arg,sizeof(arg))==sizeof(value));
+    CHECK(!memcmp(bytes,value,sizeof(value)));
+    CHECK(!symlinkat("entry",dir,"link"));
+    CHECK(syscall(get_at,dir,"link",0,name,&arg,sizeof(arg))==sizeof(value));
+    FAIL(ENODATA,syscall(get_at,dir,"link",AT_SYMLINK_NOFOLLOW,name,&arg,sizeof(arg)));
+    FAIL(EINVAL,syscall(get_at,dir,"entry",0,name,&arg,sizeof(arg)-1));
+    FAIL(EINVAL,syscall(get_at,dir,"entry",AT_REMOVEDIR,name,&arg,sizeof(arg)));
+    struct { struct xattr_argument arg; uint64_t extra; } extended={arg,1};
+    FAIL(E2BIG,syscall(get_at,dir,"entry",0,name,&extended,sizeof(extended)));
+    extended.extra=0;
+    CHECK(syscall(get_at,dir,"entry",0,name,&extended,sizeof(extended))==sizeof(value));
+    CHECK(syscall(list_at,dir,"entry",0,bytes,sizeof(bytes))>=sizeof(name));
+    CHECK(!unlinkat(dir,"entry",0));
+    CHECK(syscall(get_at,file,NULL,AT_EMPTY_PATH,name,&arg,sizeof(arg))==sizeof(value));
+    CHECK(!syscall(remove_at,file,"",AT_EMPTY_PATH,name));
+    FAIL(ENODATA,fgetxattr(file,name,bytes,sizeof(bytes)));
+    CHECK(!unlinkat(dir,"link",0) && !close(file) && !close(dir) && !rmdir("attrs"));
+}
+
 int main(void)
 {
     setbuf(stdout, NULL);
     CHECK(!mkdir("/namespace", 0777) && !chdir("/namespace"));
     namespace_changes();
     creation();
+    relative_attributes();
     file_handle();
     CHECK(!chdir("/"));
     sync();

@@ -541,6 +541,73 @@ static void finish_holder(struct holder h,int killed)
     close(h.release);
 }
 
+static uint64_t high_events(int group)
+{
+    char events[512];
+    contents_at(group,"memory.events",events,sizeof(events));
+    char *row=strstr(events,"\nhigh ");
+    CHECK(row);
+    return strtoull(row+6,NULL,10);
+}
+
+/* Lower only the parent threshold after the child is resident. With no
+ * swap the next allocation must make progress and encounter backpressure. */
+static void run_memory_high(int parent,int leaf)
+{
+    int ready_pipe[2],resume[2];
+    CHECK(!pipe(ready_pipe) && !pipe(resume));
+    expect_at(parent,"memory.high","max\n");
+    expect_at(leaf,"memory.high","max\n");
+    put_at(parent,"memory.swap.max","0");
+    uint64_t before=high_events(parent),local=high_events(leaf);
+    pid_t child=fork();
+    CHECK(child>=0);
+    if(!child) {
+        CHECK(!close(ready_pipe[0]) && !close(resume[1]));
+        put_at(leaf,"cgroup.procs","0");
+        size_t initial=4U<<20,extra=64U*(size_t)sysconf(_SC_PAGESIZE);
+        unsigned char *data=mmap(NULL,initial+extra,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        CHECK(data!=MAP_FAILED);
+        /* Linux builds without transparent huge pages reject this hint. */
+        CHECK(!madvise(data,initial+extra,MADV_NOHUGEPAGE) || errno==EINVAL);
+        CHECK(!madvise(data,initial,MADV_POPULATE_WRITE));
+        data[0]=0x67;
+        write_fd(ready_pipe[1],"a");
+        char token;
+        CHECK(read(resume[0],&token,1)==1);
+        uint64_t begin=ns_clock(CLOCK_MONOTONIC);
+        CHECK(!madvise(data+initial,extra,MADV_POPULATE_WRITE));
+        uint64_t elapsed=ns_clock(CLOCK_MONOTONIC)-begin;
+        CHECK(data[0]==0x67 && !data[initial+extra-1]);
+        CHECK(write(ready_pipe[1],&elapsed,sizeof(elapsed))==sizeof(elapsed));
+        CHECK(read(resume[0],&token,1)==1);
+        _exit(0);
+    }
+    CHECK(!close(ready_pipe[1]) && !close(resume[0]));
+    char token;
+    CHECK(read(ready_pipe[0],&token,1)==1);
+    int limit=openat(parent,"memory.high",O_WRONLY|O_NONBLOCK);
+    CHECK(limit>=0);
+    write_fd(limit,"3584K");
+    CHECK(!close(limit));
+    CHECK(limit_value(parent,"memory.current")>=(4U<<20));
+    CHECK(limit_value(parent,"memory.high")==3584U*1024);
+    write_fd(resume[1],"b");
+    uint64_t elapsed;
+    CHECK(read(ready_pipe[0],&elapsed,sizeof(elapsed))==sizeof(elapsed));
+    uint64_t after=high_events(parent);
+    printf("CGROUP HIGH elapsed_ns=%llu parent_events=%llu\n",
+           (unsigned long long)elapsed,(unsigned long long)(after-before));
+    CHECK(after>before && high_events(leaf)==local);
+    CHECK(elapsed>=10000000 && limit_value(parent,"memory.current")>limit_value(parent,"memory.high"));
+    put_at(parent,"memory.high","max");
+    put_at(parent,"memory.swap.max","max");
+    write_fd(resume[1],"c");
+    wait_ok(child);
+    CHECK(!close(ready_pipe[0]) && !close(resume[1]));
+    puts("CGROUP HIGH ancestor pressure PASS");
+}
+
 static int oom_case(void)
 {
     CHECK(!unshare(CLONE_NEWNS));
@@ -555,10 +622,19 @@ static int oom_case(void)
     int leaf=openat(parent,"leaf",O_RDONLY|O_DIRECTORY);
     int other=openat(parent,"other",O_RDONLY|O_DIRECTORY);
     CHECK(leaf>=0 && other>=0);
+    run_memory_high(parent,leaf);
     int file=open("/cg-oom-data",O_CREAT|O_EXCL|O_RDWR,0600);
     CHECK(file>=0 && !unlink("/cg-oom-data"));
     struct holder cached=hold_pages(leaf,8,NULL,file);
     CHECK(limit_value(parent,"memory.current")>=(8U<<20));
+    int high=openat(parent,"memory.high",O_WRONLY|O_NONBLOCK);CHECK(high>=0);
+    write_fd(high,"6M");
+    CHECK(limit_value(parent,"memory.current")>(6U<<20));
+    CHECK(!fcntl(high,F_SETFL,0));
+    write_fd(high,"6M");
+    CHECK(limit_value(parent,"memory.current")<=(6U<<20));
+    CHECK(!close(high));
+    put_at(parent,"memory.high","max");
     int max=openat(parent,"memory.max",O_WRONLY|O_NONBLOCK);CHECK(max>=0);
     write_fd(max,"4M");
     CHECK(limit_value(parent,"memory.current")>(4U<<20));

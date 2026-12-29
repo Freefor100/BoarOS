@@ -712,6 +712,14 @@ void kernel_memory_object_mincore(struct kernel_memory_object *object, uint64_t 
     }
 }
 
+void kernel_memory_object_cold(struct kernel_memory_object *object,uint64_t index,uint64_t physical)
+{
+    KERNEL_LOCK_SCOPE(guard);
+    kernel_mutex_lock(&object->lock,&guard);
+    struct kernel_memory_object_page *page=adopted_page(object,index);
+    if(page && page->physical_address==physical)object->reclaim_cursor=index;
+}
+
 static int seek_data_page(const struct kernel_memory_object_page *page)
 { return page->publication != PAGE_PREPARING && !page->preallocated; }
 
@@ -751,6 +759,28 @@ uint64_t kernel_memory_object_swapped_pages(const struct kernel_memory_object *o
 { return __atomic_load_n(&object->swapped,__ATOMIC_RELAXED); }
 void kernel_memory_object_swap_lock(struct kernel_memory_object *object,int locked)
 { __atomic_store_n(&object->swap_locked,locked,__ATOMIC_RELEASE); }
+/* Count only slots in the mapped object interval. For a sparse object avoid
+ * probing every index in a potentially multi-gigabyte virtual mapping. */
+uint64_t kernel_memory_object_swapped_range(struct kernel_memory_object *object,
+    uint64_t first,uint64_t end)
+{
+    if(!kernel_memory_object_swapped_pages(object))return 0;
+    KERNEL_LOCK_SCOPE(guard);
+    kernel_rwlock_read(&object->lock.lock,&guard);
+    uint64_t count=0;
+    if(end-first<=object->page_count) {
+        for(uint64_t index=first;index<end;index++) {
+            struct kernel_memory_object_page *p=lookup_page_locked(object,index);
+            if(p && p->publication==PAGE_SWAPPED)count++;
+        }
+    } else {
+        for(size_t i=0;i<object->bucket_count;i++)
+            for(struct kernel_memory_object_page *p=object->buckets[i];p;p=p->next)
+                if(p->index>=first && p->index<end && p->publication==PAGE_SWAPPED)count++;
+    }
+    return count;
+}
+
 uint64_t kernel_memory_object_resident_pages(const struct kernel_memory_object *object)
 {
     uint64_t total=__atomic_load_n(&object->page_count,__ATOMIC_ACQUIRE);
@@ -915,7 +945,8 @@ void kernel_memory_object_wait(struct kernel_memory_object *object)
 static int reclaimable(struct kernel_memory_object *object,struct kernel_memory_object_page *p,
                        struct kernel_memory_scan *scan)
 {
-    if(!p || p->publication!=PAGE_ADOPTED || p->preparations || p->preallocated)return 0;
+    if(!p || p->publication!=PAGE_ADOPTED || p->preparations || p->preallocated ||
+       p->physical_address==scan->fault_frame)return 0;
     return !scan->root || kernel_cgroup_memory_contains(scan->root,
         physical_page_charge_owner(object->allocator,p->physical_address));
 }
@@ -929,7 +960,8 @@ static __attribute__((noinline)) int store_run(struct kernel_memory_object *obje
     unsigned n=0;
     for(;n<limit;n++) {
         pages[n]=adopted_page(object,index+n);
-        if(!pages[n] || pages[n]->preparations)break;
+        if(!pages[n] || pages[n]->preparations ||
+           (scan && pages[n]->physical_address==scan->fault_frame))break;
         physical[n]=pages[n]->physical_address;
     }
     if(!n)return 0;

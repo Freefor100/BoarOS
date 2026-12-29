@@ -676,8 +676,10 @@ int kernel_task_remote_mm_acquire(int32_t tid,struct kernel_mm *owner)
 }
 
 int kernel_proc_maps_snapshot(kernel_pid_t pid, uint64_t identity,
-    struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count)
+    struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count,
+    struct kernel_mm_proc_smap **details)
 {
+    if (details) *details=NULL;
     if (pid <= 0 || !identity || !heap || !rows || *rows || !count)
         return -KERNEL_EINVAL;
     KERNEL_IRQ_SCOPE(proc_irq);
@@ -697,7 +699,7 @@ int kernel_proc_maps_snapshot(kernel_pid_t pid, uint64_t identity,
             kernel_credentials_get(kernel_credentials_task_locked(task)), mm.record,
             kernel_exec_security_get(task->exec_security),1 };
     }
-    enum kernel_mm_status status = kernel_mm_proc_maps_snapshot(&mm, heap, rows, count);
+    enum kernel_mm_status status = kernel_mm_proc_maps_snapshot_full(&mm, heap, rows, count, details);
     int error = status == KERNEL_MM_STATUS_NO_MEMORY ? -KERNEL_ENOMEM :
                 status ? -KERNEL_EIO : 0;
     if (!error) {
@@ -713,6 +715,7 @@ int kernel_proc_maps_snapshot(kernel_pid_t pid, uint64_t identity,
         for (uint32_t i = 0; i < *count; i++)
             if ((*rows)[i].file && kernel_open_file_release(&(*rows)[i].file)) __builtin_trap();
         kernel_heap_release(heap, *rows); *rows = 0; *count = 0;
+        if (details) *details=NULL;
     }
     return error;
 }

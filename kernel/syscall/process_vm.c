@@ -1,6 +1,8 @@
 #include "private.h"
 #include <arch/mmu.h>
 #include <kernel/errno.h>
+#include <kernel/credentials.h>
+#include <kernel/pidfd.h>
 #include <kernel/remote_memory.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
@@ -148,5 +150,66 @@ enum kernel_syscall_status syscall_handle_process_vm(struct kernel_task *caller,
 {
     decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
     decoded->value=transfer(caller,request);
+    return KERNEL_SYSCALL_STATUS_OK;
+}
+
+/* Import once, before taking the target identity. A successful prefix counts
+ * the original iov lengths, even when madvise rounds a range up to a page. */
+static int64_t process_madvise(struct kernel_task *caller,const struct kernel_syscall_request *request)
+{
+    if((uint32_t)request->arguments[4] || request->arguments[2]>1024)return -KERNEL_EINVAL;
+    if(kernel_remote_memory_abort(caller))return -KERNEL_EIO;
+    struct kernel_remote_memory_request *call=NULL;
+    struct kernel_heap *heap=caller->files.heap;
+    enum kernel_heap_status allocated=kernel_heap_allocate_zeroed(heap,1,sizeof(*call),(void **)&call);
+    if(allocated==KERNEL_HEAP_STATUS_EMPTY)return -KERNEL_ENOMEM;
+    if(allocated)__builtin_trap();
+    caller->remote_memory_request=call;
+    call->heap=heap;
+    int64_t result=0;
+    struct kernel_uaccess_iov_snapshot *iov=&call->local_iov;
+    if(kernel_uaccess_iov_import(iov,heap,&caller->mm,request->arguments[1],
+                                 request->arguments[2],&result))__builtin_trap();
+    if(result)goto out;
+    result=kernel_pidfd_mm_acquire(caller,(int32_t)request->arguments[0],&call->remote);
+    if(result)goto out;
+    struct kernel_mm *target=&call->remote;
+    int32_t advice=(int32_t)request->arguments[3];
+    if(target->record!=caller->mm.record) {
+        if(advice!=KERNEL_MM_ADVICE_COLD && advice!=KERNEL_MM_ADVICE_PAGEOUT &&
+           advice!=KERNEL_MM_ADVICE_WILLNEED && advice!=KERNEL_MM_ADVICE_COLLAPSE) {
+            result=-KERNEL_EINVAL;
+            goto out;
+        }
+        if(!kernel_credentials_capable(kernel_credentials_current(),KERNEL_CAP_SYS_NICE)) {
+            result=-KERNEL_EPERM;
+            goto out;
+        }
+    }
+    if(!iov->total) {
+        result=kernel_mm_madvise(target,0,0,advice);
+        goto out;
+    }
+    if(!kernel_mm_core_remote_begin(target)) {result=-KERNEL_ESRCH;goto out;}
+    call->registered=target;
+    for(size_t i=0;i<iov->count && (uint64_t)result<iov->total;i++) {
+        const struct kernel_uaccess_iovec *range=&iov->view[i];
+        int error=kernel_mm_madvise(target,arch_mmu_untag_address(range->base),range->length,advice);
+        if(error) {
+            if(!result)result=error;
+            break;
+        }
+        result+=range->length;
+    }
+out:
+    if(kernel_remote_memory_abort(caller) && result<=0)result=-KERNEL_EIO;
+    return result;
+}
+
+enum kernel_syscall_status syscall_handle_process_madvise(struct kernel_task *caller,
+    const struct kernel_syscall_request *request,struct kernel_syscall_result *decoded)
+{
+    decoded->action=KERNEL_SYSCALL_ACTION_RETURN;
+    decoded->value=process_madvise(caller,request);
     return KERNEL_SYSCALL_STATUS_OK;
 }

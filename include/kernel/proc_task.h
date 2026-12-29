@@ -13,6 +13,7 @@ struct kernel_heap;
 struct kernel_vfs_stat;
 struct kernel_credentials;
 struct kernel_mm_proc_map;
+struct kernel_mm_proc_smap;
 struct kernel_namespace;
 
 struct kernel_proc_io_counters {
@@ -142,7 +143,8 @@ int kernel_proc_process_path_acquire(kernel_pid_t pid, uint64_t identity,
                                      struct kernel_vfs_path **owner);
 /* Rows own real backing OFD references; caller releases them and heap storage. */
 int kernel_proc_maps_snapshot(kernel_pid_t pid, uint64_t identity,
-    struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count);
+    struct kernel_heap *heap, struct kernel_mm_proc_map **rows, uint32_t *count,
+    struct kernel_mm_proc_smap **details);
 struct kernel_mm_pagemap;
 int kernel_proc_pagemap_open(kernel_pid_t pid, uint64_t identity,
     struct kernel_mm_pagemap *view);
