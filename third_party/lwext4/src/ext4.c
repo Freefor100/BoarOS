@@ -1252,16 +1252,8 @@ static int ext4_link(struct ext4_mountpoint *mp, struct ext4_inode_ref *parent,
 	return ext4_touch_entry_parent(mp, parent, read_parent && *read_parent);
 }
 
-static int ext4_unlink_update_links(struct ext4_mountpoint *mp,
-    struct ext4_inode_ref *parent, struct ext4_inode_ref *child, bool read_parent)
+static void ext4_unlink_drop_link(struct ext4_mountpoint *mp,struct ext4_inode_ref *child)
 {
-	if (ext4_inode_is_type(ext4_fs_super(&mp->fs), child->inode,
-			      EXT4_INODE_MODE_DIRECTORY)) {
-		ext4_fs_inode_links_count_dec(parent);
-		parent->dirty = true;
-	}
-	int result = ext4_touch_entry_parent(mp, parent, read_parent);
-	if (result) return result;
 	struct ext4_operation *operation = ext4_current_operation(&mp->fs);
 	if (operation && operation->retiring_inode == child->index)
 		(void)ext4_store_current_times(mp, child, EXT4_TIME_CTIME);
@@ -1271,7 +1263,19 @@ static int ext4_unlink_update_links(struct ext4_mountpoint *mp,
 		ext4_fs_inode_links_count_dec(child);
 		child->dirty = true;
 	}
-	return EOK;
+}
+
+static int ext4_unlink_update_links(struct ext4_mountpoint *mp,
+    struct ext4_inode_ref *parent, struct ext4_inode_ref *child, bool read_parent)
+{
+	if (ext4_inode_is_type(ext4_fs_super(&mp->fs), child->inode,
+			      EXT4_INODE_MODE_DIRECTORY)) {
+		ext4_fs_inode_links_count_dec(parent);
+		parent->dirty = true;
+	}
+	int result = ext4_touch_entry_parent(mp, parent, read_parent);
+	if (!result) ext4_unlink_drop_link(mp,child);
+	return result;
 }
 
 static int ext4_unlink(struct ext4_mountpoint *mp,
@@ -2029,6 +2033,9 @@ static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *wo
         uint64_t now = !result && mp->journal_runtime.now_ns ?
             mp->journal_runtime.now_ns(mp->journal_runtime.context) : 0;
         unsigned request = 0;
+        struct jbd_retired retired;
+        retired.extra = NULL;
+        retired.buffer_count = retired.control_count = 0;
         {
         struct ext4_state_guard state __attribute__((cleanup(ext4_state_end))) =
             held ? (struct ext4_state_guard){held} : ext4_state_begin(&mp->fs);
@@ -2039,6 +2046,7 @@ static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *wo
             struct jbd_trans *running = journal->running;
             uint64_t deadline = running ? ext4_group_age_deadline(running) : 0;
             bool due = ext4_group_due(mp, false);
+            if (running && operation->retiring_inode) trans->retired = &retired;
             result = jbd_accept_edit_state_held(journal, trans, now, edit);
             if (result == EOK) {
                 /* Register the first deadline and rearm a sleeping worker
@@ -2058,6 +2066,7 @@ static int __ext4_trans_finish(struct ext4_mountpoint *mp,int error,unsigned *wo
         if (!mp->fs.active_operations) __builtin_trap();
         mp->fs.active_operations--;
         }
+        if (retired.buffer_count || retired.control_count) jbd_return_retired(&retired);
         *work=request;
     } else {
         {
@@ -4208,6 +4217,7 @@ static void ext4_return_edit_buffers(struct jbd_trans *trans, struct jbd_create_
 struct ext4_unlink_target {
     uint32_t inode;
     bool allow_reclaim, reclaim, reuse_parent;
+    struct ext4_inode_ref *batch_parent;
     struct ext4_block_group_ref group;
 };
 
@@ -4298,9 +4308,10 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
     bool nojournal = !mp->fs.jbd_journal;
     bool reuse_dirent = parent_inode && (private_refs || nojournal);
     bool read_parent = caller_transaction && target->reuse_parent;
+    bool batched = caller_transaction && target->batch_parent;
     bool checked_leaf = false;
 #if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
-    checked_leaf = read_parent && parent_inode <= (UINT32_MAX >> 3) &&
+    checked_leaf = (read_parent || batched) && parent_inode <= (UINT32_MAX >> 3) &&
         mp->fs.bdev->lg_bsize <= 4096 && ext4_sb_feature_ro_com(&mp->fs.sb, EXT4_FRO_COM_METADATA_CSUM);
 #endif
     bool publishing = false;
@@ -4314,7 +4325,7 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         }
         r = caller_transaction ? EOK : ext4_trans_start(mp);
         if (r != EOK) goto PutRefs;
-        if (target) {
+        if (target && !batched) {
             uint32_t first = parent_inode < target->inode ? parent_inode : target->inode;
             uint32_t second = parent_inode < target->inode ? target->inode : parent_inode;
             r = ext4_operation_require_resource(&mp->fs, EXT4_RESOURCE_INODE, first);
@@ -4324,7 +4335,8 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         }
         /* Removing a non-directory changes the leaf and the parent's times,
          * but not its link count or layout. Both inode writers are held. */
-        r = read_parent ? ext4_fs_get_inode_ref_read(&mp->fs, parent_inode, &parent) :
+        if (batched) parent = *target->batch_parent;
+        else r = read_parent ? ext4_fs_get_inode_ref_read(&mp->fs, parent_inode, &parent) :
             caller_transaction ? ext4_fs_get_inode_ref_held(&mp->fs, parent_inode, &parent) :
                           ext4_fs_get_inode_ref(&mp->fs, parent_inode, &parent);
         if (r != EOK) goto Finish;
@@ -4394,7 +4406,13 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         r = ext4_unlink_prepare_reclaim(&child, target, allow_directory);
     }
 	if (r == EOK) {
-		r = ext4_unlink_update_links(mp, &parent, &child, read_parent);
+		if (batched) {
+			if (!target->reclaim || ext4_current_operation(&mp->fs)->retiring_inode != child.index) {
+				r = ENOTSUP;
+				goto Finish;
+			}
+			ext4_unlink_drop_link(mp,&child);
+		} else r = ext4_unlink_update_links(mp, &parent, &child, read_parent);
 		if (r) goto Finish;
 		if (allow_directory) {
 			ext4_inode_set_links_cnt(child.inode, 0);
@@ -4420,7 +4438,7 @@ Finish:
     }
     if (found.block.lb_id) r = ext4_result(r, ext4_dir_destroy_result(&parent, &found));
     if (child.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&child));
-    if (parent.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
+    if (!batched && parent.block.data) r = ext4_result(r, ext4_fs_put_inode_ref(&parent));
     if (r && publishing) ext4_latch_nojournal_error(&mp->fs, r);
     if (!caller_transaction) r = ext4_trans_finish(mp, r);
     if (r && publishing) ext4_latch_nojournal_error(&mp->fs, r);
@@ -4464,6 +4482,55 @@ static int ext4_free_unlinked_inode(struct ext4_inode_ref *child)
     if (result) return result;
     ext4_inode_set_del_time(child->inode, -1L);
     return ext4_fs_free_inode(child);
+}
+
+/* Input is sorted by inode. Acquire all inode writers before the first
+ * allocation group. A failed batch has no published prefix: the callers
+ * can retry individually and obtain their own errors. */
+int ext4_unlink_batch(const char *mount, uint32_t parent, const struct ext4_unlink_entry *entries,
+    unsigned count, void (*retire)(void *), void *context)
+{
+    struct ext4_mountpoint *mp = ext4_get_mount(mount);
+    if (!mp || !count || !parent || !entries || !retire) return EINVAL;
+    struct ext4_fs *fs = &mp->fs;
+    EXT4_MP_LOCK(mp);
+    int result = ENOTSUP;
+    if (!fs->jbd_journal || !fs->jbd_journal->grouped || ext4_operation_depth(fs))
+        goto done;
+    result = ext4_trans_start_mode(mp, false, false);
+    if (result) goto done;
+    bool claimed = false;
+    for (unsigned i = 0; !result && i < count; i++) {
+        uint32_t inode = entries[i].inode;
+        if (inode == parent || !inode || (i && entries[i-1].inode >= inode)) {
+            result = EINVAL;
+            break;
+        }
+        if (!claimed && parent < inode) {
+            result = ext4_operation_require_resource(fs, EXT4_RESOURCE_INODE, parent);
+            claimed = true;
+        }
+        if (!result) result = ext4_operation_require_resource(fs, EXT4_RESOURCE_INODE, inode);
+    }
+    if (!result && !claimed)
+        result = ext4_operation_require_resource(fs, EXT4_RESOURCE_INODE, parent);
+    struct jbd_create_buffers batch;
+    struct jbd_trans *trans = ext4_current_trans(fs);
+    jbd_take_create_buffers(trans, &batch, JBD_RECLAIM_PRIVATE_BLOCKS);
+    struct ext4_inode_ref directory = {0};
+    if (!result) result = ext4_fs_get_inode_ref_held(fs,parent,&directory);
+    for (unsigned i = 0; !result && i < count; i++) {
+        struct ext4_unlink_target target = {.inode=entries[i].inode,.allow_reclaim=true,
+            .batch_parent=&directory};
+        result = ext4_unlink_dentry_core(mp,parent,entries[i].name,NULL,NULL,false,&target);
+    }
+    if (!result) result = ext4_touch_entry_parent(mp,&directory,false);
+    if (directory.block.data) result = ext4_result(result,ext4_fs_put_inode_ref(&directory));
+    ext4_return_edit_buffers(trans, &batch);
+    result = ext4_trans_finish_accept(mp,result,retire,context,NULL);
+done:
+    EXT4_MP_UNLOCK(mp);
+    return result;
 }
 
 int ext4_unlink_child_resolved(const char *mount, uint32_t parent, const char *name,

@@ -45,10 +45,15 @@ static inline void resource_get_locked(struct boaros_lwext4_resource *resource)
     resource->references++;
 }
 static struct boaros_lwext4_resource *resource_find(struct boaros_lwext4_domain *domain,
-    enum ext4_resource_kind kind,uint32_t key)
+    enum ext4_resource_kind kind,uint32_t key,bool fresh)
 {
-    struct boaros_lwext4_resource probe={.kind=kind,.key=key},*resource;
-    {
+    struct boaros_lwext4_resource *resource;
+    /* A bitmap reservation normally introduces a new inode. Prepare its
+     * lock before touching the index. Insertion also finds an older pinned
+     * incarnation when the allocator has reused a number. */
+    struct boaros_lwext4_resource *candidate=fresh ? resource_allocate(domain,sizeof(*candidate)) : NULL;
+    if (!candidate) {
+        struct boaros_lwext4_resource probe={.kind=kind,.key=key};
         KERNEL_TASK_LOCK_SCOPE(guard,&domain->resource_index);
         resource=RB_FIND(boaros_lwext4_resource_tree,&domain->resources,&probe);
         if (resource) resource_get_locked(resource);
@@ -59,22 +64,20 @@ static struct boaros_lwext4_resource *resource_find(struct boaros_lwext4_domain 
             resource->references=1;
             if (RB_INSERT(boaros_lwext4_resource_tree,&domain->resources,resource)) __builtin_trap();
         }
+        if (resource) return resource;
     }
-    if (resource) return resource;
-    struct boaros_lwext4_resource *candidate=resource_allocate(domain,sizeof(*candidate));
+    if (!candidate && !fresh) candidate=resource_allocate(domain,sizeof(*candidate));
     if (!candidate) return NULL;
     candidate->kind=kind;candidate->key=key;candidate->references=1;
     kernel_rwlock_init_zeroed(&candidate->lock,kind==EXT4_RESOURCE_INODE?31:
         kind==EXT4_RESOURCE_ORPHAN?32:35,key);
     {
         KERNEL_TASK_LOCK_SCOPE(guard,&domain->resource_index);
-        resource=RB_FIND(boaros_lwext4_resource_tree,&domain->resources,&probe);
-        if (!resource) {
-            if (RB_INSERT(boaros_lwext4_resource_tree,&domain->resources,candidate)) __builtin_trap();
-            resource=candidate;candidate=NULL;
-        } else resource_get_locked(resource);
+        resource=RB_INSERT(boaros_lwext4_resource_tree,&domain->resources,candidate);
+        if (!resource) return candidate;
+        resource_get_locked(resource);
     }
-    if (candidate) kernel_heap_release(domain->heap,candidate);
+    kernel_heap_release(domain->heap,candidate);
     return resource;
 }
 /* Find+borrow and final removal share resource_index. Return only detached
@@ -112,7 +115,7 @@ int boaros_lwext4_inode_get(struct boaros_lwext4_domain *domain,uint32_t inode,
             return EOK;
         }
     }
-    *owner=resource_find(domain,EXT4_RESOURCE_INODE,inode);
+    *owner=resource_find(domain,EXT4_RESOURCE_INODE,inode,false);
     return *owner?EOK:ENOMEM;
 }
 void boaros_lwext4_inode_put(struct boaros_lwext4_domain *domain,
@@ -186,7 +189,7 @@ static int resource_begin(struct boaros_lwext4_domain *domain,struct ext4_operat
 }
 static int resource_request_get(struct boaros_lwext4_domain *domain,
     struct boaros_lwext4_resource_set *set,enum ext4_resource_kind kind,
-    uint32_t key,struct boaros_lwext4_resource_request **owner,int *created)
+    uint32_t key,struct boaros_lwext4_resource_request **owner,int *created,bool fresh)
 {
     struct boaros_lwext4_resource_request *before=set->head;
     struct boaros_lwext4_resource probe={.kind=kind,.key=key};
@@ -200,7 +203,7 @@ static int resource_request_get(struct boaros_lwext4_domain *domain,
     if(set->request_count<BOAROS_LWEXT4_INLINE_RESOURCES)request=&set->requests[set->request_count];
     else request=resource_allocate(domain,sizeof(*request));
     if (!request) return ENOMEM;
-    request->resource=resource_find(domain,kind,key);
+    request->resource=resource_find(domain,kind,key,fresh);
     if (!request->resource) { resource_request_free(domain,set,request);return ENOMEM; }
     request->next=before;
     request->previous=before?before->previous:set->tail;
@@ -222,7 +225,7 @@ static int resource_acquire(void *opaque,struct ext4_operation *operation,
     int result=resource_begin(domain,operation,&set),created;
     if(result)return result;
     struct boaros_lwext4_resource_request *request;
-    result=resource_request_get(domain,set,kind,key,&request,&created);
+    result=resource_request_get(domain,set,kind,key,&request,&created,false);
     if(result)return result;
     if(!created) {
         if(!request->guard.lock && !request->private_inode)__builtin_trap();
@@ -255,7 +258,7 @@ static int resource_claim_inode(void *opaque,struct ext4_operation *operation,ui
     int result=resource_begin(domain,operation,&set),created;
     if(result)return result;
     struct boaros_lwext4_resource_request *request;
-    result=resource_request_get(domain,set,EXT4_RESOURCE_INODE,inode,&request,&created);
+    result=resource_request_get(domain,set,EXT4_RESOURCE_INODE,inode,&request,&created,true);
     if(result)return result;
     /* The allocator's bitmap reservation owns this unpublished inode. An
      * aborted attempt drops that ownership; replay takes its normal mutex. */

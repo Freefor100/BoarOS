@@ -994,6 +994,10 @@ int ext4_unlink_child(const char *mount, uint32_t parent, const char *name,
  * group qualification. It must publish retirement without starting I/O. */
 int ext4_unlink_child_resolved(const char *mount, uint32_t parent, const char *name,
     bool directory, uint32_t target, bool *orphan, void (*retire)(void *), void *context);
+/* Caller holds the directory and exclusive victim writers through acceptance. */
+struct ext4_unlink_entry { const char *name; uint32_t inode; };
+int ext4_unlink_batch(const char *mount, uint32_t parent, const struct ext4_unlink_entry *,
+    unsigned count, void (*retire)(void *), void *context);
 /* A NULL mode requests only the stable directory-entry inode identity. */
 int ext4_lookup_child(const char *mount_point, uint32_t parent_inode,
                       const char *name, uint32_t name_length,

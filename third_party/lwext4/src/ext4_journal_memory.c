@@ -680,11 +680,13 @@ static void payload_release(struct ext4_block_payload *payload)
     free_image_storage(image);
 }
 
-void jbd_return_merged_buffers(struct jbd_buf *const *records, unsigned count)
+static void return_detached(struct jbd_buf *const *records, unsigned count,
+                            void *const *controls, unsigned control_count)
 {
-    if (!count) return;
-    if (count > JBD_BUFFER_RETURN_BATCH) __builtin_trap();
-    struct jbd_memory *memory = ((union jbd_allocation *)records[0] - 1)->owner.memory;
+    if (!count && !control_count) return;
+    if (count > JBD_BUFFER_RETURN_BATCH || control_count > JBD_BUFFER_RETURN_BATCH) __builtin_trap();
+    void *first = count ? records[0] : controls[0];
+    struct jbd_memory *memory = ((union jbd_allocation *)first - 1)->owner.memory;
     for (unsigned i = 0; i < count; i++) {
         struct jbd_image *image = records[i]->after;
         if (!ext4_block_payload_drop(&image->payload)) records[i]->after = NULL;
@@ -708,6 +710,13 @@ void jbd_return_merged_buffers(struct jbd_buf *const *records, unsigned count)
             if (cache_control_locked(memory, record, charge)) cached += charge;
             else uncached |= 1U << i;
         }
+        for (unsigned i = 0; i < control_count; i++) {
+            union jbd_allocation *allocation = (union jbd_allocation *)controls[i] - 1;
+            size_t charge = allocation->owner.bytes;
+            if (allocation->owner.memory != memory) __builtin_trap();
+            if (cache_control_locked(memory, controls[i], charge)) cached += charge;
+            else uncached |= 1U << (count+i);
+        }
         account_change(memory, cached, false);
     }
     while (retired) {
@@ -718,6 +727,26 @@ void jbd_return_merged_buffers(struct jbd_buf *const *records, unsigned count)
     for (unsigned i = 0; i < count; i++)
         if (uncached & (1U << i))
             free_allocation((union jbd_allocation *)records[i] - 1, false);
+    for (unsigned i = 0; i < control_count; i++)
+        if (uncached & (1U << (count+i)))
+            free_allocation((union jbd_allocation *)controls[i] - 1, false);
+}
+
+void jbd_return_merged_buffers(struct jbd_buf *const *records, unsigned count)
+{ return_detached(records, count, NULL, 0); }
+
+void jbd_return_retired(struct jbd_retired *batch)
+{
+    return_detached(batch->buffers, batch->buffer_count, batch->controls, batch->control_count);
+    while (batch->extra) {
+        unsigned n=0;
+        do {
+            struct jbd_buf *jb=batch->extra;
+            batch->extra=TAILQ_NEXT(jb,buf_node);
+            batch->buffers[n++]=jb;
+        } while (batch->extra && n<JBD_BUFFER_RETURN_BATCH);
+        jbd_return_merged_buffers(batch->buffers,n);
+    }
 }
 static void start_image(struct jbd_image *image)
 {

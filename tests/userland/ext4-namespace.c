@@ -226,6 +226,55 @@ static void relative_attributes(void)
     CHECK(!unlinkat(dir,"link",0) && !close(file) && !close(dir) && !rmdir("attrs"));
 }
 
+static void concurrent_removal(void)
+{
+    enum { writers=8, names=16 };
+    int gate[2], held;
+    pid_t children[writers];
+    char path[48], release[writers]={0};
+    CHECK(!mkdir("retire",0700) && !chdir("retire") && !pipe(gate));
+    held=create("held",'H');
+    CHECK(!close(create("linked",'L')) && !link("linked","alias"));
+    for (int j=0;j<names;j++) {
+        snprintf(path,sizeof(path),"common-%d",j);
+        CHECK(!close(create(path,'C')));
+        for (int i=0;i<writers;i++) {
+            snprintf(path,sizeof(path),"private-%d-%d",i,j);
+            CHECK(!close(create(path,'P')));
+        }
+    }
+    sync();
+    for (int i=0;i<writers;i++) {
+        children[i]=fork();
+        CHECK(children[i]>=0);
+        if (children[i]) continue;
+        CHECK(!close(gate[1]) && read(gate[0],release,1)==1);
+        unsigned removed=0;
+        for (int j=0;j<names;j++) {
+            snprintf(path,sizeof(path),"private-%d-%d",i,j);
+            CHECK(!unlink(path));
+            if (j==4 && i<2) CHECK(!unlink(i ? "held" : "linked"));
+            snprintf(path,sizeof(path),"common-%d",j);
+            if (!unlink(path)) ++removed;
+            else CHECK(errno==ENOENT);
+        }
+        _exit(32+removed);
+    }
+    CHECK(!close(gate[0]) && write(gate[1],release,writers)==writers && !close(gate[1]));
+    unsigned removed=0;
+    for (int i=0;i<writers;i++) {
+        int state;
+        CHECK(waitpid(children[i],&state,0)==children[i] && WIFEXITED(state));
+        CHECK(WEXITSTATUS(state)>=32 && WEXITSTATUS(state)<=32+names);
+        removed+=WEXITSTATUS(state)-32;
+    }
+    CHECK(removed==names && status("alias").st_nlink==1);
+    char c;
+    struct stat st;
+    CHECK(!fstat(held,&st) && !st.st_nlink && pread(held,&c,1,0)==1 && c=='H');
+    CHECK(!close(held) && !unlink("alias") && !chdir("..") && !rmdir("retire"));
+}
+
 int main(void)
 {
     setbuf(stdout, NULL);
@@ -233,6 +282,7 @@ int main(void)
     namespace_changes();
     creation();
     relative_attributes();
+    concurrent_removal();
     file_handle();
     CHECK(!chdir("/"));
     sync();

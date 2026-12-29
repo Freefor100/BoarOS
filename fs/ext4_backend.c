@@ -3650,7 +3650,8 @@ static void retire_resolved_inode(void *context)
 /* The last dentry, idle cache pages and deferred timestamps can all
  * retire with the inode. Keep them intact until the journal accepts the
  * combined operation. A live file or any other borrower needs an orphan. */
-static bool claim_cached_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target)
+static bool claim_cached_unlink(struct lwext4_mount_adapter *adapter, struct lwext4_node *target,
+    bool clean_only)
 {
     struct kernel_vfs_node *node = &target->node;
     if (!adapter->device.fs->jbd_journal || !node->instance->page_cache ||
@@ -3658,7 +3659,10 @@ static bool claim_cached_unlink(struct lwext4_mount_adapter *adapter, struct lwe
         return false;
     KERNEL_LOCK_SCOPE(cache_guard);
     unsigned pages = kernel_page_cache_unlink_pins(node, &cache_guard);
-    if (!pages) return false;
+    if (!pages || (clean_only && node->dirty_cache_pages.count)) return false;
+#if BOAROS_MAX_CPUS > 1
+    if (clean_only && node->dirty_cache_pages.staged_count) return false;
+#endif
     TIMESTAMP_SCOPE(times, adapter);
     unsigned pins = 1U + pages + (target->dirty_previous != NULL);
     if (__atomic_load_n(&node->references, __ATOMIC_ACQUIRE) != pins) return false;
@@ -3696,7 +3700,7 @@ static int ext4_backend_remove_resolved(struct kernel_vfs_mount *mount,
     if (target->write_completion) exclusive = false;
     if (exclusive && (__atomic_load_n(&node->references, __ATOMIC_ACQUIRE) != 1 ||
                       __atomic_load_n(&target->delalloc.blocks, __ATOMIC_RELAXED))) {
-        cached = claim_cached_unlink(adapter, target);
+        cached = claim_cached_unlink(adapter, target, false);
         exclusive = cached;
     }
     int result = ext4_unlink_child_resolved(adapter->mount_point, parent, name,
@@ -3707,6 +3711,55 @@ static int ext4_backend_remove_resolved(struct kernel_vfs_mount *mount,
     if (result == EOK && orphan) node->unlinked = 1;
     return lwext4_error(result);
 }
+
+#if BOAROS_USER_SMP
+struct unlink_set {
+    unsigned count;
+    struct lwext4_node *nodes[VFS_UNLINK_BATCH];
+};
+
+static void retire_unlink_set(void *context)
+{
+    struct unlink_set *set=context;
+    for (unsigned i=0;i<set->count;i++) retire_resolved_inode(&set->nodes[i]->node);
+}
+
+/* The directory writer only borrows clean, exclusively held names. Dirty
+ * files must account cancelled writes to the original calling task. */
+static bool ext4_backend_remove_batch(struct vfs_unlink_item **items,unsigned count)
+{
+    struct kernel_vfs_path *parent=items[0]->parent;
+    struct lwext4_mount_adapter *adapter=parent->file.mount->private_data;
+    if (mount_error(adapter)) return false;
+    struct ext4_unlink_entry entries[VFS_UNLINK_BATCH];
+    struct unlink_set set={.count=count};
+    unsigned claimed=0;
+    int result=ENOTSUP;
+    for (unsigned i=0;i<count;i++) {
+        struct lwext4_node *target=items[i]->leaf->file.private_data;
+        struct kernel_vfs_node *node=&target->node;
+        if (node->unlinked || node->retired || target->write_completion ||
+            __atomic_load_n(&target->delalloc.blocks,__ATOMIC_RELAXED)) goto out;
+        if (__atomic_load_n(&node->references,__ATOMIC_ACQUIRE)!=1) {
+            if (!claim_cached_unlink(adapter,target,true)) goto out;
+            claimed|=1U<<i;
+        }
+        set.nodes[i]=target;
+        unsigned pos=i;
+        while (pos && entries[pos-1].inode>node->inode) {
+            entries[pos]=entries[pos-1];
+            pos--;
+        }
+        entries[pos]=(struct ext4_unlink_entry){items[i]->name,node->inode};
+    }
+    result=ext4_unlink_batch(adapter->mount_point,kernel_vfs_path_inode(parent),
+        entries,count,retire_unlink_set,&set);
+out:
+    for (unsigned i=0;i<count;i++)
+        if (claimed&(1U<<i)) finish_cached_unlink(adapter,set.nodes[i],items[i]->disposal);
+    return result==EOK;
+}
+#endif
 
 static void ext4_backend_release_unlinked(struct kernel_vfs_node *node)
 {
@@ -4893,6 +4946,9 @@ static void initialize_backend(void)
     ops->unlink = ext4_backend_unlink;
     ops->rmdir = ext4_backend_rmdir;
     ops->remove_resolved = ext4_backend_remove_resolved;
+#if BOAROS_USER_SMP
+    ops->remove_batch = ext4_backend_remove_batch;
+#endif
     ops->release_unlinked = ext4_backend_release_unlinked;
     ops->read_directory = ext4_backend_read_directory;
     ops->pread = ext4_backend_pread;

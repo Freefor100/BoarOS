@@ -13,6 +13,9 @@ struct kernel_lock_waiter {
     struct kernel_io_context *owner;
     unsigned write, granted;
     struct kernel_wait_token token;
+#if BOAROS_USER_SMP
+    struct kernel_lock_offer *offer;
+#endif
 #if BOAROS_COST_DIAGNOSTICS
     uint64_t grant_ticks;
 #endif
@@ -129,9 +132,8 @@ static void poll_grant(struct kernel_rwlock *lock,struct kernel_lock_waiter *wai
  * there is an idle CPU to overlap its dispatch with the current operation.
  * The waiting stack owns a copy of this token, which it must finish even
  * if the real grant arrives before it leaves kernel_wait_park(). */
-static inline void prepare_next_writer(struct kernel_rwlock *lock)
+static inline void prepare_next_writer(struct kernel_lock_waiter *head)
 {
-    struct kernel_lock_waiter *head=lock->pending_head;
     if (!head || !head->write || !head->token.task) return;
     struct kernel_cpu *cpu=__atomic_load_n(&head->token.task->cpu,__ATOMIC_ACQUIRE);
     if (!cpu || cpu==kernel_cpu_current() || !kernel_cpu_online(cpu) || !cpu->idle ||
@@ -143,13 +145,20 @@ static inline void prepare_next_writer(struct kernel_rwlock *lock)
 #endif
 /* The FIFO entry lives on this stack. Return with the object lock held. */
 static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *lock,
-    struct kernel_io_context *owner, int write, struct kernel_raw_guard *metadata,uintptr_t irq
+    struct kernel_io_context *owner, int write, struct kernel_raw_guard *metadata,uintptr_t irq,
+    struct kernel_lock_offer *offer
 #if BOAROS_COST_DIAGNOSTICS
     , unsigned rank, enum kernel_cost_metric metric
 #endif
     )
 {
     struct kernel_lock_waiter waiter = {.owner = owner, .write = write};
+#if BOAROS_USER_SMP
+    waiter.offer=offer;
+    if (offer) offer->queued=true;
+#else
+    (void)offer;
+#endif
     enqueue_waiter(lock, &waiter);
 #if BOAROS_MAX_CPUS > 1
     const bool direct=lock->pipeline_writers && write;
@@ -200,6 +209,9 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
     /* 资格授予同时摘pending；局部waiter不得逃出慢路径的存活区间。 */
     if (lock->pending_head == &waiter || lock->pending_tail == &waiter) __builtin_trap();
 #if BOAROS_COST_DIAGNOSTICS
+#if BOAROS_USER_SMP
+    if (waiter.offer && waiter.offer->completed) return 0;
+#endif
     COST_SAMPLE(LOCK_GRANT_RUN_TICKS, kernel_cost_clock() - waiter.grant_ticks);
     return waiter.grant_ticks;
 #else
@@ -227,7 +239,7 @@ static inline void install_guard(struct kernel_rwlock *lock,
 
 static inline __attribute__((always_inline)) int acquire_with_metadata(
     struct kernel_rwlock *lock, struct kernel_lock_guard *guard, int write, int try_only,
-    struct kernel_raw_guard *retained)
+    struct kernel_raw_guard *retained, struct kernel_lock_offer *submission)
 {
     const int metadata_held = retained && retained->lock;
     if (metadata_held && (retained->previous || retained->previous_depth ||
@@ -283,10 +295,26 @@ static inline __attribute__((always_inline)) int acquire_with_metadata(
         /* Only the queued path keeps IRQ disabled between metadata scopes.
          * The uncontended path reuses the raw guard's one IRQ transition. */
         metadata->interrupts=irq & ~ARCH_INTERRUPT_ENABLE_MASK;
+        uint64_t granted=acquire_waiter(lock,owner,write,metadata,irq,submission
 #if BOAROS_COST_DIAGNOSTICS
-        grant_ticks = acquire_waiter(lock, owner, write, metadata, irq, rank, metric);
+            ,rank,metric
+#endif
+        );
+#if BOAROS_COST_DIAGNOSTICS
+        grant_ticks=granted;
 #else
-        (void)acquire_waiter(lock, owner, write, metadata, irq);
+        (void)granted;
+#endif
+#if BOAROS_USER_SMP
+        if (submission && submission->completed) {
+            kernel_raw_lock_release(metadata);
+#if BOAROS_COST_DIAGNOSTICS
+            struct kernel_cost_task *task=kernel_cost_current();
+            if (task) { task->wait_rank=0; task->wait_flags&=(uint8_t)~1U; }
+#endif
+            arch_interrupt_restore(irq);
+            return 0;
+        }
 #endif
 #if BOAROS_MAX_CPUS > 1
         if (write) lock->woken_writer = NULL;
@@ -319,17 +347,17 @@ static inline __attribute__((always_inline)) int acquire_with_metadata(
     return 1;
 }
 static int acquire(struct kernel_rwlock *lock, struct kernel_lock_guard *guard, int write, int try_only)
-{ return acquire_with_metadata(lock, guard, write, try_only, NULL); }
+{ return acquire_with_metadata(lock, guard, write, try_only, NULL, NULL); }
 #if !BOAROS_COST_DIAGNOSTICS
 int kernel_rwlock_try_read_metadata(struct kernel_rwlock *lock, struct kernel_lock_guard *guard,
     struct kernel_raw_guard *metadata)
 {
-    return acquire_with_metadata(lock, guard, 0, 1, metadata);
+    return acquire_with_metadata(lock, guard, 0, 1, metadata, NULL);
 }
 void kernel_mutex_lock_metadata(struct kernel_mutex *mutex, struct kernel_lock_guard *guard,
     struct kernel_raw_guard *metadata)
 {
-    (void)acquire_with_metadata(&mutex->lock, guard, 1, 0, metadata);
+    (void)acquire_with_metadata(&mutex->lock, guard, 1, 0, metadata, NULL);
 }
 #endif
 int kernel_rwlock_try_read(struct kernel_rwlock *lock, struct kernel_lock_guard *guard)
@@ -353,6 +381,48 @@ void kernel_rwlock_read(struct kernel_rwlock *lock, struct kernel_lock_guard *gu
 { (void)acquire(lock, guard, 0, 0); }
 void kernel_rwlock_write(struct kernel_rwlock *lock, struct kernel_lock_guard *guard)
 { (void)acquire(lock, guard, 1, 0); }
+
+#if BOAROS_USER_SMP
+void kernel_rwlock_write_offer(struct kernel_rwlock *lock,struct kernel_lock_guard *guard,
+                               struct kernel_lock_offer *offer)
+{
+    *offer=(struct kernel_lock_offer){0};
+    (void)acquire_with_metadata(lock,guard,1,0,NULL,offer);
+}
+
+/* Stack waiters cannot leave the FIFO while this writer owns the lock.
+ * A reader or an ordinary writer is an ordering boundary. */
+unsigned kernel_rwlock_peek_offers(struct kernel_lock_guard *guard,
+    struct kernel_lock_offer **offers,unsigned limit)
+{
+    struct kernel_rwlock *lock=guard->lock;
+    unsigned n=0;
+    KERNEL_RAW_SCOPE(metadata,lock_metadata(lock));
+    struct kernel_lock_waiter *w=lock->pending_head;
+    for (;w && n<limit && w->offer;w=w->next)
+        offers[n++]=w->offer;
+    /* Offered operations may finish without ever owning the lock. Give
+     * the first writer beyond this batch a head start instead. */
+    if (n) prepare_next_writer(w);
+    return n;
+}
+
+void kernel_rwlock_complete_offers(struct kernel_lock_guard *guard,
+    struct kernel_lock_offer **offers,unsigned count)
+{
+    struct kernel_rwlock *lock=guard->lock;
+    KERNEL_RAW_SCOPE(metadata,lock_metadata(lock));
+    for (unsigned i=0;i<count;i++) {
+        struct kernel_lock_waiter *w=lock->pending_head;
+        if (!w || w->offer!=offers[i]) __builtin_trap();
+        lock->pending_head=w->next;
+        if (!w->next) lock->pending_tail=NULL;
+        w->offer->completed=true;
+        __atomic_store_n(&w->granted,1,__ATOMIC_RELEASE);
+        if (w->token.task && kernel_wait_notify(&w->token,KERNEL_WAIT_WOKEN)) __builtin_trap();
+    }
+}
+#endif
 
 static inline void drop_grant(struct kernel_rwlock *lock,
     struct kernel_lock_guard *guard, struct kernel_io_context *owner)
@@ -421,7 +491,13 @@ static __attribute__((noinline)) void grant_waiters(struct kernel_rwlock *lock,
                 kernel_wait_notify(&next->token, KERNEL_WAIT_WOKEN) != KERNEL_SCHEDULER_STATUS_OK)
                 __builtin_trap();
 #if BOAROS_MAX_CPUS > 1
-            if (next->write && lock->pipeline_writers) prepare_next_writer(lock);
+            if (next->write && lock->pipeline_writers) {
+                struct kernel_lock_waiter *head=lock->pending_head;
+#if BOAROS_USER_SMP
+                if (!next->offer || !head || !head->offer)
+#endif
+                    prepare_next_writer(head);
+            }
 #endif
             if (next->write || next == boundary || (lock->pending_head && lock->pending_head->write)) {
                 lock->handoff_owner = 0;

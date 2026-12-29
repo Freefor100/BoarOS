@@ -859,6 +859,16 @@ int ext4_dir_remove_checked(struct ext4_inode_ref *parent, struct ext4_dir_searc
 	bool split = second > first_end;
 	if (!split) first_end = end;
 	result = jbd_trans_prepare_checked_patch(trans, block, offset, first_end-offset, size-32U);
+	if (result == ENOTSUP) {
+		/* Another deletion from this leaf already owns the private image.
+		 * The full lookup just validated that image, not the original leaf. */
+		result = jbd_trans_get_write_access_range(trans, block, 0, size);
+		if (result) return result;
+		found->dentry = (void *)(block->data + victim);
+		if (found->previous) found->previous = (void *)(block->data + prior);
+		clear_directory_record(found);
+		return ext4_dir_mark_dirty(parent, block);
+	}
 	if (!result && split && second != size-32U)
 		result = jbd_trans_get_write_access_range(trans, block, second, end-second);
 	if (result) return result;

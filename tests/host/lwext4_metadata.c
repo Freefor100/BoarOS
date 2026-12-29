@@ -2376,6 +2376,106 @@ static int namespace_wait(void *context, uint64_t sequence, enum ext4_journal_wa
 }
 /* Ordinary operations must not synchronize unrelated work while version,
  * journal and reuse credits are still available. */
+static const char *const unlink_batch_names[] = {
+    "/drop-a", "/drop-b", "/drop-c", "/drop-d", "/drop-e", "/drop-f", "/linked"
+};
+enum { UNLINK_FILES = sizeof(unlink_batch_names)/sizeof(unlink_batch_names[0]) };
+
+static void check_batch_names(bool removed)
+{
+    for (unsigned i=0; i<=UNLINK_FILES; ++i) {
+        ext4_file file;
+        const char *path = i==UNLINK_FILES ? "/alias" : unlink_batch_names[i];
+        int result = ext4_fopen(&file, path, "r");
+        if (removed && i<UNLINK_FILES) {
+            CHECK(result==ENOENT);
+            continue;
+        }
+        unsigned char value;
+        size_t n;
+        CHECK(result==EOK && ext4_fread(&file, &value, 1, &n)==EOK && n==1);
+        CHECK(value==(i==UNLINK_FILES ? UNLINK_FILES : i+1));
+        CHECK(ext4_fclose(&file)==EOK);
+    }
+}
+
+/* The fixture has one mount writer. Let the bitmap paths distinguish its
+ * exclusive edits from unqualified accesses. */
+static unsigned batch_lock_depth;
+static void batch_lock(void *ctx) { (void)ctx; ++batch_lock_depth; }
+static void batch_unlock(void *ctx) { (void)ctx; CHECK(batch_lock_depth); --batch_lock_depth; }
+static bool batch_writer(void *ctx) { (void)ctx; return batch_lock_depth!=0; }
+static void batch_retired(void *context)
+{
+    CHECK(!ordered_retire_state_depth && batch_lock_depth);
+    ++*(unsigned *)context;
+}
+
+static void group_unlink_batch(struct ext4_fs *fs, unsigned cut)
+{
+    static const struct ext4_lock locks={
+        .lock=batch_lock, .unlock=batch_unlock, .serial_writer=batch_writer,
+        .state_lock=ordered_retire_state_lock, .state_unlock=ordered_retire_state_unlock};
+    CHECK(ext4_mount_setup_locks("/",&locks)==EOK);
+    struct ext4_journal_runtime runtime={.now_ns=group_clock};
+    CHECK(ext4_journal_group_enable("/", &runtime, 4*1024*1024)==EOK);
+    struct jbd_journal *journal=fs->jbd_journal;
+    const uint32_t root=EXT4_INODE_ROOT_INDEX;
+    struct ext4_unlink_entry entries[UNLINK_FILES];
+    unsigned retired=0;
+    for (unsigned i=0; i<UNLINK_FILES; ++i) {
+        ext4_file file;
+        size_t n;
+        unsigned char value=i+1;
+        CHECK(ext4_fopen(&file, unlink_batch_names[i], "w+")==EOK);
+        entries[i]=(struct ext4_unlink_entry){unlink_batch_names[i]+1,file.inode};
+        CHECK(i==0 || entries[i-1].inode<file.inode);
+        CHECK(ext4_fwrite(&file, &value, 1, &n)==EOK && n==1 && ext4_fclose(&file)==EOK);
+    }
+    CHECK(ext4_flink("/linked","/alias")==EOK && ext4_journal_group_drain("/")==EOK);
+    uint64_t blocks=ext4_sb_get_free_blocks_cnt(&fs->sb);
+    uint32_t inodes=ext4_get32(&fs->sb, free_inodes_count);
+    /* Fail after a private prefix. The hard link is not a final unlink. */
+    for (unsigned i=0; i<UNLINK_FILES; ++i) {
+        const char *saved=entries[i].name;
+        if (i+1<UNLINK_FILES) entries[i].name="missing";
+        int result=ext4_unlink_batch("/",root,entries,UNLINK_FILES,batch_retired,&retired);
+        entries[i].name=saved;
+        CHECK(result==(i+1<UNLINK_FILES ? ENOENT : ENOTSUP));
+        CHECK(!retired && !journal->quarantined_blocks && !journal->quarantined_inodes);
+        CHECK(ext4_sb_get_free_blocks_cnt(&fs->sb)==blocks &&
+            ext4_get32(&fs->sb, free_inodes_count)==inodes);
+        check_batch_names(false);
+    }
+    bool orphan;
+    CHECK(ext4_unlink_child_resolved("/",root,"linked",false,entries[6].inode,&orphan,
+        batch_retired,&retired)==EOK && !orphan && !retired);
+    CHECK(ext4_unlink_child_resolved("/",root,"drop-a",false,entries[0].inode,&orphan,
+        batch_retired,&retired)==EOK && !orphan && retired==1);
+    /* A hole in the first batch is bridged by the next batch. */
+    struct ext4_unlink_entry first[]={entries[1],entries[3]};
+    struct ext4_unlink_entry second[]={entries[2],entries[4],entries[5]};
+    CHECK(ext4_unlink_batch("/",root,first,2,batch_retired,&retired)==EOK && retired==2);
+    CHECK(ext4_unlink_batch("/",root,second,3,batch_retired,&retired)==EOK && retired==3);
+    CHECK(journal->quarantined_inodes==6 && journal->quarantined_blocks==6);
+    CHECK(ext4_sb_get_free_blocks_cnt(&fs->sb)==blocks+6 &&
+        ext4_get32(&fs->sb, free_inodes_count)==inodes+6);
+    for (unsigned i=0;i<6;i++) CHECK(quarantine_blocks_reuse(fs,entries[i].inode,true));
+    check_batch_names(true);
+    if (!cut) {
+        CHECK(jbd_journal_freeze(journal)==EOK && jbd_journal_select(journal));
+        disk.fail_write=disk.writes+1;
+        CHECK(jbd_journal_submit(journal)==EIO && jbd_journal_retire(journal,EIO)==EIO);
+    } else CHECK(ext4_journal_group_commit("/",true)==EOK);
+    CHECK(journal->quarantined_inodes==6);
+    if (cut<2) CHECK(fault_block_crash(&disk)==0);
+    else {
+        CHECK(ext4_journal_group_drain("/")==EOK);
+        CHECK(!journal->quarantined_blocks && !journal->quarantined_inodes);
+    }
+    printf("PASS unlink batch: rollback, alias, quarantine and cut=%u\n",cut);
+}
+
 static void group_namespace(struct ext4_fs *fs, bool unlink_files)
 {
     struct ext4_journal_runtime runtime={.now_ns=group_clock,.wait=namespace_wait};
@@ -4117,6 +4217,13 @@ int main(int argc,char **argv)
         group_recycled_placement(dev.fs,crash);if(crash)return 0;
     }
     else if(!strcmp(argv[2],"group-recycled-placement-recover"))group_recycled_placement_recover(dev.fs);
+    else if(!strcmp(argv[2],"group-unlink-batch")) {
+        CHECK(argc==4);
+        unsigned cut=strtoul(argv[3],NULL,10);
+        group_unlink_batch(dev.fs,cut);
+        if(cut<2)return 0;
+    }
+    else if(!strcmp(argv[2],"group-unlink-replay")) {CHECK(argc==4);check_batch_names(atoi(argv[3])!=0);}
     else if(!strcmp(argv[2],"group-namespace-truncate"))group_namespace(dev.fs,false);
     else if(!strcmp(argv[2],"group-namespace-unlink"))group_namespace(dev.fs,true);
     else if(!strcmp(argv[2],"group-space"))group_space(dev.fs);

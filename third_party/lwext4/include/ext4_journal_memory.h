@@ -79,6 +79,15 @@ size_t jbd_allocation_charge(size_t);
 void *jbd_alloc(struct jbd_journal *, size_t);
 void jbd_free(void *);
 enum { JBD_BUFFER_RETURN_BATCH = 8 };
+/* Once a joining operation has published, these objects no longer own
+ * journal records. Their allocation references keep the budget alive. */
+struct jbd_retired {
+    struct jbd_buf *buffers[JBD_BUFFER_RETURN_BATCH];
+    struct jbd_buf *extra;
+    void *controls[JBD_BUFFER_RETURN_BATCH];
+    unsigned buffer_count, control_count;
+};
+void jbd_return_retired(struct jbd_retired *);
 /* Consume detached merge controls and their retired image owner references. */
 void jbd_return_merged_buffers(struct jbd_buf *const *, unsigned count);
 /* Consume a detached ordered-data list and return its controls in bounded batches. */

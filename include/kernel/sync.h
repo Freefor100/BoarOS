@@ -9,6 +9,7 @@
 struct kernel_io_context;
 struct kernel_lock_guard;
 struct kernel_lock_waiter;
+struct kernel_lock_offer;
 struct kernel_mm_user_pin;
 struct kernel_page_cache_write_borrow;
 struct kernel_task;
@@ -137,6 +138,15 @@ int kernel_rwlock_try_write(struct kernel_rwlock *lock, struct kernel_lock_guard
 int kernel_rwlock_try_upgrade(struct kernel_lock_guard *guard);
 void kernel_rwlock_read(struct kernel_rwlock *lock, struct kernel_lock_guard *guard);
 void kernel_rwlock_write(struct kernel_rwlock *lock, struct kernel_lock_guard *guard);
+#if BOAROS_USER_SMP
+/* Only offers at the head of the writer queue may be completed on behalf
+ * of their callers. The holder must finish borrowing them before release.
+ * A completed caller resumes without a guard. */
+struct kernel_lock_offer { bool queued, completed; };
+void kernel_rwlock_write_offer(struct kernel_rwlock *,struct kernel_lock_guard *,struct kernel_lock_offer *);
+unsigned kernel_rwlock_peek_offers(struct kernel_lock_guard *,struct kernel_lock_offer **,unsigned);
+void kernel_rwlock_complete_offers(struct kernel_lock_guard *,struct kernel_lock_offer **,unsigned);
+#endif
 void kernel_lock_release(struct kernel_lock_guard *guard);
 int kernel_lock_held(const struct kernel_rwlock *lock, int write);
 static inline struct kernel_io_context *kernel_no_reclaim_io_begin(void)

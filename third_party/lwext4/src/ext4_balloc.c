@@ -204,6 +204,7 @@ static int release_bitmap_range(struct ext4_block_group_ref *group,
     struct jbd_trans *trans=NULL;
     struct ext4_block block;
     uint32_t size=fs->bdev->lg_bsize;
+    bool reuse=false;
 #if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
     uint32_t bytes=ext4_get32(sb,blocks_per_group)/8U;
     if (count && count<=32 && first+count<=bytes*8U &&
@@ -211,19 +212,21 @@ static int release_bitmap_range(struct ext4_block_group_ref *group,
         (ext4_fs_serial_writer(fs) || (fs->os_locks && fs->os_locks->resource_acquire)) &&
         ext4_sb_feature_ro_com(sb,EXT4_FRO_COM_METADATA_CSUM))
         trans=ext4_current_trans(fs);
+    uint32_t offset=(first/8U)&~31U;
+    uint32_t end=((first+count+255U)/256U)*32U;
+    if (trans) reuse=jbd_trans_checked_bitmap_view(trans,&block,lba,
+        block_bitmap_key(group),offset,end-offset);
 #endif
-    int rc=trans ? ext4_block_get_range(fs->bdev,&block,lba,0,size,EXT4_BLOCK_READ) :
+    int rc=reuse ? EOK : trans ? ext4_block_get_range(fs->bdev,&block,lba,0,size,EXT4_BLOCK_READ) :
         ext4_trans_block_get(fs->bdev,&block,lba);
     if (rc) return rc;
-    if (!block_bitmap_checked(group,&block)) {
+    if (!reuse && !block_bitmap_checked(group,&block)) {
         rc=EUCLEAN;
         goto out;
     }
 #if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
     if (trans) {
-        uint32_t offset=(first/8U)&~31U;
-        uint32_t end=((first+count+255U)/256U)*32U;
-        rc=jbd_trans_prepare_checked_patch(trans,&block,offset,end-offset,UINT32_MAX);
+        if (!reuse) rc=jbd_trans_prepare_checked_patch(trans,&block,offset,end-offset,UINT32_MAX);
         if (!rc) {
             uint32_t checksum=block_bitmap_stored_checksum(sb,bg);
             for (uint32_t bit=first;bit<first+count;) {
@@ -252,7 +255,7 @@ static int release_bitmap_range(struct ext4_block_group_ref *group,
     ext4_balloc_set_bitmap_csum(sb,bg,block.data);
     rc=ext4_trans_set_tree_dirty(&block,block_bitmap_key(group));
 out:;
-    int release=ext4_block_set(fs->bdev,&block);
+    int release=reuse ? EOK : ext4_block_set(fs->bdev,&block);
     return rc ? rc : release;
 }
 

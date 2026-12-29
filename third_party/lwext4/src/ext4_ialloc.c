@@ -313,30 +313,35 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	struct ext4_block b;
 	uint32_t bytes = inode_bitmap_bytes(sb);
 	struct jbd_trans *trans = inode_bitmap_transaction(fs, bytes);
-	rc = trans ? ext4_block_get_range(fs->bdev, &b, bitmap_block_addr, 0, bytes, EXT4_BLOCK_READ) :
+	uint32_t index_in_group = ext4_ialloc_inode_to_bgidx(sb, index);
+	bool reuse = false;
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+	if (trans) reuse = jbd_trans_checked_bitmap_view(trans, &b, bitmap_block_addr,
+		inode_bitmap_key(&bg_ref), (index_in_group / 8U) & ~31U, 32);
+#endif
+	rc = reuse ? EOK : trans ? ext4_block_get_range(fs->bdev, &b, bitmap_block_addr, 0, bytes, EXT4_BLOCK_READ) :
 	    ext4_trans_block_get_range(fs->bdev, &b, bitmap_block_addr, 0, bytes);
 	if (rc != EOK) {
 		ext4_fs_put_block_group_ref(&bg_ref);
 		return rc;
 	}
 
-	uint32_t index_in_group = ext4_ialloc_inode_to_bgidx(sb, index);
-	if (!inode_bitmap_checked(&bg_ref, &b) ||
+	if ((!reuse && !inode_bitmap_checked(&bg_ref, &b)) ||
 	    !ext4_bmap_is_bit_set(b.data, index_in_group)) {
 		ext4_dbg(DEBUG_IALLOC,
 			DBG_WARN "Invalid inode bitmap or unallocated inode."
 			"Group: %" PRIu32"\n",
 			bg_ref.index);
-		ext4_block_set(bg_ref.fs->bdev, &b);
+		if (!reuse) ext4_block_set(bg_ref.fs->bdev, &b);
 		ext4_fs_put_block_group_ref(&bg_ref);
 		return EUCLEAN;
 	}
 
     rc = jbd_trans_quarantine(fs, index, 1, true);
-    bool single_bit = false;
-    if (rc == EOK) rc = inode_bitmap_prepare(trans, &b, index_in_group, bytes, &single_bit);
+    bool single_bit = reuse;
+    if (rc == EOK && !reuse) rc = inode_bitmap_prepare(trans, &b, index_in_group, bytes, &single_bit);
     if (rc != EOK) {
-        ext4_block_set(fs->bdev, &b);
+        if (!reuse) ext4_block_set(fs->bdev, &b);
         ext4_fs_put_block_group_ref(&bg_ref);
         return rc;
     }
@@ -344,7 +349,7 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	ext4_bmap_bit_clr(b.data, index_in_group);
 	/* Put back the block with bitmap */
 	rc = inode_bitmap_dirty(&bg_ref, &b, index_in_group, single_bit, bytes);
-	int release = ext4_block_set(fs->bdev, &b);
+	int release = reuse ? EOK : ext4_block_set(fs->bdev, &b);
 	if (!rc) rc = release;
 	if (rc != EOK) {
 		/* Error in saving bitmap */

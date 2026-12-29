@@ -14,6 +14,9 @@
 #include <kernel/bpf.h>
 #include <kernel/credentials.h>
 #include <kernel/io_context.h>
+#if BOAROS_USER_SMP
+#include <kernel/task_state.h>
+#endif
 #include <kernel/irq.h>
 #include <kernel/errno.h>
 #include <kernel/swap.h>
@@ -1001,7 +1004,8 @@ static void namespace_inode_lock(struct kernel_vfs_node *node,
         kernel_vfs_node_lock(node, guard, 1);
 }
 static __attribute__((noinline)) int path_walk_change_mode(struct vfs_path_walk *walk,
-    struct kernel_vfs_path *path, int write, int use_local_directory, int parallel)
+    struct kernel_vfs_path *path, int write, int use_local_directory, int parallel,
+    struct kernel_lock_offer *offer)
 {
     struct kernel_vfs_mount *mount=path->file.mount;
     struct kernel_vfs_instance *instance=mount->private_data;
@@ -1035,7 +1039,16 @@ static __attribute__((noinline)) int path_walk_change_mode(struct vfs_path_walk 
         kernel_service_scope_begin(&walk->service);
 #endif
     if (write) kernel_vfs_mutation_lock(mount,&walk->mutation);
-    namespace_node_lock(node,&walk->guard,write);
+#if BOAROS_USER_SMP
+    if (offer) {
+        kernel_rwlock_write_offer(&node->namespace_lock,&walk->guard.lock,offer);
+        if (offer->completed) return 0;
+        namespace_write_begin(&walk->guard,&node->namespace_seq);
+    } else
+#else
+    (void)offer;
+#endif
+        namespace_node_lock(node,&walk->guard,write);
     walk->mount=mount;
     walk->directory=node;
     return instance->quiescing ? -KERNEL_EIO : 0;
@@ -1054,7 +1067,7 @@ static inline int path_walk_select_mode(struct vfs_path_walk *walk,
         if (write && !parallel) serial_namespace_write_begin(instance, &walk->guard);
         return 0;
     }
-    return path_walk_change_mode(walk,path,write,use_local_directory,parallel);
+    return path_walk_change_mode(walk,path,write,use_local_directory,parallel,NULL);
 }
 static int path_walk_select(struct vfs_path_walk *walk,struct kernel_vfs_path *path)
 { return path_walk_select_mode(walk,path,0,0); }
@@ -7836,6 +7849,103 @@ static bool unlink_exclusive_name(struct kernel_vfs_path *path, struct kernel_vf
         !entry->mountpoints;
 }
 
+#if BOAROS_USER_SMP
+/* An observer may have registered since admission. The callers still
+ * own their individual identities until we complete their offers. */
+static void notify_unlink_batch(struct vfs_unlink_item *first,
+    struct kernel_lock_offer **offers,unsigned count)
+{
+    struct kernel_io_context *io=kernel_io_context_inline();
+    const struct kernel_file_io_actor *saved=io->file_actor;
+    struct kernel_file_io_actor actor={0};
+    for (unsigned i=0;i<count;i++) {
+        struct vfs_unlink_item *item=i ? (struct vfs_unlink_item *)offers[i-1] : first;
+        struct kernel_task *caller=item->caller;
+        actor.task=caller;
+        actor.pid=caller->group_leader->identities[KERNEL_PID_TGID].identity;
+        actor.tid=caller->identities[KERNEL_PID_TID].identity;
+        io->file_actor=&actor;
+        notify_child(item->parent,item->name,VFS_NOTIFY_DELETE,&item->leaf->file,NULL);
+    }
+    io->file_actor=saved;
+}
+
+/* The waiters already resolved and pinned their parents. Borrow only a
+ * consecutive prefix of plain removals from this writer's FIFO. All
+ * credentials, names and victim pins survive until the caller wakes. */
+static __attribute__((noinline)) bool unlink_waiting_names(
+    struct kernel_lock_guard *writer,struct vfs_unlink_item *first)
+{
+    struct kernel_lock_offer *offers[VFS_UNLINK_BATCH-1];
+    unsigned waiting=kernel_rwlock_peek_offers(writer,offers,VFS_UNLINK_BATCH-1);
+    if (!waiting) return false;
+    struct kernel_vfs_path *parent=first->parent;
+    struct kernel_vfs_node *dir=parent->file.private_data;
+    struct kernel_vfs_instance *instance=dir->instance;
+    if (dir->unlinked || kernel_vfs_mount_is_readonly(parent->file.mount) ||
+        __atomic_load_n(&instance->notify_ops,__ATOMIC_ACQUIRE) || fanotify_ops(instance) ||
+        inode_permission(dir,KERNEL_VFS_MAY_EXEC,1,false)) return false;
+    struct vfs_unlink_item *batch[VFS_UNLINK_BATCH];
+    unsigned count=0, locked=0;
+    bool done=false;
+    {
+        KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+        for (unsigned i=0;i<=waiting;i++) {
+            struct vfs_unlink_item *item=i ? (struct vfs_unlink_item *)offers[i-1] : first;
+            if (item->parent->file.mount!=parent->file.mount ||
+                item->parent->dentry!=parent->dentry || item->credentials!=first->credentials)
+                break;
+            struct kernel_vfs_dentry *entry=find_child_name(parent->dentry,item->name,item->length);
+            if (!entry || !entry->cached || entry->mountpoints ||
+                (entry->file.mode & KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFREG ||
+                __atomic_load_n(&entry->references,__ATOMIC_ACQUIRE)!=1 || dentry_acquire(entry))
+                break;
+            path_init(item->leaf,parent->file.mount,entry,true,true);
+            /* I/O lock order follows node address. A duplicate inode is never
+             * eligible for exclusive retirement, including two hard links. */
+            uintptr_t key=(uintptr_t)entry->file.private_data;
+            unsigned j=count;
+            while (j && (uintptr_t)batch[j-1]->leaf->file.private_data>key) {
+                batch[j]=batch[j-1];
+                j--;
+            }
+            batch[j]=item;
+            count++;
+        }
+    }
+    if (count<2) goto out;
+    for (unsigned i=0;i<count;i++) {
+        struct vfs_unlink_item *item=batch[i];
+        struct kernel_vfs_node *node=item->leaf->file.private_data;
+        if ((i && kernel_vfs_file_inode(&batch[i-1]->leaf->file)==node->inode) ||
+            !kernel_rwlock_try_write(&node->io_lock,item->inode)) goto out;
+        locked++;
+        if (directory_mutation_allowed(parent,item->leaf) ||
+            !unlink_exclusive_name(item->leaf,node)) goto out;
+    }
+    if (!instance->ops->remove_batch(batch,count)) goto out;
+    {
+        KERNEL_TASK_LOCK_SCOPE(state,&kernel_vfs_state_lock);
+        for (unsigned i=0;i<count;i++)
+            if (detach_path(batch[i]->leaf->dentry)) __builtin_trap();
+    }
+    done=true;
+out:
+    while (locked) kernel_lock_scope_release(batch[--locked]->inode);
+    if (done) {
+        if (__atomic_load_n(&instance->notify_ops,__ATOMIC_ACQUIRE) || fanotify_ops(instance))
+            notify_unlink_batch(first,offers,count);
+        kernel_rwlock_complete_offers(writer,offers,count-1);
+    }
+    else for (unsigned i=0;i<count;i++) {
+        struct kernel_vfs_path *leaf=batch[i]->leaf;
+        dentry_release(&leaf->dentry);
+        leaf->references=0;
+    }
+    return done;
+}
+#endif
+
 int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
                          struct kernel_vfs_path *root, const char *input,
                          int directory)
@@ -7864,7 +7974,23 @@ int kernel_vfs_unlink_at(struct kernel_vfs_path *start,
         (void)kernel_vfs_path_release(&parent);
         return !directory ? -KERNEL_EISDIR : special == 1 ? -KERNEL_EINVAL : -KERNEL_ENOTEMPTY;
     }
-    result=path_walk_select_mode(&walk,parent,1,0);
+#if BOAROS_USER_SMP
+    struct kernel_vfs_node *dir=parent->file.private_data;
+    struct kernel_task *caller=arch_current_thread_get();
+    if (!directory && !trailing && dir->instance->ops->remove_batch &&
+        caller && caller->arch.user_mode && !caller->io_context.file_actor &&
+        namespace_is_parallel(dir->instance) && !kernel_lock_held(&dir->namespace_lock,0)) {
+        struct vfs_unlink_item item={.caller=caller,.parent=parent,.leaf=&leaf,.credentials=kernel_credentials_current(),
+            .name=name,.length=lookup.name_length,.inode=&inode_guard,.disposal=&disposal};
+        result=path_walk_change_mode(&walk,parent,1,0,1,&item.offer);
+        if (!result && (item.offer.completed ||
+            (item.offer.queued && unlink_waiting_names(&walk.guard.lock,&item)))) {
+            path=&leaf;
+            goto Finish;
+        }
+    } else
+#endif
+        result=path_walk_select_mode(&walk,parent,1,0);
     if (result) goto Finish;
     if (!directory && kernel_vfs_mount_is_readonly(parent->file.mount)) {
         result = -KERNEL_EROFS;
@@ -8109,7 +8235,7 @@ static int rename_parent(struct kernel_vfs_path *start,
         int result = kernel_vfs_path_acquire(base);
         if (!result) {
             *parent=base;
-            result=path_walk_select_mode(walk,base,removing && !*special,0);
+            if (!removing || *special) result=path_walk_select_mode(walk,base,0,0);
             if (result && kernel_vfs_path_release(parent)) __builtin_trap();
         }
         return result;

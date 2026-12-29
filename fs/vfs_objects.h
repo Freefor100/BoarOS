@@ -245,6 +245,20 @@ enum kernel_vfs_exchange_support {
     KERNEL_VFS_EXCHANGE_LAYER,
 };
 
+#if BOAROS_USER_SMP
+#define VFS_UNLINK_BATCH 4U
+struct vfs_unlink_item {
+    struct kernel_lock_offer offer;
+    struct kernel_task *caller;
+    struct kernel_vfs_path *parent, *leaf;
+    const struct kernel_credentials *credentials;
+    const char *name;
+    size_t length;
+    struct kernel_lock_guard *inode;
+    struct kernel_page_cache_disposal *disposal;
+};
+#endif
+
 /* 回调返回负 errno；close_node 只释放私有 handle，不等待设备。
  * 后端分配的 node 必须位于同一堆对象首部，发布后由通用层回收。 */
 struct kernel_vfs_backend {
@@ -452,6 +466,9 @@ struct kernel_vfs_backend {
     int (*remove_resolved)(struct kernel_vfs_mount *, uint64_t parent_inode,
         const char *name, struct kernel_vfs_node *target, bool directory, bool exclusive,
         struct kernel_page_cache_disposal *);
+#if BOAROS_USER_SMP
+    bool (*remove_batch)(struct vfs_unlink_item **,unsigned);
+#endif
     void (*release_unlinked)(struct kernel_vfs_node *node);
     int (*read_directory)(struct kernel_vfs_file *, struct kernel_vfs_dir_batch *);
     int (*dir_entry)(struct kernel_vfs_file *file,

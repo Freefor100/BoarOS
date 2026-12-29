@@ -28,6 +28,15 @@ for block in 1024 4096; do
     "$work/probe" "$work/disk.img" seed
     "$work/probe" "$work/disk.img" operation-context
     cp "$work/disk.img" "$work/base.img"
+    if [ -z "${GROUP_TEST_CASE:-}" ] || [ "$GROUP_TEST_CASE" = unlink-batch ]; then
+        for cut in 0 1 2; do
+            cp "$work/base.img" "$work/unlink.img"
+            "$work/probe" "$work/unlink.img" group-unlink-batch "$cut"
+            "$work/probe" "$work/unlink.img" group-unlink-replay "$cut"
+            e2fsck -fn "$work/unlink.img" > "$work/fsck.log" 2>&1 || { cat "$work/fsck.log" >&2; exit 1; }
+        done
+    fi
+    if [ "${GROUP_TEST_CASE:-}" = unlink-batch ]; then continue; fi
     if [ "${GROUP_TEST_CASE:-}" != ordered-release ]; then
         cp "$work/base.img" "$work/placement.img"
         "$work/probe" "$work/placement.img" group-recycled-placement
