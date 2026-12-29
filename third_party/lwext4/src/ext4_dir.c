@@ -671,11 +671,8 @@ int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
 	return rc == EOK ? cleanup : rc;
 }
 
-int ext4_dir_remove_found(struct ext4_inode_ref *parent,
-                         struct ext4_dir_search_result *result)
+static void clear_directory_record(struct ext4_dir_search_result *result)
 {
-	int recorded = ext4_operation_record_inode(parent->fs, parent->index, true);
-	if (recorded) return recorded;
 	/* Invalidate entry */
 	ext4_dir_en_set_inode(result->dentry, 0);
 
@@ -685,7 +682,14 @@ int ext4_dir_remove_found(struct ext4_inode_ref *parent,
 		uint16_t removed = ext4_dir_en_get_entry_len(result->dentry);
 		ext4_dir_en_set_entry_len(result->previous, length + removed);
 	}
+}
 
+int ext4_dir_remove_found(struct ext4_inode_ref *parent,
+                         struct ext4_dir_search_result *result)
+{
+	int recorded = ext4_operation_record_inode(parent->fs, parent->index, true);
+	if (recorded) return recorded;
+	clear_directory_record(result);
 	return ext4_dir_mark_dirty(parent, &result->block);
 }
 
@@ -821,6 +825,62 @@ static const uint32_t directory_crc_suffix[128] = {
 	0x4362e151U, 0xfe70ba71U,
 };
 
+static uint32_t patch_leaf_checksum(uint32_t checksum, const uint8_t *baseline, const struct ext4_block *block,
+                                     uint32_t size, uint32_t offset, uint32_t length)
+{
+	uint32_t limit = offset + length;
+	const uint32_t records_end = size - sizeof(struct ext4_dir_entry_tail);
+	if (limit > records_end) limit = records_end;
+	uint32_t suffix = records_end - limit;
+	uint32_t factor = suffix ? directory_crc_suffix[suffix / 32U] : 0x80000000U;
+	return ext4_crc32c_replace(checksum, baseline + offset, block->data + offset,
+		limit - offset, factor);
+}
+
+int ext4_dir_remove_checked(struct ext4_inode_ref *parent, struct ext4_dir_search_result *found)
+{
+	struct ext4_block *block = &found->block;
+	struct jbd_trans *trans = ext4_current_trans(parent->fs);
+	uint32_t size = parent->fs->bdev->lg_bsize;
+	const uint8_t *base = block->data;
+	uint32_t victim = (const uint8_t *)found->dentry - base;
+	uint32_t prior = found->previous ? (const uint8_t *)found->previous - base : victim;
+	uint32_t offset = prior & ~31U, end = (victim + 8U + 31U) & ~31U;
+	uint64_t key = ext4_fs_tree_check_key(parent, EXT4_TREE_DIRECTORY_LEAF);
+	int result = ext4_operation_record_inode(parent->fs, parent->index, true);
+	if (result) return result;
+	/* The lookup validated the record chain. Keep its proof, but reset
+	 * the insertion hint because the new hole may precede it. */
+	uint32_t layout = __atomic_load_n(&block->payload->directory_layout, __ATOMIC_ACQUIRE);
+	/* Only the two headers change. After repeated removals the preceding
+	 * record can span most of the block. Keep adjacent journal units together. */
+	uint32_t first_end = (prior + 8U + 31U) & ~31U;
+	uint32_t second = victim & ~31U;
+	bool split = second > first_end;
+	if (!split) first_end = end;
+	result = jbd_trans_prepare_checked_patch(trans, block, offset, first_end-offset, size-32U);
+	if (!result && split && second != size-32U)
+		result = jbd_trans_get_write_access_range(trans, block, second, end-second);
+	if (result) return result;
+	found->dentry = (void *)(block->data + victim);
+	if (found->previous) found->previous = (void *)(block->data + prior);
+	clear_directory_record(found);
+	uint32_t sum = to_le32(EXT4_DIRENT_TAIL(base, size)->checksum);
+	sum = patch_leaf_checksum(sum, base, block, size, offset, first_end-offset);
+	if (split) sum = patch_leaf_checksum(sum, base, block, size, second, end-second);
+	EXT4_DIRENT_TAIL(block->data, size)->checksum = to_le32(sum);
+	result = ext4_trans_set_tree_dirty_range(block, offset, first_end-offset, key);
+	if (!result && split)
+		result = ext4_trans_set_tree_dirty_range(block, second, end-second, key);
+	if (!result && end<size)
+		result = ext4_trans_set_tree_dirty_range(block, size-32U, 32U, key);
+	if (!result && (layout & DIRECTORY_LAYOUT_MASK) ==
+		(size | (directory_name_mask(&parent->fs->sb) == UINT8_MAX)))
+		__atomic_store_n(&block->payload->directory_layout,
+			layout & (DIRECTORY_LAYOUT_MASK | DIRECTORY_LAYOUT_CHECKED), __ATOMIC_RELAXED);
+	return result;
+}
+
 int ext4_dir_insert_checked_leaf(struct ext4_inode_ref *parent, ext4_fsblk_t lba,
 	struct ext4_inode_ref *child, const char *name, uint32_t name_len, struct jbd_trans *trans)
 {
@@ -854,13 +914,8 @@ int ext4_dir_insert_checked_leaf(struct ext4_inode_ref *parent, ext4_fsblk_t lba
 	write_directory_slot(&fs->sb, block.data, &slot, child, name, name_len);
 	uint32_t checksum;
 	if (size <= 4096U) {
-		uint32_t limit = offset + length;
-		if (limit > records_end) limit = records_end;
-		uint32_t suffix = records_end - limit;
-		uint32_t factor = suffix ? directory_crc_suffix[suffix / 32U] : 0x80000000U;
-		uint32_t accepted = to_le32(EXT4_DIRENT_TAIL(baseline, size)->checksum);
-		checksum = ext4_crc32c_replace(accepted, baseline + offset, block.data + offset,
-			limit - offset, factor);
+		checksum = patch_leaf_checksum(to_le32(EXT4_DIRENT_TAIL(baseline, size)->checksum),
+			baseline, &block, size, offset, length);
 	} else {
 		checksum = ext4_crc32c(ext4_dir_csum_seed(parent), baseline, start);
 		checksum = ext4_crc32c(checksum, block.data + start, end - start);

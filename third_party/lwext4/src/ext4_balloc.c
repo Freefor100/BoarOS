@@ -373,7 +373,12 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 	/* Load block group reference */
 	struct ext4_block_group_ref bg_ref;
 	while (bg_first <= bg_last) {
-		rc = ext4_fs_get_block_group_ref_accounting(fs, bg_first, &bg_ref);
+		struct ext4_operation *op = ext4_current_operation(fs);
+		struct ext4_block_group_ref *next = op ? op->retiring_group : NULL;
+		/* The inline extent and inode share the already qualified group. */
+		rc = next && next->index == bg_first ?
+			ext4_fs_get_block_group_ref_claim(fs, bg_first, &bg_ref) :
+			ext4_fs_get_block_group_ref_accounting(fs, bg_first, &bg_ref);
 		if (rc != EOK)
 			return rc;
 
@@ -417,8 +422,6 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 
 		/* A final unlink updates both bitmaps under one group writer.
 		 * Transfer the private descriptor loan for a single checksum. */
-		struct ext4_operation *op = ext4_current_operation(fs);
-		struct ext4_block_group_ref *next = op ? op->retiring_group : NULL;
 		if (next && next->index == bg_first && !next->fs && !count)
 			*next = bg_ref;
 		else {

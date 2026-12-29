@@ -95,23 +95,43 @@ static inline void journal_publication_locked(struct ext4_buf *buf, struct ext4_
     redundant->payload = NULL;
 }
 
-bool ext4_bcache_patch_current(struct ext4_block *block, unsigned owners,
+static inline bool patch_current_locked(struct ext4_block *block, unsigned owners,
     const struct ext4_block_patch *patches, unsigned count, uint64_t tree_key,
     uint32_t directory_layout, bool return_duplicate)
 {
     struct ext4_buf *buf = block->buf;
     struct ext4_block_payload *payload = block->payload;
+    if (buf->current_payload != payload ||
+        __atomic_load_n(&payload->references, __ATOMIC_ACQUIRE) != owners)
+        return false;
+    /* The lock excludes new borrows and in-lock record copies. */
+    for (unsigned i = 0; i < count; i++)
+        memcpy(payload->data + patches[i].offset, patches[i].data, patches[i].length);
+    publish_verification(payload, tree_key, directory_layout);
+    advance_version(buf);
+    journal_publication_locked(buf, return_duplicate ? block : NULL);
+    return true;
+}
+
+bool ext4_bcache_patch_joined_locked(struct ext4_block *block,
+    const struct ext4_block_patch *patches, unsigned count, uint64_t key, uint32_t layout)
+{
+    struct ext4_block_payload *payload = block->payload;
+    if (!patch_current_locked(block,4,patches,count,key,layout,true)) return false;
+    /* Three running owners remain. Never call a release callback here. */
+    if (ext4_block_payload_drop(payload)) __builtin_trap();
+    return true;
+}
+
+bool ext4_bcache_patch_current(struct ext4_block *block, unsigned owners,
+    const struct ext4_block_patch *patches, unsigned count, uint64_t tree_key,
+    uint32_t directory_layout, bool return_duplicate)
+{
+    struct ext4_block_payload *payload = block->payload;
     {
-        KERNEL_TASK_LOCK_SCOPE(guard, &buf->bc->metadata);
-        if (buf->current_payload != payload ||
-            __atomic_load_n(&payload->references, __ATOMIC_ACQUIRE) != owners)
-            return false;
-        /* The lock excludes new borrows and in-lock record copies. */
-        for (unsigned i = 0; i < count; i++)
-            memcpy(payload->data + patches[i].offset, patches[i].data, patches[i].length);
-        publish_verification(payload, tree_key, directory_layout);
-        advance_version(buf);
-        journal_publication_locked(buf, return_duplicate ? block : NULL);
+        KERNEL_TASK_LOCK_SCOPE(guard, &block->buf->bc->metadata);
+        if (!patch_current_locked(block,owners,patches,count,tree_key,directory_layout,
+                                  return_duplicate)) return false;
     }
     if (return_duplicate) ext4_block_payload_put(payload);
     return true;

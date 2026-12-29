@@ -3059,7 +3059,7 @@ static int jbd_claim_versions(struct jbd_trans *trans,bool apply)
 /* The running group owns both its image and its descriptor. Together with
  * the cache and the edit's baseline these account for all four references
  * when neither version has an outstanding observer. */
-static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running)
+static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running, bool locked)
 {
     struct ext4_block_payload *current = jb->block.payload;
     if (current != &running->after->payload || current != running->block.payload ||
@@ -3067,7 +3067,8 @@ static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running)
         __atomic_load_n(&jb->after->payload.references, __ATOMIC_ACQUIRE) != 1)
         return false;
     uint32_t size = jb->trans->journal->block_size, end = size / 32;
-    struct ext4_block_patch patches[2];
+    /* An unlink can touch two disjoint directory headers and the checksum. */
+    struct ext4_block_patch patches[3];
     uint32_t bytes = 0;
     unsigned count = 0;
     if (jb->patch_end) {
@@ -3090,8 +3091,45 @@ static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running)
     }
     uint32_t directory = jb->checked_tree ?
         __atomic_load_n(&jb->after->payload.directory_layout, __ATOMIC_RELAXED) : 0;
+    if (locked) return count && ext4_bcache_patch_joined_locked(&jb->block,patches,count,
+        jb->checked_tree,directory);
     return count && ext4_bcache_patch_current(&jb->block, 4, patches, count,
         jb->checked_tree, directory, true);
+}
+
+/* The journal state writer has validated every private version. Merge a
+ * bounded prefix of small, single-span edits under one cache guard. Stop
+ * before any ownership transfer, allocation, release callback or full copy. */
+static unsigned join_small_edits(struct jbd_trans *trans, struct jbd_trans *running,
+                                 struct jbd_buf *super, struct jbd_buf **retired)
+{
+    struct ext4_bcache *cache=trans->operation.fs->bdev->bc;
+    unsigned n=0, budget=1024;
+    /* Concurrent directories have a separate superblock image in front of
+     * the bitmap edits. Its counter merge belongs to the ordinary pass. */
+    struct jbd_buf *jb=TAILQ_FIRST(&trans->buf_queue);
+    if (super && jb==super) jb=TAILQ_NEXT(jb,buf_node);
+    if (!jb || !jb->patch_end) return 0;
+    KERNEL_TASK_LOCK_SCOPE(guard,&cache->metadata);
+    while (n<JBD_BUFFER_RETURN_BATCH-1U) {
+        if (!jb || !jb->patch_end || !jb->private_access || !jb->modified ||
+            jb->before || jb->reserved_rec || jb->block.buf->bc!=cache) break;
+        struct jbd_block_rec *rec=jb->block_rec;
+        if (!rec || rec->trans!=running) break;
+        struct jbd_buf *old=TAILQ_LAST(&rec->dirty_buf_queue,jbd_buf_dirty);
+        unsigned length=(jb->patch_end-jb->patch_first)*32U;
+        if (length>budget || !old || old->trans!=running || old->accepted_super ||
+            jb->block.buf->end_write_arg!=old || jb->block.buf->end_write!=jbd_trans_end_write ||
+            !jbd_patch_running(jb,old,true)) break;
+        budget-=length;
+        jbd_put_private_record_state_held(trans->journal,rec);
+        struct jbd_buf *next=TAILQ_NEXT(jb,buf_node);
+        TAILQ_REMOVE(&trans->buf_queue,jb,buf_node);
+        trans->data_cnt--;
+        retired[n++]=jb;
+        jb=next;
+    }
+    return n;
 }
 
 static int jbd_publish_reused_metadata(struct jbd_trans *trans, struct jbd_trans *running)
@@ -3232,7 +3270,8 @@ static int jbd_publish_private(struct jbd_trans *trans, struct jbd_trans *runnin
     }
     struct jbd_trans *owner = running ? running : trans;
     struct jbd_buf *retired[JBD_BUFFER_RETURN_BATCH];
-    unsigned retired_count = 0;
+    unsigned retired_count = running && trans->operation.retiring_inode ?
+        join_small_edits(trans,running,super,retired) : 0;
     struct jbd_buf *next_jb;
     TAILQ_FOREACH_SAFE(jb, &trans->buf_queue, buf_node, next_jb) {
         if (!jb->private_access || !jb->modified) continue;
@@ -3261,7 +3300,7 @@ static int jbd_publish_private(struct jbd_trans *trans, struct jbd_trans *runnin
         struct ext4_buf *buf = jb->block.buf;
         struct jbd_buf *old = running ? TAILQ_LAST(&rec->dirty_buf_queue, jbd_buf_dirty) : NULL;
         bool joining = old && old->trans == running;
-        bool patched = joining && jbd_patch_running(jb, old);
+        bool patched = joining && jbd_patch_running(jb, old, false);
         if (!patched) {
             /* A checked partial edit was validated against its original
              * baseline. Its initialized clean bytes are still current. */

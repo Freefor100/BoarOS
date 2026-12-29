@@ -295,6 +295,8 @@ int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref);
  */
 int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 			  struct ext4_inode_ref *ref);
+/* The transaction already holds this inode writer in resource order. */
+int ext4_fs_get_inode_ref_held(struct ext4_fs *, uint32_t, struct ext4_inode_ref *);
 enum ext4_tree_block_type {
     EXT4_TREE_DIRECTORY_LEAF, EXT4_TREE_DIRECTORY_INDEX, EXT4_TREE_EXTENT,
     EXT4_TREE_INODE_BITMAP, EXT4_TREE_BLOCK_BITMAP,

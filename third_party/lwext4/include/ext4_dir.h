@@ -291,6 +291,10 @@ int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
  * result and must relocate dentry after any rearrangement of that block. */
 int ext4_dir_remove_found(struct ext4_inode_ref *parent,
                          struct ext4_dir_search_result *result);
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+/* Upgrade a checked read loan held under the parent writer. */
+int ext4_dir_remove_checked(struct ext4_inode_ref *, struct ext4_dir_search_result *);
+#endif
 
 /**@brief Try to insert entry to concrete data block.
  * @param sb           Superblock

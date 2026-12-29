@@ -306,6 +306,10 @@ struct ext4_running_patch {
 };
 /* Both running records are checked before either is modified. */
 bool ext4_bcache_patch_running(const struct ext4_running_patch *, unsigned count);
+/* Called under cache metadata protection. The running record retains its
+ * payload when the duplicate descriptor is returned. */
+bool ext4_bcache_patch_joined_locked(struct ext4_block *, const struct ext4_block_patch *,
+    unsigned count, uint64_t tree_key, uint32_t directory_layout);
 /* A merge may also return the duplicate loan after publishing the patch. */
 bool ext4_bcache_patch_current(struct ext4_block *block, unsigned owners,
     const struct ext4_block_patch *patches, unsigned count, uint64_t tree_key,

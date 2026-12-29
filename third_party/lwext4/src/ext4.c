@@ -4298,11 +4298,16 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
     bool nojournal = !mp->fs.jbd_journal;
     bool reuse_dirent = parent_inode && (private_refs || nojournal);
     bool read_parent = caller_transaction && target->reuse_parent;
+    bool checked_leaf = false;
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+    checked_leaf = read_parent && parent_inode <= (UINT32_MAX >> 3) &&
+        mp->fs.bdev->lg_bsize <= 4096 && ext4_sb_feature_ro_com(&mp->fs.sb, EXT4_FRO_COM_METADATA_CSUM);
+#endif
     bool publishing = false;
     size_t prefix = parent_inode ? 0 : strlen(mp->name);
     if (reuse_dirent) {
         /* The caller owns the private metadata operation and the parent
-         * namespace. Resolve and keep its writable dirent through removal. */
+         * namespace. Keep the checked dirent loan through removal. */
         if (mp->fs.super_replay_required) {
             if (!target) EXT4_MP_UNLOCK(mp);
             return EUCLEAN;
@@ -4320,6 +4325,7 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         /* Removing a non-directory changes the leaf and the parent's times,
          * but not its link count or layout. Both inode writers are held. */
         r = read_parent ? ext4_fs_get_inode_ref_read(&mp->fs, parent_inode, &parent) :
+            caller_transaction ? ext4_fs_get_inode_ref_held(&mp->fs, parent_inode, &parent) :
                           ext4_fs_get_inode_ref(&mp->fs, parent_inode, &parent);
         if (r != EOK) goto Finish;
         if (!ext4_inode_get_links_cnt(parent.inode) ||
@@ -4328,13 +4334,14 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
             goto Finish;
         }
         len = strlen(path);
-        r = ext4_dir_find_entry(&found, &parent, path, len, true);
+        r = ext4_dir_find_entry(&found, &parent, path, len, !checked_leaf);
         if (r != EOK) goto Finish;
         if (target && ext4_dir_en_get_inode(found.dentry) != target->inode) {
             r = EUCLEAN;
             goto Finish;
         }
-        r = ext4_fs_get_inode_ref(&mp->fs, ext4_dir_en_get_inode(found.dentry), &child);
+        r = caller_transaction ? ext4_fs_get_inode_ref_held(&mp->fs, target->inode, &child) :
+            ext4_fs_get_inode_ref(&mp->fs, ext4_dir_en_get_inode(found.dentry), &child);
         if (r != EOK) goto Finish;
     } else {
         r = ext4_open_relative(NULL, mp, parent_inode ? parent_inode : EXT4_INODE_ROOT_INDEX,
@@ -4371,8 +4378,12 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
         scope = &ext4_current_operation(&mp->fs)->scope;
         scope->modified = false;
     }
-	r = reuse_dirent ? ext4_dir_remove_found(&parent, &found) :
-        ext4_dir_remove_entry(&parent, path, len);
+#if CONFIG_JOURNALING_ENABLE && CONFIG_META_CSUM_ENABLE
+    if (checked_leaf) r = ext4_dir_remove_checked(&parent, &found);
+    else
+#endif
+        r = reuse_dirent ? ext4_dir_remove_found(&parent, &found) :
+            ext4_dir_remove_entry(&parent, path, len);
     if (nojournal) {
         publishing = !r || scope->modified;
         if (!r) r = ext4_bcache_scope_flush(&mp->bc, scope);

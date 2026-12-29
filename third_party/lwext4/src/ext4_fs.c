@@ -981,7 +981,7 @@ static int inode_table_start(struct ext4_fs *fs, uint32_t group, ext4_fsblk_t *o
 static int
 __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 			struct ext4_inode_ref *ref,
-			bool write, bool *cleared)
+			bool write, bool *cleared, bool held)
 {
 	COST_PHASE_SCOPE(read_source, 6);
 	bool initialized = !cleared;
@@ -1020,7 +1020,7 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 	}
 	ext4_fsblk_t block_id = table_start + block_in_table;
 
-	if (write && initialized && ext4_current_trans(fs)) {
+	if (write && initialized && !held && ext4_current_trans(fs)) {
 		rc = ext4_operation_require_resource(fs, EXT4_RESOURCE_INODE, index + 1);
 		if (rc != EOK) return rc;
 	}
@@ -1071,12 +1071,16 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 			  struct ext4_inode_ref *ref)
 {
-	return __ext4_fs_get_inode_ref(fs, index, ref, true, NULL);
+	return __ext4_fs_get_inode_ref(fs, index, ref, true, NULL, false);
 }
+
+int ext4_fs_get_inode_ref_held(struct ext4_fs *fs, uint32_t index,
+    struct ext4_inode_ref *ref)
+{ return __ext4_fs_get_inode_ref(fs, index, ref, true, NULL, true); }
 
 int ext4_fs_get_inode_ref_read(struct ext4_fs *fs, uint32_t index,
     struct ext4_inode_ref *ref)
-{ return __ext4_fs_get_inode_ref(fs, index, ref, false, NULL); }
+{ return __ext4_fs_get_inode_ref(fs, index, ref, false, NULL, false); }
 
 int ext4_fs_inode_ref_write(struct ext4_inode_ref *ref)
 {
@@ -1177,7 +1181,7 @@ int ext4_fs_alloc_inode(struct ext4_fs *fs, struct ext4_inode_ref *inode_ref,
 
 	/* Load i-node from on-disk i-node table */
 	bool cleared = false;
-	rc = __ext4_fs_get_inode_ref(fs, index, inode_ref, true, &cleared);
+	rc = __ext4_fs_get_inode_ref(fs, index, inode_ref, true, &cleared, false);
 	if (rc != EOK) {
 		ext4_ialloc_free_inode(fs, index, is_dir);
 		return rc;
