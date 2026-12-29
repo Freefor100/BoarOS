@@ -91,6 +91,8 @@ struct kernel_msg_table {
     uint32_t queues, next_slot;
     uint64_t bytes, messages;
     uint16_t *sequence;
+    /* Unreferenced storage only. Import must finish before queue lookup. */
+    struct msg_message *spare[2];
     struct ipc_slot_bitmap slot_bitmap;
 };
 _Static_assert(KERNEL_MSGMNI <= IPC_SLOT_LIMIT, "message queue slot range");
@@ -120,6 +122,10 @@ static void msg_type_blocks_release(struct msg_type_block *block)
 }
 static void msg_table_put(struct kernel_msg_table *table)
 {
+    /* Final queue release drains both size classes, even if the namespace
+     * lives on. A racing import either owns its buffer or misses the cache. */
+    for (unsigned i = 0; i < 2; i++)
+        msg_free(__atomic_exchange_n(&table->spare[i], NULL, __ATOMIC_ACQUIRE));
     if (__atomic_sub_fetch(&table->references,1,__ATOMIC_ACQ_REL)) return;
     msg_free(table->sequence);
     msg_free(table);
@@ -268,9 +274,15 @@ static struct kernel_pid *pid_set(struct kernel_pid **target, struct kernel_task
     /* 将原队列引用交给请求，结束调用或弃栈时再在 raw 外归还。 */
     return old;
 }
+/* Never round a zero-length message up to the larger heap class. */
+static size_t message_storage(uint32_t size)
+{
+    size_t bytes = sizeof(struct msg_message) + size;
+    return bytes <= 64 ? 64 : bytes <= 128 ? 128 : bytes;
+}
 static struct msg_message *message_create(uint32_t size)
 {
-    struct msg_message *m = msg_allocate(sizeof(*m) + (size_t)size);
+    struct msg_message *m = msg_allocate(message_storage(size));
     if (m) {
         m->references = 1;
         m->size = size;
@@ -283,10 +295,16 @@ static void message_get(struct msg_message *m)
     if (!old || old == UINT32_MAX)
         __builtin_trap();
 }
-static void message_put(struct msg_message *m)
+static void message_put(struct msg_message *m, struct kernel_msg_table *table)
 {
-    if (m && !__atomic_sub_fetch(&m->references, 1, __ATOMIC_ACQ_REL))
-        msg_free(m);
+    if (!m || __atomic_sub_fetch(&m->references, 1, __ATOMIC_ACQ_REL)) return;
+    if (table && message_storage(m->size) <= 128) {
+        struct msg_message *empty = NULL;
+        if (__atomic_compare_exchange_n(&table->spare[message_storage(m->size) > 64],
+                &empty, m, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            return;
+    }
+    msg_free(m);
 }
 int kernel_msg_init(struct kernel_heap *heap)
 {
@@ -393,14 +411,14 @@ static void request_begin(struct kernel_msg_request *r, struct kernel_task *task
     *r = (struct kernel_msg_request){.task=task, .sending=(uint32_t)sending};
     task->msg_request = r;
 }
-static void request_release(struct kernel_msg_request *r)
+static void request_release(struct kernel_msg_request *r, int completed)
 {
     if (r->queued)
         __builtin_trap();
     if (r->displaced_pid)
         kernel_task_identity_put(r->displaced_pid);
-    message_put(r->message);
-    message_put(r->copy);
+    message_put(r->message, completed && r->queue && !r->sending ? r->queue->table : NULL);
+    message_put(r->copy, NULL);
     msg_type_blocks_release(r->type_blocks);
     if (r->queue)
         queue_put(r->queue);
@@ -410,7 +428,7 @@ static void request_finish(struct kernel_msg_request *r)
     if (r->task->msg_request != r)
         __builtin_trap();
     r->task->msg_request = 0;
-    request_release(r);
+    request_release(r, 1);
 }
 static void request_remove(struct kernel_msg_request *r)
 {
@@ -685,18 +703,43 @@ static void message_publish(struct kernel_msg_request *sender)
 int64_t kernel_msg_send(struct kernel_task *task, struct kernel_mm *mm, int32_t id, uint64_t msgp,
                         uint64_t size, int32_t flags)
 {
-    size_t copied;
+    size_t copied = 0;
     int64_t type;
+    struct kernel_ipc_namespace *ns=message_namespace(task);
+    struct kernel_msg_request request, *r = &request;
+    int result = -KERNEL_EFAULT;
+    /* A recycled buffer already exists before the first user access. The
+     * request owns it through faults and abort. No prior payload or links
+     * are published: the copy overwrites the entire new wire image. */
+    if (id >= 0 && size <= 128 - sizeof(struct msg_message) &&
+        size + sizeof(type) <= BOAROS_PAGE_SIZE - (msgp & BOAROS_PAGE_MASK) &&
+        size <= kernel_ipc_limit(ns, KERNEL_MSG_LIMIT_MAX)) {
+        struct kernel_msg_table *table = __atomic_load_n(&ns->msg, __ATOMIC_ACQUIRE);
+        struct msg_message **slot = table ? &table->spare[message_storage(size) > 64] : NULL;
+        struct msg_message *m = slot && __atomic_load_n(slot, __ATOMIC_RELAXED)
+            ? __atomic_exchange_n(slot, NULL, __ATOMIC_ACQUIRE) : NULL;
+        if (m) {
+            request_begin(r, task, 1);
+            r->message = m;
+            r->size = size;
+            *m = (struct msg_message){.references = 1, .size = (uint32_t)size};
+            unsigned char *wire = (unsigned char *)m + offsetof(struct msg_message, type);
+            if (kernel_copy_from_user(mm, wire, msgp, sizeof(type) + size, &copied)) {
+                if (copied >= sizeof(type) && m->type < 1) result = -KERNEL_EINVAL;
+                goto done;
+            }
+            if (m->type < 1) { result = -KERNEL_EINVAL; goto done; }
+            goto imported;
+        }
+    }
     /* Native Linux reads the type even for invalid ID/size, then validates,
      * imports the complete immutable body, and only then looks up the queue. */
     if (kernel_copy_from_user(mm, &type, msgp, sizeof(type), &copied))
         return -KERNEL_EFAULT;
-    struct kernel_ipc_namespace *ns=message_namespace(task);
     if (id < 0 || size > kernel_ipc_limit(ns,KERNEL_MSG_LIMIT_MAX) || type < 1)
         return -KERNEL_EINVAL;
-    struct kernel_msg_request request, *r = &request;
     request_begin(r, task, 1);
-    int result = -KERNEL_ENOMEM;
+    result = -KERNEL_ENOMEM;
     r->message = message_create((uint32_t)size);
     if (!r->message)
         goto done;
@@ -705,6 +748,7 @@ int64_t kernel_msg_send(struct kernel_task *task, struct kernel_mm *mm, int32_t 
     result = -KERNEL_EFAULT;
     if (size && kernel_copy_from_user(mm, r->message->data, msgp + 8, (size_t)size, &copied))
         goto done;
+imported:
     result = -KERNEL_EINVAL;
     r->queue = queue_lookup_in(ns,id,0);
     if (!r->queue)
@@ -889,7 +933,7 @@ static int queue_remove(struct msg_queue *q, const struct kernel_credentials *c)
     while (messages) {
         struct msg_message *m = messages;
         messages = m->next;
-        message_put(m);
+        message_put(m, NULL);
     }
     msg_type_blocks_release(types);
     queue_put(q);
@@ -1000,7 +1044,7 @@ void kernel_msg_abort(struct kernel_task *task)
         request_remove(r);
     }
     task->msg_request = 0;
-    request_release(r);
+    request_release(r, 0);
 }
 
 void kernel_msg_namespace_destroy(struct kernel_msg_table *table)

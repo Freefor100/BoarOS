@@ -705,7 +705,7 @@ static void oom(void)
         clean();
     }
     int q = make();
-    struct packet p = {.type = 1};
+    _Alignas(128) struct packet p = {.type = 1};
     unsigned before = allocations;
     fail_at = 0;
     allocation_calls = 0;
@@ -720,8 +720,18 @@ static void oom(void)
     allocation_calls = 0;
     fail_at = 0;
     assert(recv(q, &p, 8, 0, KERNEL_IPC_NOWAIT) == 8 && !allocation_calls);
+    /* A completed receive leaves a bounded spare in its namespace. A larger
+     * payload in the same class must replace, not append to, the old body. */
+    assert(allocations == before + 1 && !task[0].msg_request);
+    p.type = 7;
+    memset(p.data, 42, 24);
+    assert(!send(q, &p, 24, 0) && !allocation_calls);
+    memset(&p, 0, sizeof(p));
+    assert(recv(q, &p, 24, 7, KERNEL_IPC_NOWAIT) == 24 && !allocation_calls);
+    assert(p.type == 7 && p.data[0] == 42 && p.data[23] == 42);
+    assert(send(q, &p, 25, 0) == -KERNEL_ENOMEM && allocation_calls == 1);
     fail_at = -1;
-    assert(allocations == before && !task[0].msg_request);
+    assert(allocations == before + 1 && !task[0].msg_request);
     rm(q);
     clean();
     puts("PASS queue body and MSG_COPY rollback, allocation-free receive");
