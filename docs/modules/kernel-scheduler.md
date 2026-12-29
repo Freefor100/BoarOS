@@ -251,6 +251,8 @@ Linux 中进程号（TGID）、线程号（TID）、进程组号（PGID）与会
 
 ### 5.5 控制组命名空间与子树委派
 
+将 `sysfs` 挂载到 `/sys` 后，内核提供目录 `/sys/fs/cgroup`。管理员执行 `mount("none", "/sys/fs/cgroup", "cgroup2", 0, NULL)` 后，该目录才显示控制组层级和控制文件。容器运行时通过 `/proc/self/mountinfo` 找到本进程可见的挂载点，再在这个层级中创建容器的子组。
+
 `unshare(CLONE_NEWCGROUP)` 将调用线程当时所在的控制组固定为命名空间的根。`clone3()` 同时使用 `CLONE_NEWCGROUP` 与 `CLONE_INTO_CGROUP` 时，子进程实际加入的目标组成为新根。随后迁移任务时，旧的命名空间根保持原位。调用者可通过 `/proc/<pid>/ns/cgroup` 取得句柄，并在通过用户命名空间权限检查后使用 `setns(fd, CLONE_NEWCGROUP)` 切换视图。
 
 例如，一个属于 `/services/demo` 的进程创建控制组命名空间后，读取 `/proc/self/cgroup` 得到 `0::/`。在这个命名空间挂载 `cgroup2`，挂载根指向原有层级中的 `/services/demo`，从两个挂载视图访问同一个控制组会看到同一份任务归属和额度。通过 `fsopen("cgroup2", 0)` 创建的挂载上下文记录打开时的命名空间，随后切换命名空间再提交挂载时仍使用原先选定的根。

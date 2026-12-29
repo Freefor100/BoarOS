@@ -112,8 +112,9 @@ static int mte_preferred_store(uint64_t cpu, uint64_t generation, struct kernel_
 #endif
 
 enum {
-    SYSFS_ROOT=1,SYSFS_DEVICES=2,SYSFS_CPU=4,
+    SYSFS_ROOT=1,SYSFS_DEVICES=2,SYSFS_CPU=4,SYSFS_FS=10,
     SYSFS_BLOCK=16,SYSFS_DEV=17,SYSFS_DEV_BLOCK=18,SYSFS_CLASS=19,SYSFS_CLASS_BLOCK=20,SYSFS_CLASS_NET=21,
+    SYSFS_CGROUP=22,
 };
 #if defined(BOAROS_ARCH_AARCH64)
 enum { SYSFS_EXTRA_CPU_NODES = BOAROS_MAX_CPUS };
@@ -581,15 +582,15 @@ int kernel_sysfs_mount(struct kernel_heap *heap,uint64_t flags,struct kernel_vfs
     enum { SYSFS_MM_INODE=13, SYSFS_HUGEPAGES_INODE, SYSFS_HUGE_SIZE_INODE };
 #define DIR(p,n) {p,n,0,0,KERNEL_VFS_S_IFDIR|0555,0}
 #define FILE(p,n,d,s) {p,n,d,s,KERNEL_VFS_S_IFREG|0444,0}
-    enum { BASE_ENTRIES = SYSFS_CLASS_NET - SYSFS_ROOT, BASE_ATTRIBUTES = HUGE_OVERCOMMIT + 1 };
+    enum { BASE_ENTRIES = SYSFS_CGROUP - SYSFS_ROOT, BASE_ATTRIBUTES = HUGE_OVERCOMMIT + 1 };
     struct bpf_fs_entry entries[BASE_ENTRIES + SYSFS_EXTRA_CPU_NODES]={
         DIR(SYSFS_ROOT,"devices"),DIR(SYSFS_DEVICES,"system"),DIR(3,"cpu"),
         FILE(SYSFS_CPU,"possible",possible,(size_t)(p-possible)),FILE(SYSFS_CPU,"online",online,(size_t)(o-online)),
         DIR(1,"kernel"),DIR(7,"btf"),{8,"vmlinux",btf,size,KERNEL_VFS_S_IFREG|0444,1},
-        DIR(1,"fs"),DIR(10,"bpf"),DIR(7,"tracing"),
+        DIR(SYSFS_ROOT,"fs"),DIR(SYSFS_FS,"bpf"),DIR(7,"tracing"),
         DIR(7,"mm"),DIR(SYSFS_MM_INODE,"hugepages"),DIR(SYSFS_HUGEPAGES_INODE,huge_name),
         DIR(1,"block"),DIR(1,"dev"),DIR(SYSFS_DEV,"block"),DIR(1,"class"),
-        DIR(SYSFS_CLASS,"block"),DIR(SYSFS_CLASS,"net"),
+        DIR(SYSFS_CLASS,"block"),DIR(SYSFS_CLASS,"net"),DIR(SYSFS_FS,"cgroup"),
     };
     struct bpf_fs_attribute attributes[BASE_ATTRIBUTES + SYSFS_EXTRA_CPU_NODES]={
         {.parent=SYSFS_HUGE_SIZE_INODE,.name="nr_hugepages",.key=HUGE_TOTAL,

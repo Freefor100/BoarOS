@@ -147,6 +147,7 @@ static void metadata(void)
     assert(sizeof(struct kernel_trace_sys_enter)==64&&sizeof(struct kernel_trace_sys_exit)==24);
     close_file(&f);assert(!ops(m)->unmount(m));
     m=0;assert(!kernel_sysfs_mount(&heap,0,&m));
+    assert(find(m,find(m,1,"fs",0),"cgroup",0));
     uint64_t dev=find(m,1,"devices",0),system=find(m,dev,"system",0),cpu=find(m,system,"cpu",0);
     read_text(m,cpu,"possible","0-1\n");read_text(m,cpu,"online","0\n");
     software_pmu(m,dev,system);
