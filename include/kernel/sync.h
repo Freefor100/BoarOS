@@ -25,6 +25,7 @@ struct kernel_rwlock {
     struct kernel_raw_lock metadata;
 #if BOAROS_MAX_CPUS > 1
     bool short_reads; /* Readers normally finish without sleeping. */
+    bool pipeline_writers; /* Prepare only the next FIFO writer on an idle peer. */
 #endif
     struct kernel_wait_queue waiters;
     struct kernel_io_context *handoff_owner;

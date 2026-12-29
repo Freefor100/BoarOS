@@ -53,6 +53,10 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
 int kernel_vfs_open_cached_fast(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory,
     const char *path, size_t length, unsigned access,
     struct kernel_vfs_file *file);
+int kernel_vfs_access_cached(const struct kernel_fs_context *,struct kernel_vfs_path *,
+    const char *,size_t,unsigned);
+int kernel_vfs_access_at_length(struct kernel_vfs_path *,struct kernel_vfs_path *,
+    const char *,size_t,unsigned,int);
 /* Absolute or cwd-relative paths. Zero leaves the full walk to the caller. */
 int kernel_vfs_cached_readlink_error(const struct kernel_fs_context *fs,
     const char *path, size_t length);

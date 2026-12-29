@@ -657,7 +657,9 @@
   struct open_how how = { .flags = O_RDONLY | O_CLOEXEC, .mode = 0, .resolve = RESOLVE_BENEATH };
   long fd = syscall(SYS_openat2, dirfd, pathname, &how, sizeof(how));
   ```
-- **支持与限制**：`size` 须在 `[24, PAGE_SIZE]` 并执行尾零校验（超限/非零 `-E2BIG`）；除支持 `openat` 标志（不含隐式放宽 `O_PATH`）及 `OPENAT2_REGULAR` 外，`how->resolve` 支持 `RESOLVE_NO_XDEV(1)`、`NO_MAGICLINKS(2)`、`NO_SYMLINKS(4)`、`BENEATH(8)` 与 `IN_ROOT(16)`；**`RESOLVE_CACHED(32)` 固定返回 `-EAGAIN`**，`O_EMPTYPATH` 返 `-ENOTSUP`。
+- **打开参数**。`size` 是 `how` 的字节数。小于 24 字节时返回 `EINVAL`，超过一页或扩展部分含非零字节时返回 `E2BIG`。内核严格检查 `openat` 的打开标志及其与 `O_PATH` 的组合。`OPENAT2_REGULAR` 要求目标是普通文件。`O_EMPTYPATH` 返回 `ENOTSUP`。
+- **路径范围**。`RESOLVE_BENEATH` 要求路径留在 `dirfd` 指定的目录之下。`RESOLVE_IN_ROOT` 则把这个目录临时当作解析绝对路径时的根。二者不能同时指定。`RESOLVE_NO_XDEV` 禁止跨越挂载点，`RESOLVE_NO_MAGICLINKS` 禁止跟随进程文件系统中直接指向内核对象的特殊链接，`RESOLVE_NO_SYMLINKS` 禁止跟随任何符号链接。
+- **仅查缓存**。例如，设置 `how.resolve = RESOLVE_BENEATH | RESOLVE_CACHED` 后，程序可以先尝试打开已经查过的相对路径。目录项缓存能确认文件存在时，内核继续检查本次打开所需的权限。缓存可以确认名称不存在时返回 `ENOENT`。缺少目录项、需要读取符号链接目标或无法在缓存中核实目录搜索权限时返回 `EAGAIN`。调用者若允许等待，可以去掉 `RESOLVE_CACHED` 后重试，保留原有的目录范围限制。当前缓存查找覆盖最长 256 字节的简单路径，复杂路径可能需要重试。创建、截断和创建匿名临时文件的请求与 `RESOLVE_CACHED` 一起使用时也返回 `EAGAIN`。
 
 ## `faccessat2`
 

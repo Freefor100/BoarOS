@@ -146,7 +146,8 @@ static void *worker(void *argument)
     initialize(id + 1);
     host_current.dispatch = &ready;
     struct kernel_lock_guard guard = {0};
-    if (id == 1) kernel_rwlock_write(&lock, &guard);
+    if (lock.pipeline_writers) current.cpu=&spin_cpus[id];
+    if (id == 1 || lock.pipeline_writers) kernel_rwlock_write(&lock, &guard);
     else kernel_rwlock_read(&lock, &guard);
     assert(sync_test_irq && !cpu.raw_locks && !cpu.preempt_depth);
     { KERNEL_RAW_SCOPE(raw, &lock.metadata); order[count++] = id; }
@@ -396,6 +397,50 @@ static void queued_spin_fifo(void)
            !lock.waiters.registrations && !lock.waiters.borrows);
     scheduler.cpus=NULL;spin_mode=0;
 }
+
+static void pipeline_case(bool early_grant,bool busy)
+{
+    struct kernel_lock_guard owner={0};
+    pthread_t threads[2];
+    kernel_rwlock_init(&lock,10,1);
+    lock.pipeline_writers=true;
+    memset(spin_cpus,0,sizeof(spin_cpus));
+    spin_cpus[0].state=KERNEL_CPU_ONLINE;
+    spin_cpus[0].idle=&scheduler.boot_idle;
+    publish_task(&spin_cpus[0],busy ? &current : spin_cpus[0].idle);
+    count=0;
+    kernel_rwlock_write(&lock,&owner);
+    /* Worker 0 is second. Its first notification can start dispatch,
+     * but the lock still belongs to worker 1. */
+    for (int i=1;i>=0;i--) {
+        entered[i]=leave[i]=parked[i]=granted[i]=0;
+        assert(!pthread_create(&threads[i],NULL,worker,(void *)(uintptr_t)i));
+        while(!__atomic_load_n(&parked[i],__ATOMIC_ACQUIRE)) sched_yield();
+    }
+    if (early_grant) {
+        assert(!pthread_barrier_init(&finish_entered,NULL,2));
+        assert(!pthread_barrier_init(&finish_released,NULL,2));
+        __atomic_store_n(&finish_pause,1,__ATOMIC_RELEASE);
+    }
+    kernel_lock_release(&owner);
+    while(!__atomic_load_n(&entered[1],__ATOMIC_ACQUIRE)) sched_yield();
+    if (busy) assert(!__atomic_load_n(&granted[0],__ATOMIC_ACQUIRE));
+    else if (early_grant) (void)pthread_barrier_wait(&finish_entered);
+    else while(__atomic_load_n(&parked[0],__ATOMIC_ACQUIRE)<2) sched_yield();
+    assert(!__atomic_load_n(&entered[0],__ATOMIC_ACQUIRE));
+    __atomic_store_n(&leave[1],1,__ATOMIC_RELEASE);
+    assert(!pthread_join(threads[1],NULL));
+    if (early_grant) (void)pthread_barrier_wait(&finish_released);
+    __atomic_store_n(&leave[0],1,__ATOMIC_RELEASE);
+    assert(!pthread_join(threads[0],NULL));
+    if (early_grant) {
+        assert(!pthread_barrier_destroy(&finish_entered));
+        assert(!pthread_barrier_destroy(&finish_released));
+    }
+    assert(count==2 && order[0]==1 && order[1]==0 && parked[0]==(early_grant || busy ? 1U : 2U) &&
+           !lock.writer && !lock.woken_writer && !lock.pending_head && !lock.pending_tail &&
+           !lock.waiters.registrations && !lock.waiters.borrows);
+}
 enum spin_owner_case { SPIN_REMOTE_RUNNING,SPIN_REMOTE_BLOCKED,SPIN_SAME_CPU,
     SPIN_NOT_HEAD,SPIN_READERS,SPIN_SHORT_READERS,SPIN_REMOTE_READY,SPIN_REMOTE_GRANT };
 static void *spin_budget_waiter(void *unused)
@@ -517,6 +562,9 @@ int main(void)
         queued_spin_case(1,1,irq);queued_spin_case(2,1,irq);queued_spin_case(2,0,irq);
     }
     queued_spin_fifo();
+    pipeline_case(false,false);
+    pipeline_case(true,false);
+    pipeline_case(false,true);
     for(uintptr_t irq=0;irq<2;irq++) {
         for(unsigned kind=SPIN_REMOTE_RUNNING;kind<=SPIN_REMOTE_GRANT;kind++)
             queued_spin_owner_case(kind,0,irq);

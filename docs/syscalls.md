@@ -148,7 +148,7 @@
 | [`pwritev2`](syscalls/files.md#pwritev2) | 287，部分支持 | 287，部分支持 | 287，部分支持 | `pos == -1` 时按共享偏移写入；支持 `RWF_DSYNC`/`SYNC`/`APPEND`/`NOAPPEND`/`NOSIGNAL`，写路径不支持 `RWF_NOWAIT`、`RWF_ATOMIC`、`RWF_DONTCACHE`（返回 `-EOPNOTSUPP`）。 |
 | [`statx`](syscalls/files.md#statx) | 291，已接入 | 291，已接入 | 291，已接入 | 按掩码输出扩展属性结构 `struct statx`，支持 `STATX_BASIC_STATS`、`STATX_BTIME`、`STATX_MNT_ID` / `STATX_MNT_ID_UNIQUE` 与 `STATX_DIOALIGN`；支持 `AT_SYMLINK_NOFOLLOW`/`EMPTY_PATH`/`NO_AUTOMOUNT`/同步控制标志。 |
 | [`close_range`](syscalls/files.md#close_range) | 436，已接入 | 436，已接入 | 436，已接入 | 批量操作 `[first, last]` 区间内的打开描述符；支持 `0`（关闭）、`CLOSE_RANGE_UNSHARE(2)`（先取消表共享）、`CLOSE_RANGE_CLOEXEC(4)`（设为 exec 时关闭）。 |
-| [`openat2`](syscalls/files.md#openat2) | 437，部分支持 | 437，部分支持 | 437，部分支持 | 使用可扩展 `struct open_how` 与尾零校验严格打开路径；支持 `RESOLVE_NO_XDEV`、`NO_MAGICLINKS`、`NO_SYMLINKS`、`BENEATH`、`IN_ROOT`；`RESOLVE_CACHED` 固定返回 `-EAGAIN`，`O_EMPTYPATH` 返回 `-ENOTSUP`。 |
+| [`openat2`](syscalls/files.md#openat2) | 437，部分支持 | 437，部分支持 | 437，部分支持 | 支持限制挂载点、符号链接和路径查找范围。`RESOLVE_CACHED` 要求通过缓存解析路径，无法确认时返回 `EAGAIN`。`O_EMPTYPATH` 返回 `ENOTSUP`。 |
 | [`faccessat2`](syscalls/files.md#faccessat2) | 439，已接入 | 439，已接入 | 439，已接入 | 带 `flags` 的访问权限检查；`mode` 支持 `F_OK`/`R_OK`/`W_OK`/`X_OK`，`flags` 支持 `AT_EACCESS`（改用有效 UID/GID）、`AT_SYMLINK_NOFOLLOW`、`AT_EMPTY_PATH`。 |
 | [`cachestat`](syscalls/files.md#cachestat) | 451，部分支持 | 451，部分支持 | 451，部分支持 | 统计支持页缓存报告的普通文件区间内缓存/脏页/回写/逐出页数；`flags` 须为 `0`，需可写描述符或可读权限，不支持对象返回 `-EOPNOTSUPP`。 |
 | [`fchmodat2`](syscalls/files.md#fchmodat2) | 452，已接入 | 452，已接入 | 452，已接入 | 带 `flags` 修改权限位，支持 `AT_SYMLINK_NOFOLLOW` 与 `AT_EMPTY_PATH`；目标为符号链接时按 Linux 规则返回 `-EOPNOTSUPP`。 |
@@ -255,7 +255,7 @@
 | [`getpid`](syscalls/process.md#getpid) | 172，已接入 | 172，已接入 | 172，已接入 | 快路径查询调用线程所在线程组在活动 PID 命名空间内的 TGID。 |
 | [`getppid`](syscalls/process.md#getppid) | 173，已接入 | 173，已接入 | 173，已接入 | 快路径查询父进程在当前命名空间内可见的 TGID（跨界不可见返回 `0`）。 |
 | [`gettid`](syscalls/process.md#gettid) | 178，已接入 | 178，已接入 | 178，已接入 | 快路径查询调用线程自身在活动命名空间内的线程 ID。 |
-| [`clone`](syscalls/process.md#clone) | 220，部分支持 | 220，部分支持 | 220，部分支持 | 创建线程或进程；支持线程模式、`FORK`/`VFORK` 进程模式及 `PIDFD`/`SETTLS`/`PARENT_SETTID`/`CHILD_CLEARTID`/`CLEAR_SIGHAND`/已实现的命名空间；不支持 `CLONE_PARENT`/`CLONE_NEWTIME`（RV64 与 AArch64 第 4/5 槽位为 `tls`/`ctid`，LA64 两者顺序互换）。 |
+| [`clone`](syscalls/process.md#clone) | 220，部分支持 | 220，部分支持 | 220，部分支持 | 创建线程或进程。`CLONE_PARENT` 让新进程由调用者的父进程负责回收。RV64 与 AArch64 的第 4、5 个参数分别为 `tls`、`ctid`，LA64 两者顺序互换。 |
 | [`execve`](syscalls/process.md#execve) | 221，已接入 | 221，已接入 | 221，已接入 | 加载 ELF64 可执行文件或 `#!` 解释器脚本（含动态链接器 `PT_INTERP`），处理 setuid/setgid、文件能力、`no_new_privs` 与参数栈上限 `RLIMIT_STACK`。 |
 | [`wait4`](syscalls/process.md#wait4) | 260，已接入 | 260，已接入 | 260，已接入 | 等待任意、同组、指定组或指定子进程结束/停止/恢复，返回状态字与可选 `struct rusage`；支持 `WNOHANG`/`WUNTRACED`/`WCONTINUED`/`__WNOTHREAD`/`__WALL`/`__WCLONE`。 |
 | [`prlimit64`](syscalls/process.md#prlimit64) | 261，已接入 | 261，已接入 | 261，已接入 | 三架构通用原子读取/修改任意权限允许进程的 64 位资源限额（支持资源 `0..15`，`NOFILE` 上限 `8192`）。 |
@@ -265,7 +265,7 @@
 | [`execveat`](syscalls/process.md#execveat) | 281，已接入 | 281，已接入 | 281，已接入 | 按 `dirfd` 相对路径或 `fd` 本身执行新映像，支持 `AT_EMPTY_PATH` 与 `AT_SYMLINK_NOFOLLOW`；继承 `O_CLOEXEC` 或路径模式检查规则。 |
 | [`pidfd_send_signal`](syscalls/process.md#pidfd_send_signal) | 424，已接入 | 424，已接入 | 424，已接入 | 通过 `pidfd`、`/proc/<pid>` 目录描述符或 `PIDFD_SELF_THREAD`/`PIDFD_SELF_THREAD_GROUP` 发送信号及 `siginfo_t`；支持 `PIDFD_SIGNAL_THREAD`/`THREAD_GROUP`/`PIDFD_SIGNAL_PROCESS_GROUP` 范围标志。 |
 | [`pidfd_open`](syscalls/process.md#pidfd_open) | 434，已接入 | 434，已接入 | 434，已接入 | 打开目标任务描述符（带 `FD_CLOEXEC`），`flags` 支持 `PIDFD_THREAD`（目标可为非主线程）与 `PIDFD_NONBLOCK`。 |
-| [`clone3`](syscalls/process.md#clone3) | 435，部分支持 | 435，部分支持 | 435，部分支持 | 通过可扩展 `struct clone_args` 与尾零检查创建任务，另支持 `set_tid` 多层 PID 注入与 `CLONE_INTO_CGROUP`；同样不支持 `CLONE_PARENT`/`CLONE_NEWTIME`。 |
+| [`clone3`](syscalls/process.md#clone3) | 435，部分支持 | 435，部分支持 | 435，部分支持 | 通过 `struct clone_args` 创建任务。支持 `set_tid`、`CLONE_INTO_CGROUP` 与 `CLONE_PARENT`，尚未支持 `CLONE_NEWTIME`。 |
 | [`pidfd_getfd`](syscalls/process.md#pidfd_getfd) | 438，已接入 | 438，已接入 | 438，已接入 | 经 Ptrace 权限校验后从 `pidfd` 指向进程复制目标 `targetfd` 至当前进程描述符表并置 `FD_CLOEXEC`（`flags` 必须为 `0`）。 |
 
 ---
@@ -328,7 +328,7 @@
 | [`epoll_create1`](syscalls/events.md#epoll_create1) | 20，已接入 | 20，已接入 | 20，已接入 | 创建 epoll 事件监听实例；`flags` 支持 `0` 或 `EPOLL_CLOEXEC(0x80000)`。 |
 | [`epoll_ctl`](syscalls/events.md#epoll_ctl) | 21，已接入 | 21，已接入 | 21，已接入 | 支持 `EPOLL_CTL_ADD/DEL/MOD` 管理最大嵌套 `4` 层的目标描述符集合（支持 `EPOLLET` 边缘触发与 `EPOLLONESHOT`，含 `POLLERR/HUP`）；支持 `EPOLLEXCLUSIVE` 独占唤醒；`EPOLLWAKEUP` 尚无电源管理行为。 |
 | [`epoll_pwait`](syscalls/events.md#epoll_pwait) | 22，已接入 | 22，已接入 | 22，已接入 | 原子切换临时信号掩码并在毫秒级超时内收集至多 `maxevents` 个就绪事件，信号打断返回 `-EINTR`。 |
-| [`inotify_init1`](syscalls/events.md#inotify_init1) | 26，已接入 | 26，已接入 | 26，已接入 | 创建文件目录变动监视实例；支持 `IN_NONBLOCK` 与 `IN_CLOEXEC`（每真实 UID 上限 `128` 组）。 |
+| [`inotify_init1`](syscalls/events.md#inotify_init1) | 26，已接入 | 26，已接入 | 26，已接入 | 创建文件或目录变动监视实例。支持 `IN_NONBLOCK` 与 `IN_CLOEXEC`，管理员可在 `/proc/sys/fs/inotify/` 调整限额。 |
 | [`inotify_add_watch`](syscalls/events.md#inotify_add_watch) | 27，已接入 | 27，已接入 | 27，已接入 | 在指定 `inotify` 实例内监控路径（支持完整标准 `IN_*` 事件掩码与 `IN_ONLYDIR/DONT_FOLLOW/EXCL_UNLINK/MASK_CREATE/MASK_ADD/ONESHOT`，`FIONREAD` 可查积压字节数）。 |
 | [`inotify_rm_watch`](syscalls/events.md#inotify_rm_watch) | 28，已接入 | 28，已接入 | 28，已接入 | 从实例移除监视句柄 `wd` 并入队 `IN_IGNORED` 结束通知。 |
 | [`pselect6`](syscalls/events.md#pselect6) | 72，部分支持 | 72，部分支持 | 72，部分支持 | 多路等待位图（限制 `0 <= nfds <= 8192`，匹配内核描述符上限）；支持 `sigset_argpack`（8 字节掩码）与单调时钟剩余时间写回（尊重 `STICKY_TIMEOUTS` 人格）。 |
@@ -379,12 +379,12 @@
 | [`bind`](syscalls/network.md#bind) | 200，已接入 | 200，已接入 | 200，已接入 | 为套接字绑定地址：`AF_UNIX`（路径、抽象名与 2 字节自动绑定）、`AF_INET`/`AF_INET6`、`AF_NETLINK`（单播 PID）及 `AF_PACKET`（网卡索引与协议）。 |
 | [`listen`](syscalls/network.md#listen) | 201，已接入 | 201，已接入 | 201，已接入 | 将流/顺序包套接字置入被动监听状态并设定连接队列上限（`AF_UNIX` 截断为 `4096`，lwIP TCP 截断为 `255`）。 |
 | [`accept`](syscalls/network.md#accept) | 202，已接入 | 202，已接入 | 202，已接入 | 从监听套接字队列提取一个已完成连接并返回新套接字描述符，可选输出对端地址。 |
-| [`connect`](syscalls/network.md#connect) | 203，已接入 | 203，已接入 | 203，已接入 | 发起主动连接（对面向连接的流式协议执行握手，对无连接数据报预设默认对端地址；`AF_INET` 下 `0.0.0.0` 自动映射为 `127.0.0.1`）。 |
+| [`connect`](syscalls/network.md#connect) | 203，已接入 | 203，已接入 | 203，已接入 | 发起流式连接握手，或给数据报套接字指定默认对端。`AF_INET` 下 `0.0.0.0` 映射为 `127.0.0.1`。已连接的网络套接字可用 `AF_UNSPEC` 解除连接。 |
 | [`getsockname`](syscalls/network.md#getsockname) | 204，已接入 | 204，已接入 | 204，已接入 | 查询套接字当前绑定的本地协议地址与实际地址长度。 |
 | [`getpeername`](syscalls/network.md#getpeername) | 205，已接入 | 205，已接入 | 205，已接入 | 查询已连接套接字的对端协议地址。 |
 | [`sendto`](syscalls/network.md#sendto) | 206，已接入 | 206，已接入 | 206，已接入 | 发送缓冲数据到已连接套接字或指定 `dest_addr`，支持 `MSG_DONTWAIT`、`MSG_NOSIGNAL`、`MSG_MORE`、`MSG_EOR` 等对应协议支持的标志。 |
 | [`recvfrom`](syscalls/network.md#recvfrom) | 207，已接入 | 207，已接入 | 207，已接入 | 接收数据并可选返回源地址，支持 `MSG_DONTWAIT`、`MSG_PEEK`、`MSG_TRUNC`、`MSG_WAITALL` 与 `MSG_ERRQUEUE`（仅 IPv4 UDP）；不支持带外数据 `MSG_OOB`。 |
-| [`setsockopt`](syscalls/network.md#setsockopt) | 208，部分支持 | 208，部分支持 | 208，部分支持 | 支持 `SOL_SOCKET`（复用、缓冲容量、超时、绑定网卡、cBPF/eBPF 过滤器、凭证传递等）、`SOL_IP`（TTL、HDRINCL、组播、PKTINFO、RECVERR 等）、`IPPROTO_TCP`（NODELAY/MAXSEG/CORK/保活参数）、`IPPROTO_IPV6`（V6ONLY/组播）与 `SOL_PACKET`（v3 RX 环与版本/保留空间）。 |
+| [`setsockopt`](syscalls/network.md#setsockopt) | 208，部分支持 | 208，部分支持 | 208，部分支持 | 支持 `SOL_SOCKET`（复用、缓冲容量、超时、绑定网卡、cBPF/eBPF 过滤器、凭证传递等）、`SOL_IP`（IP_BIND_ADDRESS_NO_PORT、TTL、HDRINCL、组播、PKTINFO、RECVERR 等）、`IPPROTO_TCP`（NODELAY/MAXSEG/CORK/保活参数）、`IPPROTO_IPV6`（IPV6_ADDRFORM、V6ONLY、组播）与 `SOL_PACKET`（v3 RX 环与版本/保留空间）。 |
 | [`getsockopt`](syscalls/network.md#getsockopt) | 209，部分支持 | 209，部分支持 | 209，部分支持 | 查询上述 5 个协议层受支持选项（含只读状态选项 `SO_TYPE`、`SO_ERROR`、`SO_PEERCRED`、`SO_ACCEPTCONN`、`IP_MTU`、`TCP_INFO`、`PACKET_STATISTICS` 与 `PACKET_HDRLEN`）。 |
 | [`shutdown`](syscalls/network.md#shutdown) | 210，已接入 | 210，已接入 | 210，已接入 | 按 `SHUT_RD(0)`（禁收）、`SHUT_WR(1)`（禁发并送 FIN）或 `SHUT_RDWR(2)`（双向半关闭）关闭连接传输，校验连接状态。 |
 | [`sendmsg`](syscalls/network.md#sendmsg) | 211，已接入 | 211，已接入 | 211，已接入 | 基于 `struct msghdr`（至多 `1024` 个向量与 `< 128 KiB` 控制消息）发送消息；支持 `AF_UNIX` `SCM_RIGHTS`（至多 253 FD）/ `SCM_CREDENTIALS` 与 `SOL_IP` `IP_PKTINFO`。 |

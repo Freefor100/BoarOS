@@ -958,14 +958,15 @@ static unsigned namespace_loop_gate;
 static void *namespace_reuse_loop(void *argument)
 {
     struct namespace_loop_actor *actor=argument;
+    const char *name=actor->actor ? "looped-b" : "looped-a";
     mm_test_attach(actor->actor+1);mm_test_activate_task();kernel_cpu_current()->logical_id=actor->actor;
     for(unsigned round=1;round<=32;round++) {
         while(__atomic_load_n(&namespace_loop_gate,__ATOMIC_ACQUIRE)<round*2-1)sched_yield();
         struct kernel_vfs_file file={0};
-        assert(!kernel_vfs_create_at(actor->parent,actor->root,"looped",0600,&file,0) && !kernel_vfs_close(&file));
+        assert(!kernel_vfs_create_at(actor->parent,actor->root,name,0600,&file,0) && !kernel_vfs_close(&file));
         __atomic_store_n(&actor->progress,round*2-1,__ATOMIC_RELEASE);
         while(__atomic_load_n(&namespace_loop_gate,__ATOMIC_ACQUIRE)<round*2)sched_yield();
-        assert(!kernel_vfs_unlink_at(actor->parent,actor->root,"looped",0));
+        assert(!kernel_vfs_unlink_at(actor->parent,actor->root,name,0));
         __atomic_store_n(&actor->progress,round*2,__ATOMIC_RELEASE);
     }
     mm_test_finish();return NULL;
@@ -983,7 +984,8 @@ static void namespace_reuse_loop_case(struct lwext4_mount_adapter *adapter,
         assert(!ext4_journal_group_drain(adapter->mount_point));
     }
     for(unsigned i=0;i<2;i++)assert(!pthread_join(threads[i],NULL));
-    puts("PASS independent-directory reuse: 32 paired create/close/unlink rounds cross freeze/checkpoint and inode bitmap reuse");
+    printf("PASS %s-directory reuse: 32 paired create/close/unlink rounds cross freeze/checkpoint and inode bitmap reuse\n",
+        first==second ? "same" : "independent");
 }
 #include "ext4_namespace_parallel_xattr.h"
 #include "ext4_namespace_parallel_orphan.h"
@@ -1080,6 +1082,7 @@ int main(int argc,char **argv)
     orphan_normal_order_case(adapter,directories[same[0]],root);
     orphan_snapshot_case(adapter,directories[same[0]],directories[same[1]],root);
     namespace_reuse_loop_case(adapter,directories[different[0]],directories[different[1]],root);
+    namespace_reuse_loop_case(adapter,directories[different[0]],directories[different[0]],root);
     struct kernel_vfs_file packed[2]={{0},{0}};
     assert(!kernel_vfs_create_at(directories[0],root,"packed-a",0600,&packed[0],0) &&
            !kernel_vfs_create_at(directories[0],root,"packed-b",0600,&packed[1],0));

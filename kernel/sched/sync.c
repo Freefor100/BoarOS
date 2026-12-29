@@ -97,6 +97,46 @@ static uint64_t queued_spin_budget(struct kernel_rwlock *lock,struct kernel_lock
     if (lock->readers && lock->short_reads) return UINT64_C(1000000);
     return (depth && !lock->readers) ? 0 : UINT64_C(50000);
 }
+static void poll_grant(struct kernel_rwlock *lock,struct kernel_lock_waiter *waiter,
+    struct kernel_raw_guard *metadata,uintptr_t irq,uint64_t budget)
+{
+    if (!budget) return;
+    COST_SCOPE(spin_cost, LOCK_SPIN_TICKS);
+    kernel_raw_lock_release(metadata);
+    arch_interrupt_restore(irq);
+    uint64_t now=kernel_time_monotonic_ns(),deadline;
+    if(now<=UINT64_MAX-budget && kernel_time_deadline_from_monotonic(
+        now+budget,&deadline)==KERNEL_TIME_STATUS_OK) {
+        while(!__atomic_load_n(&waiter->granted,__ATOMIC_ACQUIRE) &&
+              (int64_t)(arch_time_read()-deadline)<0) {
+#if defined(__loongarch__)
+            /* The writer may be waiting for this CPU to invalidate a
+             * translation before returning a page and releasing the lock. */
+            if (!(irq & ARCH_INTERRUPT_ENABLE_MASK) &&
+                (__atomic_load_n(&kernel_cpu_current()->events,__ATOMIC_ACQUIRE) & LA_IPI_TLB))
+                la_smp_poll_fences();
+#endif
+        }
+    }
+    (void)arch_interrupt_save();
+    kernel_raw_lock_acquire(lock_metadata(lock), metadata);
+}
+
+/* The preceding writer still owns the lock. Only wake the new head when
+ * there is an idle CPU to overlap its dispatch with the current operation.
+ * The waiting stack owns a copy of this token, which it must finish even
+ * if the real grant arrives before it leaves kernel_wait_park(). */
+static inline void prepare_next_writer(struct kernel_rwlock *lock)
+{
+    struct kernel_lock_waiter *head=lock->pending_head;
+    if (!head || !head->write || !head->token.task) return;
+    struct kernel_cpu *cpu=__atomic_load_n(&head->token.task->cpu,__ATOMIC_ACQUIRE);
+    if (!cpu || cpu==kernel_cpu_current() || !kernel_cpu_online(cpu) || !cpu->idle ||
+        __atomic_load_n(&cpu->current,__ATOMIC_ACQUIRE)!=cpu->idle) return;
+    if (kernel_wait_notify(&head->token,KERNEL_WAIT_WOKEN)!=KERNEL_SCHEDULER_STATUS_OK)
+        __builtin_trap();
+    head->token.task=NULL;
+}
 #endif
 /* The FIFO entry lives on this stack. Return with the object lock held. */
 static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *lock,
@@ -109,28 +149,8 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
     struct kernel_lock_waiter waiter = {.owner = owner, .write = write};
     enqueue_waiter(lock, &waiter);
 #if BOAROS_MAX_CPUS > 1
-    uint64_t budget=queued_spin_budget(lock,&waiter);
-    if (budget) {
-        COST_SCOPE(spin_cost, LOCK_SPIN_TICKS);
-        kernel_raw_lock_release(metadata);
-        arch_interrupt_restore(irq);
-        uint64_t now=kernel_time_monotonic_ns(),deadline;
-        if(now<=UINT64_MAX-budget && kernel_time_deadline_from_monotonic(
-            now+budget,&deadline)==KERNEL_TIME_STATUS_OK) {
-            while(!__atomic_load_n(&waiter.granted,__ATOMIC_ACQUIRE) &&
-                  (int64_t)(arch_time_read()-deadline)<0) {
-#if defined(__loongarch__)
-                /* The writer may be waiting for this CPU to invalidate a
-                 * translation before returning a page and releasing the lock. */
-                if (!(irq & ARCH_INTERRUPT_ENABLE_MASK) &&
-                    (__atomic_load_n(&kernel_cpu_current()->events,__ATOMIC_ACQUIRE) & LA_IPI_TLB))
-                    la_smp_poll_fences();
-#endif
-            }
-        }
-        (void)arch_interrupt_save();
-        kernel_raw_lock_acquire(lock_metadata(lock), metadata);
-    }
+    if (!lock->pipeline_writers || !write || lock->pending_head==&waiter)
+        poll_grant(lock,&waiter,metadata,irq,queued_spin_budget(lock,&waiter));
 #else
     (void)irq;
 #endif
@@ -158,6 +178,12 @@ static __attribute__((noinline)) uint64_t acquire_waiter(struct kernel_rwlock *l
         /* pending中的token只在对象raw内更新；finish清局部副本，允许间隙授资格。 */
         if (kernel_wait_finish(&parked) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
         kernel_raw_lock_acquire(lock_metadata(lock), metadata);
+#if BOAROS_MAX_CPUS > 1
+        /* An early notification never grants the lock. Poll only while
+         * first in line, then register a fresh token if the writer stalls. */
+        if (!waiter.granted && !waiter.token.task)
+            poll_grant(lock,&waiter,metadata,irq,queued_spin_budget(lock,&waiter));
+#endif
         if (BOAROS_MAX_CPUS == 1 && !waiter.granted &&
             kernel_wait_prepare(&lock->waiters, 0, 0, &waiter.token) !=
             KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
@@ -407,6 +433,9 @@ __attribute__((aligned(1024))) void kernel_lock_release(struct kernel_lock_guard
                 if ((BOAROS_MAX_CPUS == 1 || next->token.task) &&
                     kernel_wait_notify(&next->token, KERNEL_WAIT_WOKEN) != KERNEL_SCHEDULER_STATUS_OK)
                     __builtin_trap();
+#if BOAROS_MAX_CPUS > 1
+                if (next->write && lock->pipeline_writers) prepare_next_writer(lock);
+#endif
                 if (next->write || next == boundary || (lock->pending_head && lock->pending_head->write)) {
                     done = 1;
                     break;

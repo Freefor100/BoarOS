@@ -18,6 +18,8 @@
 #include <string.h>
 
 void mm_test_attach(unsigned);
+void mm_test_activate_task(void);
+void mm_test_finish(void);
 void mm_test_bind(struct kernel_mm *);
 extern _Thread_local uint64_t mm_test_context;
 static unsigned char pool[16 * 1024 * 1024] __attribute__((aligned(16384)));
@@ -30,7 +32,7 @@ static uint64_t pathless_inode;
 static int pathless_follow_error=-KERNEL_ENOENT;
 static unsigned replace_on_follow;
 static struct kernel_vfs_path *replace_parent,*replace_root;
-static int (*base_lookup)(struct kernel_vfs_instance *,uint64_t,const char *,size_t,uint64_t *,uint32_t *);
+static int (*base_lookup)(struct kernel_vfs_node *,const char *,size_t,uint64_t *,uint32_t *);
 static struct kernel_files files;
 static struct kernel_fs_context fs;
 static struct kernel_mm mm;
@@ -105,13 +107,14 @@ static int reopen_pathless(struct kernel_vfs_node *node,struct kernel_heap *heap
     (void)flags;
     if (node->inode!=pathless_inode) return -KERNEL_ENOTSUP;
     pathless_reopens++;
-    return kernel_open_file_create_memfd(heap,"pathless",0,owner);
+    assert(heap==files.heap);
+    return kernel_open_file_create_memfd(&files,"pathless",0,owner);
 }
-static int count_lookup(struct kernel_vfs_instance *instance,uint64_t parent,
+static int count_lookup(struct kernel_vfs_node *parent,
     const char *name,size_t length,uint64_t *inode,uint32_t *mode)
 {
     if (watch_lookups) lookup_calls++;
-    return base_lookup(instance,parent,name,length,inode,mode);
+    return base_lookup(parent,name,length,inode,mode);
 }
 static void missing_stat_case(struct kernel_vfs_path *start,struct kernel_vfs_path *root,
     const char *name,unsigned expected)
@@ -121,7 +124,7 @@ static void missing_stat_case(struct kernel_vfs_path *start,struct kernel_vfs_pa
     int error=kernel_vfs_stat_at(start,root,name,1,&stat);
     watch_lookups=0;
     check(name,error,-KERNEL_ENOENT);
-    check("one missing stat walk",lookup_calls,expected);
+    check(name,lookup_calls,expected);
 }
 static void open_lookup_case(const char *name,uint32_t flags,int error,unsigned expected)
 {
@@ -131,12 +134,26 @@ static void open_lookup_case(const char *name,uint32_t flags,int error,unsigned 
     assert(!kernel_files_openat(&files,&fs,&mm,-100,user_path,flags,0,&result));
     watch_lookups=0;
     check(name,result<0?result:0,error);
-    check("one open walk",lookup_calls,expected);
+    check(name,lookup_calls,expected);
+    if (result>=0) assert(!kernel_files_close(&files,result,&result) && !result);
+}
+static void cached_open_case(int dirfd,const char *path,unsigned flags,unsigned resolve,int error)
+{
+    size_t copied;
+    int64_t result;
+    assert(!kernel_copy_to_user(&mm,user_path,path,strlen(path)+1,&copied));
+    lookup_calls=0;watch_lookups=1;
+    assert(!kernel_files_openat2(&files,&fs,&mm,dirfd,user_path,flags,0,
+        KERNEL_VFS_RESOLVE_CACHED|resolve,&result));
+    watch_lookups=0;
+    check(path,result<0?result:0,error);
+    check("cache-only lookup never calls backend",lookup_calls,0);
     if (result>=0) assert(!kernel_files_close(&files,result,&result) && !result);
 }
 int main(void)
 {
     mm_test_attach(0);
+    mm_test_activate_task();
     struct physical_page_allocator pages = {0};
     struct kernel_heap heap = {0};
     struct boot_memory_layout layout = {.usable_count=1,
@@ -182,14 +199,14 @@ int main(void)
     assert(!kernel_vfs_path_release(&pathless));
     struct kernel_vfs_instance *instance = ro->private_data;
     struct kernel_vfs_backend ops = *instance->ops;
-    base_lookup=ops.lookup;ops.lookup=count_lookup;
+    base_lookup=ops.lookup_node;ops.lookup_node=count_lookup;
     ops.follow_link=follow_pathless;
     ops.reopen_link=reopen_pathless;
     ops.stat_link = stat_pathless;
     instance->ops = &ops;
     struct kernel_vfs_instance *rw_instance=rw->private_data;
     struct kernel_vfs_backend rw_ops=*rw_instance->ops;
-    rw_ops.lookup=count_lookup;rw_instance->ops=&rw_ops;
+    rw_ops.lookup_node=count_lookup;rw_instance->ops=&rw_ops;
     instance->read_only = 1;
     assert(!kernel_files_create(&files, &heap) && !kernel_fs_context_create(&fs, rw, &heap));
     struct kernel_open_file_description *description = 0;
@@ -198,6 +215,21 @@ int main(void)
         &(struct kernel_vfs_open_request){.flags=KERNEL_VFS_OPEN_FOLLOW},
         &description, 0, &error) && !error);
     assert(!kernel_files_install_new_owned_at(&files, 5, 0, &description));
+    cached_open_case(-100,"/uncached",0,0,-KERNEL_EAGAIN);
+    access_case("warm missing name",-100,"/uncached",0,-KERNEL_ENOENT);
+    cached_open_case(-100,"/uncached",0,0,-KERNEL_ENOENT);
+    open_lookup_case("/uncached",0100|0200,0,1);
+    cached_open_case(-100,"/uncached",0,0,0);
+    assert(!kernel_vfs_unlink_at(root,root,"/uncached",0));
+    cached_open_case(-100,"/uncached",0,0,-KERNEL_EAGAIN);
+    access_case("warm file",-100,"/rw-file",4,0);
+    cached_open_case(-100,"/rw-file",0,0,0);
+    cached_open_case(-100,"/rw-file",0200000,0,-KERNEL_ENOTDIR);
+    cached_open_case(-100,"/ro",0200000,KERNEL_VFS_RESOLVE_NO_XDEV,-KERNEL_EXDEV);
+    cached_open_case(-100,"/ro",0200000,0,0);
+    access_case("warm mounted file",5,"regular",4,0);
+    cached_open_case(5,"regular",0,KERNEL_VFS_RESOLVE_BENEATH,0);
+    cached_open_case(5,"/regular",0,KERNEL_VFS_RESOLVE_IN_ROOT,0);
     access_case("rw to readonly mount", -100, "/ro", 2, -KERNEL_EROFS);
     access_case("rw to readonly regular", -100, "/ro/regular", 2, -KERNEL_EROFS);
     access_case("readonly dirfd to rw file", 5, "../rw-file", 2, 0);
@@ -209,32 +241,41 @@ int main(void)
     access_case("pathless read and write", -100, "/ro/pathless", 6, 0);
     check("pathless metadata calls", pathless_stats, 2);
     missing_stat_case(root,root,"/missing",1);
-    missing_stat_case(root,root,"/ro/missing",2);
+    missing_stat_case(root,root,"/ro/missing",1);
     missing_stat_case(readonly,root,"missing",1);
     missing_stat_case(root,root,"/dangling",2);
     access_case("pathless through text link",-100,"/pathless-chain",6,0);
-    open_lookup_case("/ro/pathless",0,0,2);
-    open_lookup_case("/pathless-chain",0,0,3);
+    /* The paths and links have already been resolved by the access checks.
+     * Only an uncached final name should reach the filesystem again. */
+    open_lookup_case("/ro/pathless",0,0,0);
+    open_lookup_case("/pathless-chain",0,0,0);
     check("pathless reopen calls",pathless_reopens,2);
-    open_lookup_case("/missing",0,-KERNEL_ENOENT,1);
-    open_lookup_case("/ro/missing",0,-KERNEL_ENOENT,2);
-    open_lookup_case("missing",0,-KERNEL_ENOENT,1);
-    open_lookup_case("/dangling",0,-KERNEL_ENOENT,2);
-    open_lookup_case("/ro/pathless",0400000,-KERNEL_ELOOP,2);
-    open_lookup_case("/ro/pathless",0200000,-KERNEL_ENOTDIR,2);
-    open_lookup_case("/ro/pathless",0100|0200,-KERNEL_EEXIST,2);
-    open_lookup_case("/ro/pathless/",0,-KERNEL_ENOENT,2);
+    open_lookup_case("/missing",0,-KERNEL_ENOENT,0);
+    open_lookup_case("/ro/missing",0,-KERNEL_ENOENT,1);
+    open_lookup_case("missing",0,-KERNEL_ENOENT,0);
+    open_lookup_case("/dangling",0,-KERNEL_ENOENT,1);
+    open_lookup_case("/ro/pathless",0400000,-KERNEL_ELOOP,0);
+    open_lookup_case("/ro/pathless",0200000,-KERNEL_ENOTDIR,0);
+    open_lookup_case("/ro/pathless",0100|0200,-KERNEL_EEXIST,0);
+    open_lookup_case("/ro/pathless/",0,-KERNEL_ENOENT,0);
     pathless_follow_error=-KERNEL_ENXIO;
     access_case("ENXIO pathless metadata",-100,"/ro/pathless",6,0);
     unsigned reopens=pathless_reopens;
-    open_lookup_case("/ro/pathless",0,-KERNEL_ENXIO,2);
+    open_lookup_case("/ro/pathless",0,-KERNEL_ENXIO,0);
     check("ENXIO must not reopen",pathless_reopens,reopens);
     pathless_follow_error=-KERNEL_ENOENT;
     struct kernel_vfs_stat stat;
     check("link cycle",kernel_vfs_stat_at(root,root,"/cycle",1,&stat),-KERNEL_ELOOP);
+    assert(!kernel_vfs_path_set_mode(root,0701));
     struct kernel_credentials actor=*kernel_credentials_current();
     actor.fsuid=1000;actor.fsgid=1000;actor.effective=0;
     const struct kernel_credentials *previous=kernel_credentials_override(&actor);
+    access_case("use real IDs for cached access",-100,"/rw-file",4,0);
+    int64_t result;
+    assert(!kernel_files_faccessat(&files,&fs,&mm,-100,user_path,4,KERNEL_FILES_AT_EACCESS,&result));
+    check("effective IDs on same file",result,-KERNEL_EACCES);
+    check("access preserved actor",kernel_credentials_current()==&actor,1);
+    cached_open_case(-100,"/rw-file",0,0,-KERNEL_EACCES);
     check("search permission before missing",kernel_vfs_stat_at(root,root,"/denied/missing",1,&stat),-KERNEL_EACCES);
     (void)kernel_credentials_override(previous);
     for (unsigned no_magic=0;no_magic<2;no_magic++) {
@@ -249,7 +290,6 @@ int main(void)
     access_case("empty path", -100, "", 0, -KERNEL_ENOENT);
     access_case("relative invalid dirfd", -9, "rw-file", 0, -KERNEL_EBADF);
     access_case("absolute ignores dirfd", -9, "/rw-file", 0, 0);
-    int64_t result;
     assert(!kernel_files_faccessat(&files, &fs, &mm, -9, 1, 8, 0, &result));
     check("invalid mode before pointer and dirfd", result, -KERNEL_EINVAL);
     assert(!kernel_files_faccessat(&files, &fs, &mm, -9, 1, 0, 0, &result));
@@ -267,6 +307,7 @@ int main(void)
     assert(!kernel_vfs_path_release(&readonly) && !kernel_vfs_path_release(&covered));
     assert(!kernel_vfs_unmount(ro) && !kernel_vfs_path_release(&root) && !kernel_vfs_unmount(rw));
     assert(!kernel_mm_release(&mm) && !physical_page_release(&pages, kernel.root_address));
+    mm_test_finish();
     assert(!physical_page_allocator_audit(&pages));
     struct kernel_heap_statistics final;
     kernel_heap_get_statistics(&heap, &final);
