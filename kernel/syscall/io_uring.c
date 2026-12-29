@@ -2756,11 +2756,11 @@ static int stop_file_worker(struct kernel_io_uring *ring)
  * An observable access, a different open file or a drain ends the run.
  * Larger worker copies must split exactly between requests. */
 static size_t resident_run(const struct uring_submission *entry,unsigned available,
-    uint64_t address,unsigned *items)
+    uint64_t address,bool worker,unsigned *items)
 {
     const struct uring_sqe *sqe=&entry->sqe;
     size_t length=sqe->length;
-    if (items) *items=1;
+    *items=1;
     if (available<2 || (sqe->flags&~URING_ASYNC) ||
         entry->error || entry->credentials || entry->linked_file || entry->may_wait_for_drain ||
         !entry->file || sqe->op_flags || !length ||
@@ -2774,13 +2774,13 @@ static size_t resident_run(const struct uring_submission *entry,unsigned availab
 #if BOAROS_MAX_CPUS > 1
     /* The worker may cross a page boundary only between complete items.
      * A miss in the next window leaves every later item cancelable. */
-    bool stepped=items && length<=step && !(length&(length-1)) &&
+    bool stepped=worker && length<=step && !(length&(length-1)) &&
         !((sqe->offset|address)&(step-1));
     if (stepped) limit=URING_FILE_BATCH*step;
 #if defined(__riscv)
     /* Aligned reads can use the existing all-or-nothing page-vector
      * operation. A miss returns to the original single submission. */
-    if (!items && sqe->opcode==URING_OP_READ &&
+    if (!worker && sqe->opcode==URING_OP_READ &&
         !((address|sqe->offset|length)&BOAROS_PAGE_MASK) &&
         !kernel_user_range_check(address,URING_FILE_BATCH*BOAROS_PAGE_SIZE)) {
         stepped=true;
@@ -2788,6 +2788,7 @@ static size_t resident_run(const struct uring_submission *entry,unsigned availab
     }
 #endif
 #else
+    (void)worker;
     bool stepped=false;
     /* A subpage write holds interrupts off through the resident copy. */
     if (sqe->opcode==URING_OP_WRITE && limit>1024) limit=1024;
@@ -2802,9 +2803,36 @@ static size_t resident_run(const struct uring_submission *entry,unsigned availab
             !next->sqe.length || (stepped && next->sqe.length!=sqe->length) ||
             next->sqe.length>limit-length) break;
         length+=next->sqe.length;
-        if (items) (*items)++;
+        (*items)++;
     }
     return length;
+}
+
+/* A fully copied, independent run has no links, drains or skipped results.
+ * Only publish together if every request already owns a completion slot.
+ * Drop the file references before taking the completion lock. */
+static bool complete_resident_run(struct kernel_io_uring *ring,struct kernel_files *files,
+    struct uring_submission *entries,unsigned count)
+{
+    for (unsigned i=0;i<count;i++)
+        if (entries[i].spare) return false;
+    for (unsigned i=0;i<count;i++)
+        if (put_file(files,&entries[i].file)) entries[i].error=-KERNEL_EIO;
+    bool wake=false;
+    {
+        KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+        ring->cq_reserved-=count;
+        for (unsigned i=0;i<count;i++) {
+            struct uring_submission *entry=&entries[i];
+            struct uring_completion cqe={.data=entry->sqe.data,
+                .result=entry->error ? entry->error : (int32_t)entry->sqe.length};
+            publish_locked(ring,&cqe);
+            wake|=order_remove_locked(ring,&entry->order);
+        }
+        __atomic_store_n(&ring->shared->cq_tail,ring->cq_tail,__ATOMIC_RELEASE);
+    }
+    if (wake) wake_queue(&ring->file_ready);
+    return true;
 }
 
 static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_call *call,
@@ -2929,7 +2957,7 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
         (entries->sqe.opcode==URING_OP_READ || entries->sqe.opcode==URING_OP_WRITE) &&
         entries->sqe.flags==URING_ASYNC) {
         unsigned n;
-        size_t length=resident_run(entries,count,batch->items[0].sqe.address,&n);
+        size_t length=resident_run(entries,count,batch->items[0].sqe.address,true,&n);
         if (n>1) {
             batch->copy_count=n;
             batch->copy_bytes=(uint16_t)length;
@@ -3287,12 +3315,20 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
         } else if (inline_io && (entry->sqe.opcode==URING_OP_READ || plain_write)) {
             const struct uring_sqe *sqe=&entry->sqe;
             struct kernel_uaccess_iovec iov={kernel_user_access_address(sqe->address),sqe->length};
-            iov.length=resident_run(entry,submitted-i,iov.base,NULL);
+            unsigned items;
+            iov.length=resident_run(entry,submitted-i,iov.base,false,&items);
             if (sqe->length<=KERNEL_FILES_MAX_RW_COUNT && !kernel_user_range_check(iov.base,iov.length))
                 inline_result=kernel_files_uring_regular_rw(files,mm,&entry->file,&iov,1,iov.length,
                     (int64_t)sqe->offset,sqe->op_flags,sqe->opcode==URING_OP_WRITE,
                     sqe->op_flags&KERNEL_RWF_NOWAIT ? KERNEL_URING_WORKER : KERNEL_URING_INLINE);
             else inline_result=-KERNEL_EFAULT;
+            if (items>1 && inline_result==(int64_t)iov.length &&
+                complete_resident_run(ring,files,entry,items)) {
+                events=1;
+                call->first+=items;
+                i+=items-1;
+                continue;
+            }
         }
         if (inline_result>(int64_t)entry->sqe.length && (plain_write || entry->sqe.opcode==URING_OP_READ)) {
             copied_prefix=inline_result-entry->sqe.length;

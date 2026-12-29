@@ -439,6 +439,30 @@ static void adjacent_io(void)
     size_t page=sysconf(_SC_PAGESIZE);
     unsigned char *out=mmap(NULL,2*page,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
     CHECK(out!=MAP_FAILED);
+    /* Leave three completion slots free for eight adjacent reads. After
+     * draining the overflow, repeat across the end of the ring. */
+    for (unsigned n=0;n<13;) {
+        unsigned count=n==0 ? 8 : 5;
+        for (unsigned i=0;i<count;i++)
+            push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_NOP,.fd=-1,.user_data=n+i});
+        CHECK(enter(&r,count,0,0)==count);
+        n+=count;
+    }
+    for (unsigned pass=0;pass<3;pass++) {
+        memset(out,0,512);
+        for (unsigned i=0;i<8;i++)
+            push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_READ,.fd=fd,.off=i*64,
+                .len=64,.addr=(uintptr_t)(out+i*64),.user_data=60+i});
+        CHECK(enter(&r,8,0,0)==8);
+        if (!pass) for (unsigned i=0;i<13;i++) expect(&r,i,0);
+        unsigned seen=0;
+        for (unsigned i=0;i<8;i++) {
+            struct completion c=pop(&r);
+            CHECK(c.result==64 && !c.flags && c.data>=60 && c.data<68);
+            seen|=1U<<(c.data-60);
+        }
+        CHECK(seen==255 && !memcmp(out,input,512));
+    }
     for (unsigned async=0;async<2;async++) {
         for (unsigned pass=0;pass<4;pass++) {
             unsigned char *target=pass==2 ? out+page-192 : out;
