@@ -280,6 +280,40 @@ static void local_user_copy(int fd)
         CHECK(pread(fd,dest,128,from) == (ssize_t)prefix);
         CHECK(dest[-1] == 0xa5 && !memcmp(dest,input+from,prefix));
     }
+    /* Exercise every word boundary of a short copy in both directions. */
+    int stream[2];
+    CHECK(!pipe2(stream,O_NONBLOCK));
+    for (size_t width=32;width<=128;width*=2) {
+        for (size_t prefix=8;prefix<width;prefix+=8) {
+            unsigned char *edge=output+page-prefix;
+            unsigned char snapshot[128];
+            /* A fault can leave complete words or abort the whole copy
+             * group. Only bytes reported as read form a committed prefix. */
+            memset(edge-1,0xa5,prefix+1);
+            ssize_t n=pread(fd,edge,width,0);
+            CHECK((n==-1 && errno==EFAULT) || (n>0 && n<=(ssize_t)prefix));
+            CHECK(edge[-1]==0xa5 && (n<0 || !memcmp(edge,input,(size_t)n)));
+#if defined(__loongarch__)
+            /* Each LoongArch user load has a distinct fixup. Check its
+             * exact prefix and the original contents beyond the fault. */
+            memset(edge,0x5a,prefix);
+            CHECK(pwrite(fd,edge,width,0)==(ssize_t)prefix);
+            CHECK(pread(fd,snapshot,width,0)==(ssize_t)width);
+            CHECK(!memcmp(snapshot,edge,prefix));
+            CHECK(!memcmp(snapshot+prefix,input+prefix,width-prefix));
+            CHECK(pwrite(fd,input,prefix,0)==(ssize_t)prefix);
+#endif
+            /* A failed atomic pipe write publishes nothing. A failed
+             * single-fragment read leaves that entire fragment available. */
+            CHECK(write(stream[1],edge,width)==-1 && errno==EFAULT);
+            CHECK(read(stream[0],snapshot,width)==-1 && errno==EAGAIN);
+            CHECK(write(stream[1],input,width)==(ssize_t)width);
+            CHECK(read(stream[0],edge,width)==-1 && errno==EFAULT);
+            CHECK(read(stream[0],snapshot,width)==(ssize_t)width);
+            CHECK(!memcmp(snapshot,input,width));
+        }
+    }
+    CHECK(!close(stream[0]) && !close(stream[1]));
     CHECK(!mprotect(output,page,PROT_READ));
     errno=0;CHECK(pread(fd,output,32,0)==-1 && errno==EFAULT);
     CHECK(!mprotect(output,2*page,PROT_READ|PROT_WRITE));

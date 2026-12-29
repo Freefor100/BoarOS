@@ -2257,20 +2257,30 @@ static __attribute__((noinline)) unsigned reclaim_pipe_spares_locked(
 }
 
 #if PHYSICAL_PAGE_PIPE_CACHES
+/* Ordinary reads and writes exchange the direct pointer. Only a detached
+ * page returning to the allocator needs a physical address. */
+static uint64_t pipe_cache_address(const struct physical_page_pipe_cache *cache, void *page)
+{
+    uint64_t address;
+    if (!cache->physical_address(page,&address) || (address & BOAROS_PAGE_MASK))
+        __builtin_trap();
+    return address;
+}
+
 static unsigned reclaim_pipe_caches_locked(struct physical_page_allocator *a,struct page_work *work)
 {
     unsigned released=0;
     for (unsigned i=0;i<PHYSICAL_PAGE_PIPE_CACHES;i++) {
         struct physical_page_pipe_cache *cache=a->pipe_caches[i];
         if (!cache) continue;
-        uint64_t address;
+        void *page;
         {
             KERNEL_RAW_SCOPE(ring,cache->lock);
-            if (!cache->page) continue;
+            page=cache->page;
+            if (!page) continue;
             cache->page=0;
-            address=cache->address;
         }
-        physical_page_release_buddy(a,address,0,1,work);
+        physical_page_release_buddy(a,pipe_cache_address(cache,page),0,1,work);
         released++;
     }
     return released;
@@ -2297,7 +2307,8 @@ void physical_page_pipe_cache_unregister(struct physical_page_allocator *a,
     for (unsigned i=0;i<PHYSICAL_PAGE_PIPE_CACHES;i++) {
         if (a->pipe_caches[i]!=cache) continue;
         a->pipe_caches[i]=0;
-        if (cache->page) physical_page_release_buddy(a,cache->address,0,1,&work);
+        if (cache->page)
+            physical_page_release_buddy(a,pipe_cache_address(cache,cache->page),0,1,&work);
         return;
     }
     __builtin_trap();

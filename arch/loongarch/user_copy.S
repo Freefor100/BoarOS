@@ -55,12 +55,8 @@ la_uaccess_fixups_start:
 .Lbatch\@:
     li.w $t1, 32
     bltu $a2, $t1, .Lwords\@
-    .if \to_user
-    andi $t1, $a0, 31
-    .else
-    andi $t1, $a1, 31
-    .endif
-    bnez $t1, .Lword\@
+    /* Both addresses are word aligned. Each faulting user word has its
+     * own recovery point, including words on the next page. */
     li.w $t1, 128
     bltu $a2, $t1, .Lcheck64\@
     .balign 16
@@ -275,8 +271,9 @@ la_uaccess_fixups_start:
     addi.d $a0, $a0, 8
     addi.d $a1, $a1, 8
     addi.d $a2, $a2, -8
-    b .Lbatch\@
+    bgeu $a2, $t1, .Lword\@
     .if \to_user
+    b .Lbytes\@
 /* Align user stores, then assemble each word from aligned in-range kernel
  * loads so every recovered store reports exact remaining bytes in $a2. */
 .Ldst_align\@:

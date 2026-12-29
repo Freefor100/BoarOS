@@ -318,6 +318,15 @@ static void *overlap_reader(void *argument)
     __atomic_store_n(&overlap_read_done,1,__ATOMIC_RELEASE);
     return 0;
 }
+#if PHYSICAL_PAGE_PIPE_CACHES
+static unsigned cache_translations;
+static kernel_heap_physical_address_fn translate_pipe_page;
+static int count_pipe_translation(const void *page,uint64_t *physical)
+{
+    ++cache_translations;
+    return translate_pipe_page(page,physical);
+}
+#endif
 static void pipe_page_ownership_case(struct kernel_heap *heap)
 {
     pipe_bind(0,0);
@@ -328,7 +337,15 @@ static void pipe_page_ownership_case(struct kernel_heap *heap)
     kernel_heap_get_statistics(heap,&after_heap);
     assert(before-physical_page_available(heap->page_allocator)==after_heap.current_pages-before_heap.current_pages);
     assert(!kernel_pipe_destroy_unowned(empty));
+#if PHYSICAL_PAGE_PIPE_CACHES
+    translate_pipe_page=heap->physical_address;
+    heap->physical_address=count_pipe_translation;
+#endif
     struct kernel_pipe *pipe=pipe_table(heap);mm_test_bind_files(&files);
+#if PHYSICAL_PAGE_PIPE_CACHES
+    heap->physical_address=translate_pipe_page;
+    cache_translations=0;
+#endif
     size_t copied;unsigned char marker=0;
     assert(!kernel_copy_to_user(&domain_mm,PIPE_TARGET,&marker,1,&copied) && copied==1);
     before=physical_page_available(heap->page_allocator);
@@ -340,7 +357,7 @@ static void pipe_page_ownership_case(struct kernel_heap *heap)
     struct kernel_uaccess_iovec target={PIPE_TARGET,1};int64_t bytes;
     assert(!kernel_pipe_readv(pipe,&domain_mm,&target,1,1,0,&bytes) && bytes==1);
 #if PHYSICAL_PAGE_PIPE_CACHES
-    assert(pipe->spare.page && pipe->spare.address==physical);
+    assert(pipe->spare.page && !cache_translations);
 #endif
     assert(physical_page_available(heap->page_allocator)==before-1);
     measured_pipe_metadata=kernel_pipe_metadata_lock(pipe);
@@ -366,13 +383,16 @@ static void pipe_page_ownership_case(struct kernel_heap *heap)
     struct physical_page_allocator *allocator=heap->page_allocator;
     uint64_t available=physical_page_available(allocator);
     assert(available==before-1);
+#if PHYSICAL_PAGE_PIPE_CACHES
+    assert(!cache_translations);
+#endif
     uint64_t *held=calloc(available,sizeof(*held));
     assert(held);
     for (uint64_t i=0;i<available;i++) assert(!physical_page_allocate_order_nosleep(allocator,0,&held[i]));
     assert(!physical_page_available(allocator));
     assert(!physical_page_allocate_order_nosleep(allocator,0,&reused) && reused==physical);
 #if PHYSICAL_PAGE_PIPE_CACHES
-    assert(!pipe->spare.page);
+    assert(!pipe->spare.page && cache_translations==1);
 #endif
     assert(!physical_page_release(allocator,reused));
     for (uint64_t i=0;i<available;i++) assert(!physical_page_release(allocator,held[i]));
@@ -383,6 +403,9 @@ static void pipe_page_ownership_case(struct kernel_heap *heap)
     assert(physical_page_available(allocator)==before-1);
     assert(!kernel_files_release(&files));
     assert(physical_page_available(allocator)>=before);
+#if PHYSICAL_PAGE_PIPE_CACHES
+    assert(cache_translations==2);
+#endif
     puts("PASS pipe first fragment: one lock per read phase, reused payload, allocator pressure and close drained");
 }
 static void pipe_copy_overlap_case(struct kernel_heap *heap)

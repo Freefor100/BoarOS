@@ -37,9 +37,9 @@ flowchart TD
 - **多核构建的单次写入**。套接字接收、管道与页缓存等单次写入在核对当前地址空间及完整用户范围后，直接进入本核拷贝。跨地址空间访问和分段写入仍使用相应的软件固定或写游标路径。
 - **架构访问权限边界**：
   - **RISC-V 64（`arch/riscv/user_copy.S`、`riscv_uaccess_fault()`）**：仅在实际拷贝区间首尾通过 `csrs`/`csrc sstatus, 0x40000`（`SUM` 位，bit 18）开闭访问权限，陷入恢复表为 `.rodata.riscv_uaccess_fixups`。
-  - **LoongArch 64（`arch/loongarch/user_copy.S`、`la_uaccess_fault()`）**：用户页表项编码特权等级 `PLV=3` 且限制特权等级 `RPLV=0`，内核态（`PLV0`）无需切换控制状态寄存器即可直接通过硬件页表访问本核用户页（包括已从内核直接映射摘除的 `memfd_secret` 秘密页）。汇编例程实现 64 字节／32 字节／8 字节展开、非对齐源移位拼装以及四字节展开且遇空字符立即停步的字符串读取，并将全部用户访存指令登记在 `.rodata.la_uaccess_fixups`。内核态触发用户地址空间内的页故障或地址错误（`ECODE` 为 `1`/`2`/`4`/`5`/`7`/`8`/`9`）时，`la_uaccess_fault()` 将原因码写入 `$t5`（`frame->regs[17]`）并把返回地址 `ERA` 改写为对应恢复点，脱离陷入帧后由公共层对可重试页故障（`PIL`/`PIS`/`PME`/`PNR`/`PPI`）调用 `kernel_mm_resolve_user_fault()` 按需装页或处理写时复制并续传。
+  - **LoongArch 64（`arch/loongarch/user_copy.S`、`la_uaccess_fault()`）**：用户页表项编码特权等级 `PLV=3` 且限制特权等级 `RPLV=0`，内核态（`PLV0`）无需切换控制状态寄存器即可直接通过硬件页表访问本核用户页（包括已从内核直接映射摘除的 `memfd_secret` 秘密页）。源和目标都对齐到 8 字节后，内核可以按剩余长度每轮复制 128、64 或 32 字节。一次 64 字节复制由八条 8 字节读指令和八条 8 字节写指令完成，即使用户地址只对齐到 8 字节也可以直接执行。每条访问用户内存的指令在 `.rodata.la_uaccess_fixups` 中都有单独的恢复位置。例如写入第八个机器字时碰到不可写页，前七个机器字已写入，内核据此记录 56 字节的进度。内核态触发用户地址空间内的页故障或地址错误（`ECODE` 为 `1`/`2`/`4`/`5`/`7`/`8`/`9`）时，`la_uaccess_fault()` 将原因码写入 `$t5`（`frame->regs[17]`）并把返回地址 `ERA` 改写为对应恢复点，脱离陷入帧后由公共层对可重试页故障（`PIL`/`PIS`/`PME`/`PNR`/`PPI`）调用 `kernel_mm_resolve_user_fault()` 按需装页或处理写时复制并续传。
   - **AArch64（`arch/aarch64/user_copy.S`、`aarch64_uaccess_fault()`）**：使用非特权访存指令 `LDTR`/`STTR` 按用户态权限读写，在保持特权访问禁止（Privileged Access Never，PAN）开启的前提下通过 `.rodata.aarch64_uaccess_fixups` 恢复。
-- **高吞吐展开与对齐策略**：
+- **RISC-V 的展开与对齐策略**：
   - 当源地址与目标地址对 8 字节同余时，先逐字节对齐到 8 字节和 32 字节边界，随后进入每轮 **32 字节**（四条 64 位 `ld`/`sd`）的展开循环。写入用户空间（`riscv_copy_to_user`）时，先一口气读齐本轮的四个内核机器字（`t0, t2, t3, t4`），再连续写入用户地址，减少内核页与用户页地址转换交替竞争。
   - 当源和目标的 8 字节页内偏移不同时：写入用户空间先将用户目标对齐到 8 字节，再从请求范围内的对齐内核字移位拼装出对齐的 64 位写入（`.Lshift_words`）；从用户空间读取（`riscv_copy_from_user`）则退回逐字节循环，避免为了拼装一个机器字而提前越界读取后续不可读页面、导致丢失原本合法的前缀。
 - **精确异常表恢复（`.rodata.riscv_uaccess_fixups`）**：

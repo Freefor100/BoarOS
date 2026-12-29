@@ -229,6 +229,7 @@ enum kernel_pipe_status kernel_pipe_create(
     }
     pipe->proc_identity=identity;
 #if PHYSICAL_PAGE_PIPE_CACHES
+    pipe->spare.physical_address=heap->physical_address;
     physical_page_pipe_cache_register(pipe->allocator,&pipe->spare,kernel_pipe_metadata_lock(pipe));
 #endif
     *owner = pipe;
@@ -503,6 +504,27 @@ int kernel_pipe_fifo_open(struct kernel_heap *heap,struct kernel_vfs_node *node,
 static uint32_t next_slot(const struct kernel_pipe *pipe,uint32_t slot)
 { return (slot+1U)&(pipe->ring_size-1U); }
 
+static inline __attribute__((always_inline)) void *pipe_finish_buffer(
+    struct kernel_pipe *pipe,struct kernel_pipe_buffer *part,uint32_t slot,
+    unsigned *order,int *reusable)
+{
+    void *page=part->page;
+    *order=part->order;
+    if (reusable) {
+        *reusable=part->reusable;
+#if PHYSICAL_PAGE_PIPE_CACHES
+        if (__builtin_expect(*reusable && pipe->spare.lock && !pipe->spare.page,1)) {
+            pipe->spare.page=page;
+            page=0;
+        }
+#endif
+    }
+    *part=(struct kernel_pipe_buffer){0};
+    pipe->head=next_slot(pipe,slot);
+    pipe->slots--;
+    return page;
+}
+
 static inline __attribute__((always_inline)) void *pipe_consume(
     struct kernel_pipe *pipe,uint64_t count,unsigned *order,int *reusable)
 {
@@ -515,22 +537,7 @@ static inline __attribute__((always_inline)) void *pipe_consume(
         part->length-=(uint16_t)count;
         return NULL;
     }
-    void *page=part->page;
-    *order=part->order;
-    if (reusable) {
-        *reusable=part->reusable;
-#if PHYSICAL_PAGE_PIPE_CACHES
-        if (*reusable && pipe->spare.lock && !pipe->spare.page) {
-            pipe->spare.address=pipe_page_head(pipe,page,0);
-            pipe->spare.page=page;
-            page=0;
-        }
-#endif
-    }
-    *part=(struct kernel_pipe_buffer){0};
-    pipe->head=next_slot(pipe,slot);
-    pipe->slots--;
-    return page;
+    return pipe_finish_buffer(pipe,part,slot,order,reusable);
 }
 
 static void pipe_put_consumed_page(struct kernel_pipe *pipe,void *page,unsigned order,
@@ -644,9 +651,10 @@ static int64_t pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
             kernel_raw_lock_acquire(kernel_pipe_metadata_lock(pipe),&metadata);
         }
         if (pipe->bytes) {
-            struct kernel_pipe_buffer *part=&pipe->buffers[pipe->head];
+            uint32_t slot=pipe->head;
+            struct kernel_pipe_buffer *part=&pipe->buffers[slot];
             if (BOAROS_LOCK_DEBUG && (!pipe->slots || !part->page || !part->length ||
-                pipe->read_slot!=KERNEL_PIPE_NO_SLOT)) __builtin_trap();
+                pipe->read_slot!=KERNEL_PIPE_NO_SLOT || pipe->merge_slot==slot)) __builtin_trap();
             size_t length=count<pipe->bytes?count:(size_t)pipe->bytes;
 #if PIPE_SOFTWARE_SHORT_COPY
             if (user && length<=part->length) {
@@ -658,11 +666,18 @@ static int64_t pipe_read_begin(struct kernel_pipe *pipe,size_t count,int nonbloc
                 destination,part->page+part->offset,length)==length) {
 #endif
 #if (ARCH_UACCESS_NATIVE || PIPE_SOFTWARE_SHORT_COPY) && !BOAROS_COST_DIAGNOSTICS
-                size_t consumed=part->packet ? part->length : length;
-                int wake_writers=consumed==part->length && pipe->slots==pipe->ring_size;
                 unsigned order=0;
-                int reusable=0;
-                void *page=pipe_consume(pipe,consumed,&order,&reusable);
+                int reusable=0, wake_writers=0;
+                void *page=NULL;
+                /* The ring still protects this exact fragment. A packet read
+                 * consumes its suffix too, but returns only the copied bytes. */
+                if (__builtin_expect(length==part->length || part->packet,1)) {
+                    wake_writers=pipe->slots==pipe->ring_size;
+                    __atomic_store_n(&pipe->bytes,pipe->bytes-part->length,__ATOMIC_RELAXED);
+                    page=pipe_finish_buffer(pipe,part,slot,&order,&reusable);
+                } else {
+                    (void)pipe_consume(pipe,length,&order,&reusable);
+                }
                 pipe_drop_grant_locked(&borrow->guard,&metadata);
                 kernel_raw_lock_release(&metadata);
 #if PIPE_SOFTWARE_SHORT_COPY

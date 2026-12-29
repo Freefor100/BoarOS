@@ -15,12 +15,12 @@
 #endif
 
 #if PHYSICAL_PAGE_PIPE_CACHES
-/* The pipe's ring lock protects the page and its physical address. The
- * allocator locks the registry through reclaim and final unregistration. */
+/* The ring lock protects the idle page. Its direct-map translator is fixed
+ * before registration and remains valid until the allocator unregisters it. */
 struct physical_page_pipe_cache {
     struct kernel_raw_lock *lock;
     void *page;
-    uint64_t address;
+    int (*physical_address)(const void *, uint64_t *);
 };
 #endif
 
