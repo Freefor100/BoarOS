@@ -1670,13 +1670,15 @@ static int control_prepare(struct kernel_socket *socket,int credentials,
     }
     return 0;
 }
-static int control_limit(struct kernel_socket_control *control)
+static int control_limit(struct kernel_socket_control *control,
+    const struct kernel_socket_message *message)
 {
     if(!control || !control->count)return 0;
     const struct kernel_credentials *cred=kernel_credentials_current();
     if(kernel_credentials_capable(cred,KERNEL_CAP_SYS_RESOURCE) || kernel_credentials_capable(cred,KERNEL_CAP_SYS_ADMIN))return 0;
     struct kernel_rlimit64 limit;
-    if(kernel_task_get_rlimit(kernel_task_current(),KERNEL_RLIMIT_NOFILE,&limit)!=KERNEL_TASK_STATUS_OK)__builtin_trap();
+    if (message && message->deferred) limit.current=message->deferred->nofile;
+    else if(kernel_task_get_rlimit(kernel_task_current(),KERNEL_RLIMIT_NOFILE,&limit)!=KERNEL_TASK_STATUS_OK)__builtin_trap();
     return control->account->unix_inflight>limit.current?-KERNEL_ETOOMANYREFS:0;
 }
 static void rights_mark(struct kernel_socket *socket,struct kernel_socket **work)
@@ -7303,8 +7305,39 @@ int kernel_socket_unix_wait_error(struct kernel_socket *socket)
     if(error)socket->pending_error=0;
     socket_state_release(&irq);return error;
 }
+/* Called under the same endpoint lock as the failed admission. A named
+ * destination can fill without ever becoming the sender's connected peer.
+ * Watch the actual constraint and also observe shutdown of the other end. */
+static int unix_defer_send(struct kernel_socket_write_request *request,
+    struct kernel_socket_message *message, struct kernel_socket *full)
+{
+    struct kernel_socket_send_wait *wait=message ? message->deferred : NULL;
+    if (wait && wait->space) {
+        struct kernel_socket *sender=request->socket, *peer=request->unix_destination;
+        unix_get_locked(peer);
+        wait->peer=peer;
+        wait->space->readiness_mask=KERNEL_POLLOUT|KERNEL_POLLWRNORM|KERNEL_POLLERR|KERNEL_POLLHUP;
+        kernel_wait_queue_add(&full->wait, wait->space);
+        if (peer!=sender) {
+            wait->shutdown->readiness_mask=KERNEL_POLLERR|KERNEL_POLLHUP;
+            kernel_wait_queue_add(full==peer ? &sender->wait : &peer->wait, wait->shutdown);
+        }
+    }
+    return -KERNEL_EAGAIN;
+}
+
+void kernel_socket_finish_send_wait(struct kernel_socket_send_wait *wait)
+{
+    if (!wait->peer) return;
+    if (kernel_wait_node_remove_sync(wait->space) || kernel_wait_node_remove_sync(wait->shutdown))
+        __builtin_trap();
+    unix_put(wait->peer);
+    wait->peer=NULL;
+}
+
 static int unix_reserve_packet(struct kernel_socket_write_request *request,
-    struct socket_state_guard *state,uint32_t count,uint32_t flags,int *credentials)
+    struct socket_state_guard *state,uint32_t count,uint32_t flags,int *credentials,
+    struct kernel_socket_message *message)
 {
     uint64_t deadline=0;
     int waiting=0;
@@ -7322,7 +7355,8 @@ static int unix_reserve_packet(struct kernel_socket_write_request *request,
             *credentials=sender->passcred || peer->passcred || peer->listener!=NULL;
             return 0;
         }
-        if(flags&KERNEL_SOCKET_MSG_DONTWAIT)return -KERNEL_EAGAIN;
+        if (peer->read_closed) return -KERNEL_EPIPE;
+        if(flags&KERNEL_SOCKET_MSG_DONTWAIT)return unix_defer_send(request,message,sender);
         if(!waiting) {
             deadline=unix_deadline(sender);
             waiting=1;
@@ -7335,7 +7369,7 @@ static int unix_reserve_packet(struct kernel_socket_write_request *request,
 /* Sender memory is reserved before copying. Receiver queue admission follows
  * filtering: a dropped datagram succeeds even when the peer queue is full. */
 static int unix_admit_receive(struct kernel_socket_write_request *request,
-    struct socket_state_guard *state)
+    struct socket_state_guard *state,struct kernel_socket_message *message)
 {
     uint64_t deadline=0;
     int waiting=0;
@@ -7346,7 +7380,7 @@ static int unix_admit_receive(struct kernel_socket_write_request *request,
         if(peer->read_closed)return -KERNEL_EPIPE;
         if(sender->type==SOCKET_DGRAM && peer->peer && peer->peer!=sender)return -KERNEL_EPERM;
         if(!unix_queue_full(sender,peer))return 0;
-        if(request->flags&KERNEL_SOCKET_MSG_DONTWAIT)return -KERNEL_EAGAIN;
+        if(request->flags&KERNEL_SOCKET_MSG_DONTWAIT)return unix_defer_send(request,message,peer);
         if(!waiting) {
             deadline=unix_deadline(sender);
             waiting=1;
@@ -7413,13 +7447,14 @@ static int unix_commit_packet_locked(
 }
 
 static __attribute__((noinline)) int unix_publish_packet(
-    struct kernel_socket_write_request *request,uint32_t count,struct kernel_socket_control **control)
+    struct kernel_socket_write_request *request,uint32_t count,struct kernel_socket_control **control,
+    struct kernel_socket_message *message)
 {
     struct kernel_lock_guard gc __attribute__((cleanup(kernel_lock_scope_release)));gc.lock=0;
     int result=0;
     if(*control && (*control)->unix_count)rights_acquire(&gc);
     SOCKET_STATE(endpoint);
-    result=control_limit(*control);if(result)return result;
+    result=control_limit(*control,message);if(result)return result;
     struct kernel_socket *peer=request->unix_destination;
     if(!peer || peer->destroying || request->socket->write_closed || peer->read_closed) {
         result=request->socket->type==SOCKET_DGRAM && peer && peer->destroying?-KERNEL_ECONNREFUSED:-KERNEL_EPIPE;
@@ -7698,7 +7733,7 @@ int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
             }
             request->payload_size=count;request->flags=flags;
             result=request->unix_destination?
-                unix_reserve_packet(request,&preflight,(uint32_t)count,flags,&credentials):unix_peer_failure(socket);
+                unix_reserve_packet(request,&preflight,(uint32_t)count,flags,&credentials,message):unix_peer_failure(socket);
             if (!result && unix_spare && request->reserved <= UNIX_STREAM_SPARE_MAX)
                 request->packet = unix_stream_take_spare(socket, request->reserved);
         }
@@ -7713,7 +7748,7 @@ int kernel_socket_packet_prepare(struct kernel_socket_write_request *request,
         socket_write_begin_locked(request,pin_owner,socket);
         request->unix_destination=peer;
         request->payload_size=count;request->flags=flags;
-        result=unix_reserve_packet(request,&admission,(uint32_t)count,flags,&credentials);
+        result=unix_reserve_packet(request,&admission,(uint32_t)count,flags,&credentials,message);
         if(result)goto out;
     }
     if(socket->domain==KERNEL_SOCKET_DOMAIN_UNIX) {
@@ -7770,7 +7805,7 @@ out:
  * remain on the stack while a user page faults into filesystem I/O. */
 static __attribute__((noinline)) int socket_finish_packet(
     struct kernel_socket_write_request *request,uint32_t count,
-    struct kernel_socket_control **control)
+    struct kernel_socket_control **control,struct kernel_socket_message *message)
 {
     struct kernel_socket *socket=request->socket;
     struct socket_packet *packet=request->packet;
@@ -7784,7 +7819,7 @@ static __attribute__((noinline)) int socket_finish_packet(
             if(kept<packet->length)packet->length=kept;
         }
         SOCKET_STATE(admission);
-        int result=unix_admit_receive(request,&admission);
+        int result=unix_admit_receive(request,&admission,message);
         if(result)return result;
         /* A plain record has no remaining work outside the endpoint lock.
          * Control messages keep their slot while acquiring rights ownership. */
@@ -7792,7 +7827,7 @@ static __attribute__((noinline)) int socket_finish_packet(
         request->unix_destination->unix_reserved++;
         request->unix_receive_reserved=1;
     }
-    return unix_publish_packet(request,count,control);
+    return unix_publish_packet(request,count,control,message);
 }
 
 #define ROUTE_RESPONSE_MAX 16384U
@@ -8160,7 +8195,7 @@ int kernel_socket_packet_write(struct kernel_socket_write_request *request,
     if (request->socket->domain==KERNEL_SOCKET_DOMAIN_PACKET) {
         result=packet_send_frame(request);goto out;
     }
-    result=socket_finish_packet(request,(uint32_t)count,control);
+    result=socket_finish_packet(request,(uint32_t)count,control,message);
     if(result<0)goto out;
     *request->pin_owner=request->pin;request->pin=NULL;request->socket=NULL;
     return result;

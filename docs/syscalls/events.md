@@ -211,7 +211,9 @@
 
 应用可以用 `IORING_OP_ASYNC_CANCEL` 按 `user_data` 取消等待中的请求，也可以用 `IORING_OP_TIMEOUT_REMOVE` 撤销定时器。取消操作与原请求分别报告结果。仍在等待的原请求以 `-ECANCELED` 表示已取消。如果取消时内核已接纳连接或读到数据，应用仍要处理这次操作的结果。应用应等原请求的最后一条完成记录到达，再释放其仍可能访问的地址和缓冲区。
 
-`IORING_OP_SENDMSG` 和 `IORING_OP_RECVMSG` 从 `struct msghdr` 的 `msg_iovlen` 读取缓冲区个数。提交条目的 `len` 可以为零。对于不带辅助控制消息的 Unix 域数据报，`IOSQE_ASYNC` 把发送交给工作线程，`IOSQE_IO_DRAIN` 要求等待之前的请求完成后再发送。目标路径按提交进程的根目录和当前目录解析。接收队列已满时，完成项返回 `-EAGAIN`，程序可在队列腾出空间后重试。
+应用提交 `IORING_OP_SENDMSG` 或 `IORING_OP_RECVMSG` 时，`sqe.addr` 指向一份 `struct msghdr`。内核从 `msg_iovlen` 读取缓冲区个数，提交项的 `len` 可以为零。对 Unix 域数据报，`IOSQE_ASYNC` 把发送交给工作线程，`IOSQE_IO_DRAIN` 要求此前请求先完成。目标路径按提交进程的根目录和当前目录解析。辅助消息 `SCM_RIGHTS` 传递打开文件引用，`SCM_CREDENTIALS` 传递经权限检查的进程身份。传递环文件本身会返回 `-EINVAL`（参数无效）。
+
+当发送额度用尽或接收队列已满时，设置了 `MSG_DONTWAIT` 或文件状态标志 `O_NONBLOCK` 的发送返回 `-EAGAIN`（暂时没有空间）。阻塞发送等待空位，`SO_SNDTIMEO` 限制等待时间。用 `IORING_OP_ASYNC_CANCEL` 成功取消仍在等待的请求时，取消项返回 0，原发送项返回 `-ECANCELED`（操作已取消）。如果工作线程已开始处理该项，取消操作可能返回 `-EALREADY`（操作正在进行）。
 
 ## `io_uring_register`
 

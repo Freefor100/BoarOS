@@ -57,7 +57,17 @@ struct kernel_socket_ipv4_error {
     uint8_t ttl, control_flags;
     unsigned char payload[];
 };
+/* The sending file owns the source endpoint. The deferred send takes a
+ * separate peer reference only while a queue registration is outstanding. */
+struct kernel_socket_send_wait {
+    struct kernel_wait_node *space, *shutdown;
+    struct kernel_socket *peer;
+    uint64_t nofile;
+};
+void kernel_socket_finish_send_wait(struct kernel_socket_send_wait *);
+
 struct kernel_socket_message {
+    struct kernel_socket_send_wait *deferred;
     struct kernel_socket_control *control;
     struct kernel_socket_control *credentials; /* send snapshot retained across stream fragments */
     struct kernel_socket_ipv4_error *ipv4_error;

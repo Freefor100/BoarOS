@@ -344,7 +344,7 @@ struct kernel_task {
     struct kernel_fanotify_read *fanotify_read;
     uint64_t scheduled_ticks;
     struct kernel_rseq rseq;
-    struct uring_socket_request *uring_sockets; /* files_access protects submitter borrows. */
+    struct uring_socket_link *uring_sockets; /* files_access protects submitter borrows. */
 } __attribute__((aligned(16)));
 
 static inline uint64_t kernel_signal_has_user_return_work(const struct kernel_task *task)

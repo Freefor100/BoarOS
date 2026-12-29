@@ -164,6 +164,8 @@ int kernel_socket_control_parse(struct kernel_socket_call *call,uint64_t length)
                     if (status) __builtin_trap();
                     if (error) return (int)error;
                     control->count++;
+                    if (kernel_open_file_kind(control->files[control->count-1]) ==
+                        KERNEL_OPEN_FILE_KIND_IO_URING) return -KERNEL_EINVAL;
                 }
             } else {
                 if (header.length!=sizeof(header)+sizeof(struct control_credentials)) return -KERNEL_EINVAL;

@@ -1657,7 +1657,7 @@ int kernel_io_uring_socket_validate(const struct uring_sqe *sqe)
 int kernel_io_uring_import_datagram(struct kernel_files *files,struct kernel_mm *mm,
     const struct uring_sqe *sqe,struct kernel_open_file_description *file,
     struct kernel_uaccess_iov_snapshot *iov,struct kernel_socket_address *destination,
-    unsigned char path[108])
+    unsigned char path[108],struct kernel_socket_message *message)
 {
     struct kernel_socket *socket=kernel_open_file_socket(file);
     if (!socket) return -KERNEL_ENOTSOCK;
@@ -1669,7 +1669,6 @@ int kernel_io_uring_import_datagram(struct kernel_files *files,struct kernel_mm 
     size_t copied;
     if (kernel_copy_from_user(mm,&header,sqe->address,sizeof(header),&copied) ||
         copied!=sizeof(header)) return -KERNEL_EFAULT;
-    if (header.control_length) return -KERNEL_EOPNOTSUPP;
     if (header.name && header.name_length) {
         union linux_sockaddr_storage name;
         int error=copy_address_in(mm,header.name,header.name_length,&name,1,destination);
@@ -1680,8 +1679,28 @@ int kernel_io_uring_import_datagram(struct kernel_files *files,struct kernel_mm 
     }
     if (header.iov_count>1024) return -KERNEL_EMSGSIZE;
     int64_t result;
-    return kernel_uaccess_iov_import(iov,files->heap,mm,header.iov,header.iov_count,&result)
-        ? -KERNEL_EIO : (int)result;
+    if (kernel_uaccess_iov_import(iov,files->heap,mm,header.iov,header.iov_count,&result))
+        return -KERNEL_EIO;
+    if (result || !header.control_length) return (int)result;
+
+    /* Parse rights while the submitting thread still owns its descriptor
+     * table and identity. The work item owns the imported references. */
+    struct kernel_socket_call call;
+    kernel_socket_call_begin(&call,files,NULL);
+    int error=kernel_socket_control_copy(&call,mm,header.control,header.control_length);
+    if (!error) error=kernel_socket_control_parse(&call,header.control_length);
+    if (!error && call.message.control && call.message.control->count) {
+        struct kernel_rlimit64 limit;
+        if (kernel_task_get_rlimit(kernel_task_current(),KERNEL_RLIMIT_NOFILE,&limit))
+            error=-KERNEL_EIO;
+        else message->deferred->nofile=limit.current;
+    }
+    if (!error) {
+        message->control=call.message.control;
+        call.message.control=NULL;
+    }
+    kernel_socket_call_end(&call);
+    return error;
 }
 
 int64_t kernel_io_uring_socket_execute(struct kernel_files *files, struct kernel_mm *mm,

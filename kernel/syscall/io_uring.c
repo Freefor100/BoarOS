@@ -17,6 +17,7 @@
 #include <kernel/signal.h>
 #include <kernel/signal_fd.h>
 #include <kernel/socket.h>
+#include <kernel/socket_control.h>
 #include <kernel/sync.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
@@ -174,6 +175,7 @@ struct kernel_io_uring {
     struct kernel_thread_join file_worker;
     struct kernel_files file_context;
     struct uring_file_batch *file_batches, *last_file_batch;
+    struct kernel_avl_node *blocked_sends;
     struct uring_file_batch *idle_batches;
     unsigned idle_items;
     unsigned file_worker_state, file_pending;
@@ -244,15 +246,23 @@ struct uring_pending {
     unsigned queued : 1, active : 1, canceled : 1, busy : 1, dirty : 1;
     unsigned realtime : 1, uses_realtime : 1, file_work : 1;
 };
-/* Only multishot socket operations need the submitting task's resources.
- * Keep the inline file batch and ordinary poll/timer requests compact. */
+/* A submitter can exit while its socket waits for an unrelated process.
+ * The link is protected by files_access, outside the ring's cq_lock. */
+struct uring_socket_link {
+    struct uring_pending *request;
+    struct uring_socket_link *next, *previous;
+};
+
+static bool retry_datagram_locked(struct uring_pending *);
+static void abort_file_batch_locked(struct uring_pending *);
+
 struct uring_socket_request {
     struct uring_pending pending;
     struct uring_sqe sqe;
     struct kernel_task *task;
     struct kernel_files files;
     const struct kernel_credentials *credentials;
-    struct uring_socket_request *next, *previous;
+    struct uring_socket_link link;
     struct kernel_wait_token drain, quiesce;
     struct uring_buffer_range *recycle;
     bool try_first, nowait, paused;
@@ -1473,6 +1483,24 @@ static bool post_more_locked(struct uring_pending *request,
     return true;
 }
 
+static void link_socket(struct kernel_task *task, struct uring_socket_link *link,
+    struct uring_pending *request)
+{
+    KERNEL_RAW_SCOPE(access, &task->files_access);
+    link->request = request;
+    link->next = task->uring_sockets;
+    if (link->next) link->next->previous = link;
+    __atomic_store_n(&task->uring_sockets, link, __ATOMIC_RELEASE);
+}
+
+static void unlink_socket_locked(struct kernel_task *task, struct uring_socket_link *link)
+{
+    if (link->previous) link->previous->next = link->next;
+    else __atomic_store_n(&task->uring_sockets, link->next, __ATOMIC_RELEASE);
+    if (link->next) link->next->previous = link->previous;
+    link->request = NULL;
+}
+
 /* A task cannot move its address space or descriptor table until the last
  * worker has returned its borrow. No permanent MM reference can pin a ring
  * through its own mapping. files_access nests outside cq_lock. */
@@ -1483,11 +1511,24 @@ void kernel_io_uring_cancel_sockets(struct kernel_task *task)
         struct kernel_wait_token token;
         {
             KERNEL_RAW_SCOPE(access, &task->files_access);
-            struct uring_socket_request *op = task->uring_sockets;
-            if (!op) return;
+            struct uring_socket_link *link = task->uring_sockets;
+            if (!link) return;
+            struct uring_pending *request = link->request;
+            struct kernel_io_uring *ring = request->ring;
+            if (request->file_work) {
+                /* File batches already own an MM and identity snapshot.
+                 * Cancel their wait without waiting behind an earlier drain. */
+                {
+                    KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
+                    abort_file_batch_locked(request);
+                }
+                unlink_socket_locked(task,link);
+                wake_queue(&ring->file_ready);
+                continue;
+            }
+            struct uring_socket_request *op = (void *)request;
             if (kernel_wait_prepare(NULL, 0, 0, &token)) __builtin_trap();
             op->drain = token;
-            struct kernel_io_uring *ring = op->pending.ring;
             {
                 KERNEL_RAW_SCOPE(guard, &ring->cq_lock);
                 op->pending.canceled = 1;
@@ -1510,9 +1551,7 @@ static void release_socket_request(struct uring_socket_request *op)
     if (kernel_files_release(&op->files)) __builtin_trap();
     {
         KERNEL_RAW_SCOPE(access, &task->files_access);
-        if (op->previous) op->previous->next = op->next;
-        else __atomic_store_n(&task->uring_sockets, op->next, __ATOMIC_RELEASE);
-        if (op->next) op->next->previous = op->previous;
+        unlink_socket_locked(task, &op->link);
         token = op->drain;
     }
     if (token.task && kernel_wait_notify(&token, KERNEL_WAIT_WOKEN)) __builtin_trap();
@@ -1528,7 +1567,9 @@ void kernel_io_uring_pause_accepts(struct kernel_task *task, bool pause)
         struct kernel_wait_token token = {0};
         {
             KERNEL_RAW_SCOPE(access, &task->files_access);
-            for (struct uring_socket_request *op = task->uring_sockets; op; op = op->next) {
+            for (struct uring_socket_link *link = task->uring_sockets; link; link = link->next) {
+                if (link->request->file_work) continue;
+                struct uring_socket_request *op = (void *)link->request;
                 if (op->sqe.opcode != URING_OP_ACCEPT) continue;
                 struct uring_pending *request = &op->pending;
                 struct kernel_io_uring *ring = request->ring;
@@ -1962,10 +2003,7 @@ static int defer_sqe(struct kernel_io_uring *ring, struct kernel_mm *mm,
         op->try_first = !poll_first;
         op->nowait = nowait;
         pending->socket_work = 1;
-        KERNEL_RAW_SCOPE(access, &task->files_access);
-        op->next = task->uring_sockets;
-        if (op->next) op->next->previous = op;
-        __atomic_store_n(&task->uring_sockets, op, __ATOMIC_RELEASE);
+        link_socket(task,&op->link,pending);
     }
     pending->file = *file;
     if (queue) pending->events = events;
@@ -2047,7 +2085,8 @@ static int cancel_pending(struct kernel_io_uring *ring, struct kernel_mm *mm, co
                 if (request->file_work && request->busy) return -KERNEL_EALREADY;
                 request->canceled = 1;
                 file_work=request->file_work;
-                if (!file_work) queue_work_locked(request);
+                if (file_work) retry_datagram_locked(request);
+                else queue_work_locked(request);
             }
             result = 0;
             break;
@@ -2169,6 +2208,12 @@ static void append_orders(struct kernel_io_uring *ring,
 struct uring_datagram {
     struct kernel_uaccess_iov_snapshot iov;
     struct kernel_fs_paths paths;
+    struct uring_file_batch *batch;
+    uint64_t deadline;
+    bool parked, expired;
+    struct kernel_socket_message message;
+    struct kernel_socket_send_wait wait;
+    struct kernel_wait_node shutdown;
     struct kernel_socket_address destination;
     unsigned char name[108];
 };
@@ -2191,8 +2236,9 @@ struct uring_file_batch {
     struct kernel_file_io_actor actor;
     const struct kernel_credentials *submitter;
     unsigned count, first;
-    bool cancel_next, reusable;
+    bool cancel_next, reusable, exit_watch, aborting;
     uint16_t read_count, read_bytes;
+    struct uring_socket_link link;
     struct uring_file_item items[];
 };
 
@@ -2226,6 +2272,11 @@ int kernel_io_uring_mm_cleanup(void)
 
 static void release_file_batch(struct kernel_io_uring *ring,struct uring_file_batch *batch)
 {
+    if (batch->exit_watch) {
+        struct kernel_task *task=batch->actor.task;
+        KERNEL_RAW_SCOPE(access,&task->files_access);
+        if (batch->link.request) unlink_socket_locked(task,&batch->link);
+    }
     if (batch->submitter) kernel_credentials_put(batch->submitter);
     if (batch->actor.pid) kernel_task_identity_put(batch->actor.pid);
     if (batch->actor.tid) kernel_task_identity_put(batch->actor.tid);
@@ -2253,8 +2304,13 @@ static void release_file_batch(struct kernel_io_uring *ring,struct uring_file_ba
 static void release_file_vector(struct uring_file_item *item,struct kernel_heap *heap)
 {
     if (!item->iov) return;
-    if (item->sqe.opcode==URING_OP_SENDMSG)
-        kernel_fs_paths_release(&((struct uring_datagram *)item->iov)->paths);
+    if (item->sqe.opcode==URING_OP_SENDMSG) {
+        struct uring_datagram *msg=(void *)item->iov;
+        kernel_socket_finish_send_wait(&msg->wait);
+        kernel_socket_control_release(&msg->message.control);
+        kernel_socket_control_release(&msg->message.credentials);
+        kernel_fs_paths_release(&msg->paths);
+    }
     kernel_uaccess_iov_cleanup(item->iov,heap);
 }
 
@@ -2283,8 +2339,14 @@ static bool worker_opcode(unsigned opcode)
 
 static bool file_operation(const struct uring_submission *entry)
 {
-    if (entry->sqe.opcode==URING_OP_SENDMSG)
-        return entry->may_wait_for_drain || (entry->sqe.flags&(URING_ASYNC|URING_DRAIN));
+    if (entry->sqe.opcode==URING_OP_SENDMSG) {
+        if (entry->may_wait_for_drain || (entry->sqe.flags&(URING_ASYNC|URING_DRAIN))) return true;
+        if (!entry->file || entry->error || (entry->sqe.op_flags & ~KERNEL_SOCKET_MSG_NOSIGNAL) ||
+            (kernel_open_file_flags(entry->file)&KERNEL_FILES_O_NONBLOCK)) return false;
+        struct kernel_socket *socket=kernel_open_file_socket(entry->file);
+        return socket && kernel_socket_is_unix(socket) && !kernel_socket_is_stream(socket) &&
+            !kernel_socket_is_seqpacket(socket);
+    }
     return entry->sqe.opcode==URING_OP_NOP || (file_opcode(entry->sqe.opcode) &&
         !(entry->sqe.flags&URING_BUFFER_SELECT) &&
         (entry->error || !entry->file || entry->file->kind==KERNEL_OPEN_FILE_KIND_REGULAR));
@@ -2335,11 +2397,15 @@ static int file_item_result(struct uring_file_item *item,struct uring_file_batch
     if (item->error) return item->error;
     if (sqe->opcode==URING_OP_SENDMSG) {
         struct uring_datagram *msg=(struct uring_datagram *)item->iov;
+        if (msg->wait.space && !msg->deadline) {
+            uint64_t timeout=kernel_socket_send_timeout(kernel_open_file_socket(item->pending.file));
+            msg->deadline=timeout ? kernel_time_monotonic_after(timeout) : UINT64_MAX;
+        }
         batch->actor.paths=&msg->paths;
         int result=kernel_socket_write_datagram(&item->pending.file,&batch->mm,
             msg->iov.view,msg->iov.count,msg->iov.total,
             KERNEL_SOCKET_MSG_DONTWAIT|KERNEL_SOCKET_MSG_NOSIGNAL,
-            msg->destination.family ? &msg->destination : NULL,NULL);
+            msg->destination.family ? &msg->destination : NULL,&msg->message);
         batch->actor.paths=NULL;
         return result;
     }
@@ -2362,7 +2428,7 @@ static void enqueue_file_batch_locked(struct kernel_io_uring *ring,struct uring_
 {
     uint64_t order=batch->items[batch->first].pending.order.number;
     struct uring_file_batch *last=ring->last_file_batch;
-    if (!last || last->items[last->first].pending.order.number<order) {
+    if (!last || last->aborting || last->items[last->first].pending.order.number<order) {
         batch->next=NULL;
         if (last) last->next=batch;
         else ring->file_batches=batch;
@@ -2370,18 +2436,97 @@ static void enqueue_file_batch_locked(struct kernel_io_uring *ring,struct uring_
         return;
     }
     struct uring_file_batch **at=&ring->file_batches;
-    while (*at && (*at)->items[(*at)->first].pending.order.number<order)
+    while (*at && ((*at)->aborting || (*at)->items[(*at)->first].pending.order.number<order))
         at=&(*at)->next;
     batch->next=*at;
     *at=batch;
+}
+
+/* Only a batch whose current item has stopped for space leaves the ready
+ * list. Keep its original order number: a drain behind it must still wait. */
+static bool retry_datagram_locked(struct uring_pending *request)
+{
+    struct uring_file_item *item=(void *)request;
+    if (request->busy || item->sqe.opcode!=URING_OP_SENDMSG || !item->iov) return false;
+    struct uring_datagram *msg=(void *)item->iov;
+    if (!msg->parked) return false;
+    msg->parked=false;
+    struct kernel_io_uring *ring=request->ring;
+    ring->blocked_sends=kernel_avl_remove_node(ring->blocked_sends,&request->deadline_node);
+    enqueue_file_batch_locked(request->ring,msg->batch);
+    return true;
+}
+
+/* A ring mapping holds the ring file, which otherwise could wait forever
+ * for a poll while its own drain retains the exiting address space. Put
+ * canceled batches ahead of drains; only the worker releases operands. */
+static void abort_file_batch_locked(struct uring_pending *first)
+{
+    struct kernel_io_uring *ring=first->ring;
+    struct uring_file_batch *batch=(void *)((char *)first - offsetof(struct uring_file_batch,items));
+    batch->aborting=true;
+    if (batch->first==batch->count) return;
+    struct uring_pending *current=&batch->items[batch->first].pending;
+    if (current->busy) return;
+    retry_datagram_locked(current);
+    struct uring_file_batch *previous=NULL;
+    for (struct uring_file_batch *at=ring->file_batches;at;at=at->next) {
+        if (at==batch) {
+            if (previous) {
+                previous->next=at->next;
+                if (ring->last_file_batch==at) ring->last_file_batch=previous;
+                at->next=ring->file_batches;
+                ring->file_batches=at;
+            }
+            break;
+        }
+        previous=at;
+    }
+}
+
+static void datagram_wake(struct kernel_wait_node *node,uint32_t reason,uint64_t event)
+{
+    (void)reason;
+    (void)event;
+    struct uring_pending *request=node->context;
+    struct kernel_io_uring *ring=request->ring;
+    kernel_wait_queue_remove(node);
+    bool wake;
+    {
+        KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+        /* The receiver may free a slot before the sending worker has
+         * returned from admission. In that case the worker retries itself. */
+        if (request->busy) request->dirty=1;
+        wake=retry_datagram_locked(request);
+    }
+    if (wake) wake_queue(&ring->file_ready);
+}
+
+static void park_datagram(struct uring_file_batch *batch,struct uring_file_item *item)
+{
+    struct uring_datagram *msg=(void *)item->iov;
+    struct kernel_io_uring *ring=item->pending.ring;
+    KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+    item->pending.busy=0;
+    if (batch->aborting) {
+        batch->next=ring->file_batches;
+        if (!batch->next) ring->last_file_batch=batch;
+        ring->file_batches=batch;
+    } else if (item->pending.dirty || item->pending.canceled || ring->stopping) {
+        enqueue_file_batch_locked(ring,batch);
+    } else {
+        msg->parked=true;
+        item->pending.deadline_node=(struct kernel_avl_node){.key=msg->deadline,.height=1};
+        ring->blocked_sends=kernel_avl_insert_node(ring->blocked_sends,&item->pending.deadline_node);
+    }
 }
 
 static bool file_worker_waiting(struct kernel_io_uring *ring)
 {
     KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
     struct uring_file_batch *batch=ring->file_batches;
-    return !ring->stopping && (!batch ||
-        order_blocked_locked(ring,&batch->items[batch->first].pending.order));
+    return !ring->stopping && (!batch || (!batch->aborting &&
+        order_blocked_locked(ring,&batch->items[batch->first].pending.order)));
 }
 
 /* Claim an adjacent, independent prefix together. Only a nonblocking
@@ -2423,14 +2568,26 @@ static void file_worker(void *context)
     struct uring_file_item *item=NULL;
     bool canceled=false;
     for (;;) {
+        uint64_t deadline=0;
         if (!item) {
             KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+            if (ring->blocked_sends) {
+                struct kernel_avl_node *first=kernel_avl_first(ring->blocked_sends);
+                if (ring->stopping || (first->key!=UINT64_MAX &&
+                    kernel_time_deadline_from_monotonic(first->key,&deadline)==KERNEL_TIME_STATUS_DEADLINE_PASSED)) {
+                    struct uring_pending *pending=timer_from_node(first);
+                    struct uring_file_item *expired=(void *)pending;
+                    ((struct uring_datagram *)expired->iov)->expired=true;
+                    if (!retry_datagram_locked(pending)) __builtin_trap();
+                }
+            }
             batch=ring->file_batches;
             if (!batch && ring->stopping) return;
             if (batch) {
                 item=&batch->items[batch->first];
-                canceled=ring->stopping || item->pending.canceled || batch->cancel_next;
-                if (!ring->stopping && order_blocked_locked(ring,&item->pending.order)) item=NULL;
+                canceled=ring->stopping || batch->aborting || item->pending.canceled || batch->cancel_next;
+                if (!ring->stopping && !batch->aborting && order_blocked_locked(ring,&item->pending.order))
+                    item=NULL;
                 if (item) {
                     ring->file_batches=batch->next;
                     if (!ring->file_batches) ring->last_file_batch=NULL;
@@ -2449,12 +2606,23 @@ static void file_worker(void *context)
         }
         if (!item) {
             enum kernel_wait_wake_reason reason;
-            if (KERNEL_WAIT_RECHECK(&ring->file_ready,0,0,&reason,file_worker_waiting(ring)))
+            if (KERNEL_WAIT_RECHECK(&ring->file_ready,deadline,0,&reason,file_worker_waiting(ring)))
                 __builtin_trap();
             continue;
         }
         struct uring_completion completion={.data=item->sqe.data};
         int result=item->copied;
+        if (item->sqe.opcode==URING_OP_SENDMSG && item->iov) {
+            struct uring_datagram *msg=(void *)item->iov;
+            if (msg->wait.peer) {
+                kernel_socket_finish_send_wait(&msg->wait);
+                KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
+                item->pending.dirty=0;
+                canceled |= item->pending.canceled || ring->stopping || batch->aborting;
+                if (!canceled && (msg->expired || (msg->deadline!=UINT64_MAX &&
+                    kernel_time_monotonic_ns()>=msg->deadline))) result=-KERNEL_EAGAIN;
+            }
+        }
         if (!result && canceled) result=-KERNEL_ECANCELED;
         if (!result) {
             const struct kernel_credentials *old=kernel_credentials_override(
@@ -2469,6 +2637,12 @@ static void file_worker(void *context)
             io->account_task=NULL;
             io->file_actor=NULL;
             kernel_credentials_override(old);
+        }
+        if (result==-KERNEL_EAGAIN && item->sqe.opcode==URING_OP_SENDMSG && item->iov &&
+            ((struct uring_datagram *)item->iov)->wait.peer) {
+            park_datagram(batch,item);
+            item=NULL;
+            continue;
         }
         if (item->credentials) kernel_credentials_put(item->credentials);
         unsigned opcode=item->sqe.opcode;
@@ -2509,10 +2683,11 @@ static void file_worker(void *context)
                  * an older batch while this one is outside the lock. */
                 struct uring_file_item *next=&batch->items[batch->first];
                 struct uring_file_batch *head=ring->file_batches;
-                if ((!head || head->items[head->first].pending.order.number>next->pending.order.number) &&
-                    (ring->stopping || !order_blocked_locked(ring,&next->pending.order))) {
+                if (batch->aborting || ((!head || (!head->aborting &&
+                    head->items[head->first].pending.order.number>next->pending.order.number)) &&
+                    (ring->stopping || !order_blocked_locked(ring,&next->pending.order)))) {
                     item=next;
-                    canceled=ring->stopping || next->pending.canceled || batch->cancel_next;
+                    canceled=ring->stopping || batch->aborting || next->pending.canceled || batch->cancel_next;
                     next->pending.busy=1;
                 } else enqueue_file_batch_locked(ring,batch);
             }
@@ -2668,6 +2843,7 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
         struct uring_submission *entry=&entries[i];
         struct uring_file_item *item=&batch->items[i];
         item->sqe=entry->sqe;
+        batch->exit_watch |= entry->may_wait_for_drain;
         item->pending.ring=ring;
         item->pending.file_work=1;
         item->pending.data=entry->sqe.data;
@@ -2687,8 +2863,26 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
             struct uring_datagram *msg=(void *)vectors;
             vectors+=sizeof(*msg);
             item->iov=&msg->iov;
+            msg->batch=batch;
+            msg->message.deferred=&msg->wait;
+            if (entry->credentials) {
+                call->saved_credentials=kernel_credentials_override(entry->credentials);
+                call->overridden=true;
+            }
             item->error=kernel_io_uring_import_datagram(call->files,mm,&item->sqe,
-                entry->file,item->iov,&msg->destination,msg->name);
+                entry->file,item->iov,&msg->destination,msg->name,&msg->message);
+            if (entry->credentials) {
+                kernel_credentials_override(call->saved_credentials);
+                call->overridden=false;
+            }
+            if (!item->error && !(item->sqe.op_flags & KERNEL_SOCKET_MSG_DONTWAIT) &&
+                !(kernel_open_file_flags(entry->file)&KERNEL_FILES_O_NONBLOCK)) {
+                msg->wait.space=&item->pending.watch;
+                msg->wait.shutdown=&msg->shutdown;
+                kernel_wait_node_init_callback(msg->wait.space,datagram_wake,&item->pending);
+                kernel_wait_node_init_callback(msg->wait.shutdown,datagram_wake,&item->pending);
+                batch->exit_watch=true;
+            }
             if (!item->error && msg->destination.family && msg->name[0]) {
                 const struct kernel_fs_context *fs;
                 if (kernel_task_fs_context_borrow(batch->actor.task,&fs))
@@ -2720,6 +2914,7 @@ static int queue_file_batch(struct kernel_io_uring *ring,struct kernel_io_uring_
             batch->read_bytes=(uint16_t)length;
         }
     }
+    if (batch->exit_watch) link_socket(batch->actor.task,&batch->link,&batch->items[0].pending);
     {
         KERNEL_RAW_SCOPE(guard,&ring->cq_lock);
         if (count>ring->sq_entries-ring->file_pending) error=-KERNEL_EAGAIN;
@@ -3058,6 +3253,11 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
             }
         }
 #endif
+        /* Ready datagrams still complete on the submitting thread. Only
+         * backpressure, explicit async dispatch or ordering needs a worker. */
+        if (entry->sqe.opcode==URING_OP_SENDMSG && eligible && !ordered && chain==1 &&
+            !cancel_next && !entry->error && !entry->credentials && !entry->linked_file)
+            inline_result=kernel_io_uring_socket_execute(files,mm,&entry->sqe,&entry->file);
         bool plain_write=entry->sqe.opcode==URING_OP_WRITE && !entry->sqe.op_flags &&
             !(entry->sqe.flags&(URING_LINK|URING_HARDLINK));
         if (copied_prefix) {
@@ -3080,7 +3280,8 @@ static int submit(struct kernel_io_uring *ring, struct kernel_files *files,
         bool inline_done=inline_result!=-KERNEL_EAGAIN ||
             (inline_io && entry->sqe.opcode==URING_OP_READ &&
              (entry->sqe.op_flags&KERNEL_RWF_NOWAIT));
-        if (eligible && (file_io || ordered) && !inline_done && !cancel_next && !entry->error) {
+        if (eligible && (file_io || ordered || entry->sqe.opcode==URING_OP_SENDMSG) &&
+            !inline_done && !cancel_next && !entry->error) {
             unsigned span=chain;
             if (chain==1 && independent_file_work(entry)) {
                 /* Limit the number of pending-index insertions per lock hold. */

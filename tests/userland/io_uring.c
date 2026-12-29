@@ -971,6 +971,163 @@ static void network(void)
     destroy(&r);
 }
 
+static int fill_packets(int sender,const struct sockaddr_un *target)
+{
+    int count=0;
+    while (sendto(sender,"p",1,MSG_DONTWAIT,(const void *)target,
+                  target ? sizeof(*target) : 0)==1) CHECK(++count<4096);
+    CHECK(count && errno==EAGAIN);
+    return count;
+}
+
+static void full_send(struct ring *r,struct io_uring_sqe send)
+{
+    push(r,&send);
+    push(r,&(struct io_uring_sqe){.opcode=IORING_OP_NOP,.flags=IOSQE_ASYNC,.user_data=12});
+    CHECK(enter(r,2,1,IORING_ENTER_GETEVENTS)==2);
+    expect(r,12,0);
+    struct pollfd p={.fd=r->fd,.events=POLLIN};
+    CHECK(!poll(&p,1,10));
+}
+
+static void deferred_datagrams(void)
+{
+    struct ring r=setup(16);
+    struct sockaddr_un target={.sun_family=AF_UNIX,.sun_path="uring-full"};
+    int s=socket(AF_UNIX,SOCK_DGRAM,0), d=socket(AF_UNIX,SOCK_DGRAM,0);
+    CHECK(s>=0 && d>=0 && !bind(d,(void *)&target,sizeof(target)));
+    char payload='a',got;
+    struct iovec v={&payload,1};
+    struct msghdr msg={.msg_name=&target,.msg_namelen=sizeof(target),.msg_iov=&v,.msg_iovlen=1};
+    struct io_uring_sqe send={.opcode=IORING_OP_SENDMSG,.flags=IOSQE_ASYNC,
+        .fd=s,.addr=(uintptr_t)&msg,.len=1,.user_data=11};
+    int held=fill_packets(s,&target);
+    send.msg_flags=MSG_DONTWAIT;
+    CHECK(op(&r,send)==-EAGAIN);
+    send.msg_flags=0;
+    full_send(&r,send);
+    push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_ASYNC_CANCEL,.addr=11,.user_data=13});
+    CHECK(enter(&r,1,2,IORING_ENTER_GETEVENTS)==1);
+    struct completion a=pop(&r),b=pop(&r);
+    if (a.data==13) {struct completion t=a;a=b;b=t;}
+    CHECK(a.data==11 && b.data==13);
+    /* Linux can interrupt an already executing worker before the cancel
+     * searches for it. A queued send is instead removed before execution. */
+    CHECK((a.result==-ECANCELED && !b.result) ||
+          (a.result==-EINTR && (b.result==-ENOENT || b.result==-EALREADY || !b.result)));
+    full_send(&r,send);
+    CHECK(recv(d,&got,1,MSG_DONTWAIT)==1 && got=='p');
+    expect(&r,11,1);
+    while (--held) CHECK(recv(d,&got,1,MSG_DONTWAIT)==1 && got=='p');
+    CHECK(recv(d,&got,1,MSG_DONTWAIT)==1 && got=='a');
+    CHECK(recv(d,&got,1,MSG_DONTWAIT)<0 && errno==EAGAIN);
+    int fd=open("/lockdata-uring",O_RDWR|O_CREAT|O_TRUNC,0600);
+    CHECK(fd>=0 && write(fd,"x",1)==1 && !unlink("/lockdata-uring"));
+    union {struct cmsghdr h; unsigned char data[CMSG_SPACE(sizeof(int))];} control={0};
+    msg.msg_control=control.data;
+    msg.msg_controllen=sizeof(control.data);
+    control.h.cmsg_level=SOL_SOCKET;
+    control.h.cmsg_type=SCM_RIGHTS;
+    control.h.cmsg_len=CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(&control.h),&r.fd,sizeof(int));
+    CHECK(op(&r,send)==-EINVAL);
+    memcpy(CMSG_DATA(&control.h),&fd,sizeof(int));
+    CHECK(op(&r,send)==1 && !close(fd));
+    v.iov_base=&got;
+    msg.msg_name=NULL;msg.msg_namelen=0;
+    CHECK(recvmsg(d,&msg,MSG_DONTWAIT|MSG_CMSG_CLOEXEC)==1 && got=='a');
+    struct cmsghdr *cm=CMSG_FIRSTHDR(&msg);
+    CHECK(cm && cm->cmsg_type==SCM_RIGHTS && cm->cmsg_len==CMSG_LEN(sizeof(int)));
+    memcpy(&fd,CMSG_DATA(cm),sizeof(int));
+    CHECK((fcntl(fd,F_GETFD)&FD_CLOEXEC) && pread(fd,&got,1,0)==1 && got=='x' && !close(fd));
+    CHECK(!close(d) && !close(s) && !unlink(target.sun_path));
+    int pair[2],small=4096;
+    CHECK(!socketpair(AF_UNIX,SOCK_DGRAM,0,pair));
+    CHECK(!setsockopt(pair[0],SOL_SOCKET,SO_SNDBUF,&small,sizeof(small)));
+    msg=(struct msghdr){.msg_iov=&v,.msg_iovlen=1};
+    v.iov_base=&payload;
+    send.fd=pair[0];
+    held=fill_packets(pair[0],NULL);
+    full_send(&r,send);
+    while (held--) CHECK(recv(pair[1],&got,1,MSG_DONTWAIT)==1 && got=='p');
+    expect(&r,11,1);
+    CHECK(recv(pair[1],&got,1,MSG_DONTWAIT)==1 && got=='a');
+    CHECK(!close(pair[0]) && !close(pair[1]));
+    destroy(&r);
+    puts("IO_URING PASS deferred datagrams, admission, cancellation and descriptor transfer");
+}
+
+static void exit_behind_drain(void)
+{
+    struct ring r=setup(8);
+    int event=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC),p[2];
+    CHECK(event>=0 && !socketpair(AF_UNIX,SOCK_DGRAM,0,p));
+    pid_t child=fork();CHECK(child>=0);
+    if (!child) {
+        char c='a';
+        struct iovec v={&c,1};
+        struct msghdr msg={.msg_iov=&v,.msg_iovlen=1};
+        push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_POLL_ADD,.fd=event,.poll_events=POLLIN,.user_data=79});
+        push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_SENDMSG,.fd=p[0],.flags=IOSQE_IO_DRAIN,
+            .addr=(uintptr_t)&msg,.len=1,.user_data=80});
+        CHECK(enter(&r,2,0,0)==2);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    expect(&r,80,-ECANCELED);
+    CHECK(write(event,&(uint64_t){1},8)==8);
+    expect(&r,79,POLLIN);
+    char c;
+    CHECK(recv(p[1],&c,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    CHECK(!close(p[0]) && !close(p[1]) && !close(event));
+    destroy(&r);
+    puts("IO_URING PASS exit while pending behind an unready drain");
+}
+static void datagram_lifetime(void)
+{
+    enum { TIME_LIMIT, CLOSE_READ, CLOSE_PEER, CLOSE_WRITE, DROP_RING, DRAIN, CASES };
+    for (unsigned mode=0;mode<CASES;mode++) {
+        struct ring r=setup(16);
+        struct sockaddr_un target={.sun_family=AF_UNIX,.sun_path="uring-wait"};
+        int s=socket(AF_UNIX,SOCK_DGRAM,0), d=socket(AF_UNIX,SOCK_DGRAM,0);
+        CHECK(s>=0 && d>=0 && !bind(d,(void *)&target,sizeof(target)));
+        char c='a';
+        struct iovec v={&c,1};
+        struct msghdr msg={.msg_name=&target,.msg_namelen=sizeof(target),.msg_iov=&v,.msg_iovlen=1};
+        struct io_uring_sqe send={.opcode=IORING_OP_SENDMSG,.flags=IOSQE_ASYNC,.fd=s,.addr=(uintptr_t)&msg,.len=1,.user_data=11};
+        fill_packets(s,&target);
+        if (mode==TIME_LIMIT) {
+            struct timeval t={.tv_usec=20000};
+            CHECK(!setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&t,sizeof(t)));
+            CHECK(op(&r,send)==-EAGAIN);
+        } else {
+            if (mode==CLOSE_READ) send.flags=0;
+            full_send(&r,send);
+            if (mode==CLOSE_READ) {
+                CHECK(!shutdown(d,SHUT_RD));expect(&r,11,-EPIPE);
+            } else if (mode==CLOSE_PEER) {
+                CHECK(!close(d));d=-1;
+                struct completion e=pop(&r);
+                CHECK(e.data==11 && (e.result==-ECONNREFUSED || e.result==-ENOENT));
+            } else if (mode==CLOSE_WRITE) {
+                CHECK(!shutdown(s,SHUT_WR));expect(&r,11,-EPIPE);
+            } else if (mode==DROP_RING) {
+                destroy(&r);
+            } else {
+                push(&r,&(struct io_uring_sqe){.opcode=IORING_OP_NOP,.flags=IOSQE_IO_DRAIN,.user_data=30});
+                CHECK(enter(&r,1,0,0)==1);
+                struct pollfd p={.fd=r.fd,.events=POLLIN};
+                CHECK(!poll(&p,1,5));
+                CHECK(recv(d,&c,1,0)==1);expect(&r,11,1);expect(&r,30,0);
+            }
+        }
+        if (d>=0) CHECK(!close(d));
+        CHECK(!close(s)&&!unlink(target.sun_path));
+        if (mode!=DROP_RING) destroy(&r);
+    }
+}
+
 static void multishot_cancel(struct ring *r, unsigned operation, unsigned tag)
 {
     push(r, &(struct io_uring_sqe){.opcode=operation, .fd=-1, .addr=tag, .user_data=tag+1});
@@ -1401,6 +1558,9 @@ int main(void)
     fixed_buffers();
     filesystem();
     network();
+    deferred_datagrams();
+    datagram_lifetime();
+    exit_behind_drain();
     multishot_timers();
     multishot_poll_nowait();
     multishot_accept();
