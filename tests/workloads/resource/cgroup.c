@@ -608,6 +608,127 @@ static void run_memory_high(int parent,int leaf)
     puts("CGROUP HIGH ancestor pressure PASS");
 }
 
+static uint64_t read_mem_stat(int group, const char *name)
+{
+    char stats[8192];
+    contents_at(group,"memory.stat",stats,sizeof(stats));
+    char *field=strstr(stats,name);CHECK(field);
+    return strtoull(field+strlen(name),NULL,10);
+}
+
+static void high_permissions(int parent)
+{
+    struct stat s;
+    CHECK(!fstatat(parent,"memory.high",&s,0) && (s.st_mode&0777)==0644);
+    write_error_at(parent,"memory.high","invalid",EINVAL);
+    for (int allowed=0;allowed<2;allowed++) {
+        if (allowed) delegate_file(parent,"memory.high");
+        pid_t child=fork();CHECK(child>=0);
+        if (!child) {
+            CHECK(!setgid(1000) && !setuid(1000));
+            int fd=openat(parent,"memory.high",O_WRONLY|O_NONBLOCK);
+            if (!allowed) CHECK(fd==-1 && errno==EACCES);
+            else { CHECK(fd>=0);write_fd(fd,"32M");CHECK(!close(fd)); }
+            _exit(0);
+        }
+        wait_ok(child);
+        if (!allowed) expect_at(parent,"memory.high","max\n");
+    }
+    CHECK(limit_value(parent,"memory.high")==32U<<20);
+    CHECK(!fchownat(parent,"memory.high",0,0,0));
+    put_at(parent,"memory.high","max");
+    puts("CGROUP HIGH write permissions PASS");
+}
+
+struct high_result { uint64_t ns, cpu; };
+/* Both subgroups are below the parent's limit in isolation. Stop each
+ * worker before it can release either its charge or its file, so the
+ * other cannot avoid the limit just by running second. */
+static void high_pair(int parent,int left,int right,int cached)
+{
+    const size_t page=sysconf(_SC_PAGESIZE), initial=1024*page, extra=64*page, file_size=256*page;
+    int groups[]={left,right}, ready_fd[2][2], go[2][2], files[2]={-1,-1};
+    pid_t workers[2];
+    uint64_t before_child[]={high_events(left),high_events(right)};
+    put_at(parent,"memory.swap.max","0");
+    for (int i=0;i<2;i++) {
+        if (cached) {
+            char name[]="/tmp/pressure-XXXXXX";
+            files[i]=mkstemp(name);CHECK(files[i]>=0 && !unlink(name));
+        }
+        CHECK(!pipe(ready_fd[i]) && !pipe(go[i]));
+        workers[i]=fork();CHECK(workers[i]>=0);
+        if (!workers[i]) {
+            close(ready_fd[i][0]);close(go[i][1]);
+            put_at(groups[i],"cgroup.procs","0");
+            unsigned char *area=mmap(NULL,initial+extra,PROT_READ|PROT_WRITE,
+                MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+            CHECK(area!=MAP_FAILED);
+            CHECK(!madvise(area,initial+extra,MADV_NOHUGEPAGE) || errno==EINVAL);
+            CHECK(!madvise(area,initial,MADV_POPULATE_WRITE));
+            memset(area,0x41+i,initial);
+            if (cached) {
+                for (size_t done=0;done<file_size;) {
+                    size_t n=file_size-done;
+                    if (n>65536) n=65536;
+                    ssize_t written=write(files[i],area+done,n);
+                    CHECK(written>0);done+=(size_t)written;
+                }
+            }
+            write_fd(ready_fd[i][1],"a");
+            char token; CHECK(read(go[i][0],&token,1)==1);
+            struct high_result result={ns_clock(CLOCK_MONOTONIC),ns_clock(CLOCK_PROCESS_CPUTIME_ID)};
+            CHECK(!madvise(area+initial,extra,MADV_POPULATE_WRITE));
+            result.cpu=ns_clock(CLOCK_PROCESS_CPUTIME_ID)-result.cpu;
+            result.ns=ns_clock(CLOCK_MONOTONIC)-result.ns;
+            CHECK(area[0]==0x41+i && area[initial-1]==0x41+i && !area[initial+extra-1]);
+            CHECK(write(ready_fd[i][1],&result,sizeof(result))==sizeof(result));
+            CHECK(read(go[i][0],&token,1)==1);
+            _exit(0);
+        }
+        close(ready_fd[i][1]);close(go[i][0]);
+    }
+    char token;
+    for (int i=0;i<2;i++) CHECK(read(ready_fd[i][0],&token,1)==1);
+    uint64_t used=limit_value(parent,"memory.current");
+    uint64_t high=(used-used/32)&~(page-1);
+    CHECK(limit_value(left,"memory.current")<high && limit_value(right,"memory.current")<high);
+    uint64_t before=high_events(parent);
+    char text[64];snprintf(text,sizeof(text),"%llu",(unsigned long long)high);
+    int fd=openat(parent,"memory.high",O_WRONLY|O_NONBLOCK);CHECK(fd>=0);
+    write_fd(fd,text);CHECK(!close(fd));
+    CHECK(limit_value(parent,"memory.high")==high && high_events(parent)==before);
+    uint64_t dirty=read_mem_stat(parent,"file_dirty ");
+    uint64_t writeback=read_mem_stat(parent,"file_writeback ");
+    for (int i=0;i<2;i++) write_fd(go[i][1],"b");
+    if (cached) for (int i=0;i<2;i++) CHECK(!fsync(files[i]));
+    struct high_result r[2];
+    for (int i=0;i<2;i++) CHECK(read(ready_fd[i][0],&r[i],sizeof(r[i]))==sizeof(r[i]));
+    uint64_t current=limit_value(parent,"memory.current"),events=high_events(parent)-before;
+    printf("CGROUP HIGH siblings cached=%d used=%lu high=%lu current=%lu dirty=%lu writeback=%lu events=%lu elapsed_us=%lu,%lu cpu_us=%lu,%lu\n",
+        cached,used,high,current,dirty,writeback,events,r[0].ns/1000,r[1].ns/1000,r[0].cpu/1000,r[1].cpu/1000);
+    CHECK(high_events(left)==before_child[0] && high_events(right)==before_child[1]);
+    CHECK(events);
+    /* One charged batch per worker, with up to sixteen retries each.
+     * Additional charges are possible on a fresh process stack. */
+    if (!cached) {
+        CHECK(current>high && events>=34);
+        CHECK(r[0].ns>10000000 && r[1].ns>10000000);
+    } else {
+        CHECK(current<used+2*extra);
+    }
+    put_at(parent,"memory.high","max");
+    put_at(parent,"memory.swap.max","max");
+    for(int i=0;i<2;i++) {
+        write_fd(go[i][1],"c");wait_ok(workers[i]);
+        CHECK(!close(go[i][1]) && !close(ready_fd[i][0]));
+        if (cached) {
+            unsigned char value=0;
+            CHECK(pread(files[i],&value,1,file_size-1)==1 && value==0x41+i && !close(files[i]));
+        }
+    }
+}
+
 static int oom_case(void)
 {
     CHECK(!unshare(CLONE_NEWNS));
@@ -622,6 +743,9 @@ static int oom_case(void)
     int leaf=openat(parent,"leaf",O_RDONLY|O_DIRECTORY);
     int other=openat(parent,"other",O_RDONLY|O_DIRECTORY);
     CHECK(leaf>=0 && other>=0);
+    high_permissions(parent);
+    high_pair(parent,leaf,other,0);
+    high_pair(parent,leaf,other,1);
     run_memory_high(parent,leaf);
     int file=open("/cg-oom-data",O_CREAT|O_EXCL|O_RDWR,0600);
     CHECK(file>=0 && !unlink("/cg-oom-data"));

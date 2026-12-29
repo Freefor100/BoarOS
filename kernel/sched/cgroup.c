@@ -545,36 +545,44 @@ uint64_t kernel_swap_reclaim(struct kernel_cgroup *scope,uint64_t target)
     return swap_reclaim(scope,target,0);
 }
 
-/* memory.high is allowed to remain exceeded. Each pass rechecks both
- * usage and the published threshold after writeback or swap may have slept.
- * No part of this path selects an OOM victim or denies the charge. */
-static void reclaim_high(struct kernel_cgroup *scope,uint64_t fault_frame,bool writer)
+/* Linux retries a stalled high reclaim up to MAX_RECLAIM_RETRIES.
+ * A charging thread requests its own batch first, then SWAP_CLUSTER_MAX
+ * pages at a time. A threshold writer targets the current excess. */
+enum { HIGH_RETRIES=16, HIGH_RETRY_PAGES=32, HIGH_BACKGROUND_PAGES=64 };
+
+static uint64_t reclaim_high(struct kernel_cgroup *scope,uint64_t fault_frame,
+    uint64_t target,bool writer)
 {
-    struct kernel_task *task=kernel_task_current();
-    uint64_t budget=UINT64_MAX;
-    while(budget && !task->terminate_requested) {
-        uint64_t needed;
-        if(writer && kernel_signal_has_pending(task))break;
-        {
-            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-            uint64_t used=cgroup_resident_pages(scope);
-            if(!scope->linked || !scope->memory_inode || used<=scope->memory_high)break;
-            needed=used-scope->memory_high;
-            /* Count the reclaim attempts made on behalf of the allocating
-             * task, including subsequent passes that still have work. */
-            if(!writer)kernel_cgroup_memory_event(scope,CG_EVENT_HIGH);
-            if(needed<budget)budget=needed;
-        }
-        uint64_t freed=kernel_page_cache_reclaim_group(scope->heap->page_allocator,scope,budget);
-        if(!freed && kernel_swap_active())freed=swap_reclaim(scope,budget,fault_frame);
-        if(!freed || freed>=budget)break;
-        budget-=freed;
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        uint64_t used=cgroup_resident_pages(scope);
+        if (!scope->linked || !scope->memory_inode || used<=scope->memory_high) return 0;
+        if (writer) target=used-scope->memory_high;
+        else kernel_cgroup_memory_event(scope,CG_EVENT_HIGH);
     }
+    /* Recheck every round. A busy writeback is still charged as cache,
+     * whereas a swapless anonymous workload has no cache to walk. */
+    uint64_t freed=0;
+    if (__atomic_load_n(&scope->memory_pages[CG_MEM_CACHE],__ATOMIC_RELAXED))
+        freed=kernel_page_cache_reclaim_group(scope->heap->page_allocator,scope,target);
+    if (!freed && kernel_swap_active()) freed=swap_reclaim(scope,target,fault_frame);
+    return freed;
 }
 
 void kernel_cgroup_enforce_high(struct kernel_cgroup *scope)
 {
-    reclaim_high(scope,0,true);
+    struct kernel_task *task=kernel_task_current();
+    unsigned retries=HIGH_RETRIES;
+    while (!task->terminate_requested && !kernel_signal_has_pending(task)) {
+        if (reclaim_high(scope,0,0,true)) continue;
+        if (!retries || (!kernel_cgroup_has_dirty(scope) && !kernel_swap_active())) break;
+        {
+            KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            if (!scope->linked || !scope->memory_inode ||
+                cgroup_resident_pages(scope)<=scope->memory_high) break;
+        }
+        --retries;
+    }
 }
 
 void kernel_cgroup_high_readahead(struct kernel_cgroup *owner)
@@ -582,26 +590,30 @@ void kernel_cgroup_high_readahead(struct kernel_cgroup *owner)
     struct kernel_task *task=kernel_task_current();
     if(!task->memory_high_pages)return;
     task->memory_high_pages=0;
+    if (task->terminate_requested) return;
     for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
-        reclaim_high(g,0,false);
+        reclaim_high(g,0,HIGH_BACKGROUND_PAGES,false);
 }
 
-/* Linux's quadratic delay, in milliseconds. The 64-page charge unit
- * cancels the factor 64 in the relative overage formula. Saturate before
- * multiplying so even a zero threshold or a huge charge cannot wrap. */
+/* Use the same 20 fractional bits as memcontrol.c. The 64-page charge
+ * unit cancels the scale factor. Clamp before multiplying by the charge. */
 static uint64_t high_delay(struct kernel_cgroup *owner,uint32_t pages)
 {
     uint64_t ratio=0;
-    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent) {
-        uint64_t used=cgroup_resident_pages(g),high=g->memory_high?:1;
-        if(!g->linked || !g->memory_inode || used<=high)continue;
-        uint64_t over=((used-high)<<10)/high;
-        if(over>ratio)ratio=over;
+    {
+        KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+        for(struct kernel_cgroup *g=owner;g->parent;g=g->parent) {
+            uint64_t used=cgroup_resident_pages(g),high=g->memory_high?:1;
+            if(!g->linked || !g->memory_inode || used<=high)continue;
+            uint64_t over=((used-high)<<20)/high;
+            if(over>ratio)ratio=over;
+        }
     }
-    if(ratio>=2048)return 2000;
-    uint64_t scaled=ratio*ratio*pages;
-    return scaled>=(2U<<20)?2000:(scaled*1000)>>20;
+    if (!ratio || !pages) return 0;
+    if (ratio>=(2U<<20)) return 2000;
+    uint64_t square=ratio*ratio;
+    if (square>(UINT64_C(2)<<40)/pages) return 2000;
+    return (square*pages*1000)>>40;
 }
 
 void kernel_cgroup_high_return(struct kernel_task *task,uint64_t fault)
@@ -618,9 +630,20 @@ void kernel_cgroup_high_return(struct kernel_task *task,uint64_t fault)
     struct kernel_mm_mapping mapping;
     if(fault && kernel_swap_active() && !kernel_mm_lookup(&task->mm,fault,&mapping))
         frame=mapping.physical_address&~BOAROS_PAGE_MASK;
-    for(struct kernel_cgroup *g=owner;g->parent;g=g->parent)
-        reclaim_high(g,frame,false);
-    uint64_t delay=high_delay(owner,pages);
+    uint64_t delay=0,target=pages;
+    unsigned retries=HIGH_RETRIES;
+    while (!task->terminate_requested) {
+        uint64_t reclaimed=0;
+        for (struct kernel_cgroup *g=owner;g->parent;g=g->parent)
+            reclaimed+=reclaim_high(g,frame,target,false);
+        delay=high_delay(owner,pages);
+        if (delay<=10) break;
+        if (!reclaimed) {
+            if (!retries) break;
+            --retries;
+        }
+        target=HIGH_RETRY_PAGES;
+    }
     kernel_cgroup_put(owner);
     if(delay<=10 || task->terminate_requested)return;
     uint64_t deadline;
