@@ -155,7 +155,7 @@ struct jbd_parent_times {
  * the data bitmap, parent inode table and superblock. */
 enum { JBD_CREATE_BLOCKS = 4, JBD_RECLAIM_BLOCKS = 5, JBD_RECLAIM_PRIVATE_BLOCKS = 7 };
 struct jbd_create_buffers {
-    struct jbd_buf *records[JBD_RECLAIM_PRIVATE_BLOCKS];
+    struct jbd_buf *records[JBD_BUFFER_RETURN_BATCH];
     unsigned count;
 };
 

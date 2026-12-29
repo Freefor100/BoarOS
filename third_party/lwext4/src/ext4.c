@@ -4162,15 +4162,28 @@ static void ext4_return_edit_buffers(struct jbd_trans *trans, struct jbd_create_
 struct ext4_unlink_target {
     uint32_t inode;
     bool allow_reclaim, reclaim, reuse_parent;
+    struct ext4_extent_free_run run;
     struct ext4_block_group_ref group;
+    uint32_t pending_inodes[4];
+    unsigned pending;
 };
 
 static int ext4_free_unlinked_inode(struct ext4_inode_ref *child);
+
+/* Pending bits belong to this operation's private, locked group. The
+ * descriptor checksum must account for them before returning that loan. */
+static int ext4_unlink_flush_inodes(struct ext4_fs *fs,struct ext4_unlink_target *target)
+{
+    unsigned count=target->pending;
+    target->pending=0;
+    return ext4_ialloc_free_set(fs,target->pending_inodes,count);
+}
 
 static int ext4_unlink_release_group(struct ext4_fs *fs,struct ext4_unlink_target *target,int result)
 {
     struct ext4_operation *operation = ext4_current_operation(fs);
     if (operation->retiring_group) {
+        if (!result && target->pending) result = ext4_unlink_flush_inodes(fs,target);
         /* A truncate or revoke error can precede the inode bitmap edit. */
         operation->retiring_group = NULL;
         if (target->group.fs) {
@@ -4206,7 +4219,7 @@ static int ext4_unlink_prepare_reclaim(struct ext4_inode_ref *child __unused,
     if (result) return result;
     uint32_t inode_group = (child->index - 1) / ext4_get32(sb, inodes_per_group);
     uint32_t data_group = inode_group;
-    if (!inline_only && !ext4_extent_small_root(child, 32, &data_group)) return EOK;
+    if (!inline_only && !ext4_extent_small_root(child, 32, &data_group, &target->run)) return EOK;
     target->reclaim = true;
     bool orphan;
     result = ext4_orphan_contains(fs, child->index, &orphan);
@@ -4251,6 +4264,28 @@ static int ext4_unlink_prepare_reclaim(struct ext4_inode_ref *child __unused,
     return EOK;
 #endif
 }
+
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+/* The last name has been removed and the inode is dirty. Only a batch
+ * can defer the inode bitmap edit until the end of the group. */
+static int ext4_unlink_retire_root(struct ext4_inode_ref *child,struct ext4_unlink_target *target)
+{
+    struct ext4_fs *fs = child->fs;
+    if (!ext4_sb_feature_incom(ext4_fs_super(fs),EXT4_FINCOM_EXTENTS)) return EUCLEAN;
+    if (fs->jbd_journal->error) return fs->jbd_journal->error;
+    int result = ext4_current_trans(fs)->error;
+    if (result) return result;
+    ext4_inode_set_size(child->inode,0);
+    result = ext4_extent_free_root(child,&target->run);
+    if (result) return result;
+    ext4_inode_set_del_time(child->inode,-1L);
+    if (target->inode || !target->group.fs) return ext4_ialloc_free_inode(fs,child->index,false);
+    target->pending_inodes[target->pending++] = child->index;
+    if (target->pending == sizeof(target->pending_inodes)/sizeof(target->pending_inodes[0]))
+        return ext4_unlink_flush_inodes(fs,target);
+    return EOK;
+}
+#endif
 
 static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_inode,
     const char *path, uint32_t *out_inode, bool *out_is_orphan, bool allow_directory,
@@ -4384,7 +4419,14 @@ static int ext4_unlink_dentry_core(struct ext4_mountpoint *mp, uint32_t parent_i
 		if (out_inode)
 			*out_inode = child_inode;
 		if (!ext4_inode_get_links_cnt(child.inode)) {
-			if (target && target->reclaim) r = ext4_free_unlinked_inode(&child);
+			if (target && target->reclaim) {
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+                if (ext4_current_operation(&mp->fs)->retiring_inode == child.index)
+                    r = ext4_unlink_retire_root(&child,target);
+                else
+#endif
+                    r = ext4_free_unlinked_inode(&child);
+            }
 			else {
 				if (out_is_orphan) *out_is_orphan = true;
 				if (mp->fs.jbd_journal) r = ext4_orphan_add(&child);
@@ -4510,12 +4552,20 @@ static int ext4_unlink_batch_reclaim(struct ext4_mountpoint *mp,uint32_t inode,
     if (result) return result;
     target->reclaim = false;
     result = ext4_unlink_prepare_reclaim(&child,target,false);
-    if (!result && (!target->reclaim || ext4_current_operation(fs)->retiring_inode != inode))
-        result = ENOTSUP;
-    if (!result) {
+    if (result) goto finish;
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+    /* Only a regular file with one link, no external attributes and at
+     * most one checked root extent can own retiring_inode here. */
+    struct ext4_operation *op = ext4_current_operation(fs);
+    if (!target->reclaim || op->retiring_inode != inode) result = ENOTSUP;
+    else {
         ext4_unlink_drop_link(mp,&child);
-        result = ext4_free_unlinked_inode(&child);
+        result = ext4_unlink_retire_root(&child,target);
     }
+#else
+    result = ENOTSUP;
+#endif
+finish:
     /* Without a stable table address the next inode lookup can read the
      * descriptor itself. Finish its checksum before such a lookup. */
     if (target->group.fs) {
@@ -4560,15 +4610,26 @@ int ext4_unlink_batch(const char *mount, uint32_t parent, const struct ext4_unli
         result = ext4_operation_require_resource(fs, EXT4_RESOURCE_INODE, parent);
     struct jbd_create_buffers batch;
     struct jbd_trans *trans = ext4_current_trans(fs);
-    jbd_take_create_buffers(trans, &batch, JBD_RECLAIM_PRIVATE_BLOCKS);
+    /* One leaf and one table block per name plus the shared group
+     * descriptor and two bitmaps. Missing pairs are allocated on demand. */
+    unsigned pairs = count <= (JBD_BUFFER_RETURN_BATCH - 3U) / 2U ?
+        3U + 2U * count : JBD_BUFFER_RETURN_BATCH;
+    jbd_take_create_buffers(trans, &batch, pairs);
+    /* The parent writer is held. Only the timestamps change, so stage
+     * them against the running version as for a single unlink. Concurrent
+     * directories can share this inode table and need a private edit. */
+    uint16_t size = ext4_get16(&fs->sb, inode_size);
+    bool read_parent = !trans->operation.concurrent_at_start &&
+        (size == EXT4_GOOD_OLD_INODE_SIZE || size == 256);
     struct ext4_inode_ref directory = {0};
-    if (!result) result = ext4_fs_get_inode_ref_held(fs,parent,&directory);
+    if (!result) result = read_parent ? ext4_fs_get_inode_ref_read(fs,parent,&directory) :
+                                      ext4_fs_get_inode_ref_held(fs,parent,&directory);
     if (!result) result = ext4_unlink_batch_names(&directory,entries,count);
     struct ext4_unlink_target target = {.allow_reclaim=true};
     for (unsigned i = 0; !result && i < count; i++)
         result = ext4_unlink_batch_reclaim(mp,entries[i].inode,&target);
     result = ext4_unlink_release_group(fs,&target,result);
-    if (!result) result = ext4_touch_entry_parent(mp,&directory,false);
+    if (!result) result = ext4_touch_entry_parent(mp,&directory,read_parent);
     if (directory.block.data) result = ext4_result(result,ext4_fs_put_inode_ref(&directory));
     ext4_return_edit_buffers(trans, &batch);
     result = ext4_trans_finish_accept(mp,result,retire,context,NULL);
@@ -5498,7 +5559,7 @@ int ext4_file_range_unchanged(const ext4_file *file, uint64_t offset, uint64_t l
             uint64_t sectors = ext4_inode_get_blocks_count(sb, ref.inode);
             *unchanged = ext4_inode_has_flag(ref.inode, EXT4_INODE_FLAG_EXTENTS) &&
                 ext4_inode_get_size(sb, ref.inode) == size &&
-                ext4_extent_small_root(&ref, size / block, &group) &&
+                ext4_extent_small_root(&ref, size / block, &group, NULL) &&
                 (!length || sectors >= (offset + length + EXT4_INODE_BLOCK_SIZE - 1) / EXT4_INODE_BLOCK_SIZE);
             r = ext4_fs_put_inode_ref(&ref);
             /* The same extent also proves overwrite admission. Only keep

@@ -9,10 +9,12 @@ int __wrap_ext4_orphan_add(struct ext4_inode_ref *ref)
     if (observe_unlink) orphan_adds++;
     return __real_ext4_orphan_add(ref);
 }
-int __real_ext4_fs_free_inode(struct ext4_inode_ref *);
-int __wrap_ext4_fs_free_inode(struct ext4_inode_ref *ref)
+/* Inject after the inode bitmap edit shared by checked extents and
+ * generic truncation, while both edits are still private. */
+int __real_ext4_ialloc_free_inode(struct ext4_fs *, uint32_t, bool);
+int __wrap_ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool directory)
 {
-    int result = __real_ext4_fs_free_inode(ref);
+    int result = __real_ext4_ialloc_free_inode(fs, index, directory);
     if (observe_unlink && !orphan_adds) {
         direct_frees++;
         if (fail_direct_free && !result) return fail_direct_free;

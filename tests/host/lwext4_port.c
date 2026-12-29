@@ -128,6 +128,51 @@ static void resources_case(struct kernel_heap *heap)
            !kernel_io_context_current()->backend_resources.head);
     puts("PASS parallel operation resources: nested state, ENOMEM, complete release, sorted inode/orphan/group replay and returned allocations");
 }
+static void borrowed_inode_case(struct kernel_heap *heap)
+{
+    struct ext4_lock cb={0};
+    struct boaros_lwext4_domain domain={0};
+    struct jbd_journal journal={.grouped=true};
+    struct ext4_fs fs={.jbd_journal=&journal};
+    fs.orphan_index=(struct ext4_orphan_index *)&fs;
+    struct ext4_operation edit={.fs=&fs}, retry={.fs=&fs};
+    struct boaros_lwext4_resource_request pins[5]={0};
+    boaros_lwext4_lock_init(&cb,&domain,heap);
+    boaros_lwext4_enable_parallel(&domain,&fs);
+    for (unsigned i=0;i<5;i++)
+        assert(!boaros_lwext4_inode_get(&domain,10+i,&pins[i].resource));
+    boaros_lwext4_plan_inodes(&domain,pins,5);
+    cb.lock(&domain);
+    /* The live nodes own all five references even if the operation has
+     * to replay. Only the first request for a new group needs storage. */
+    allocation_fail=0;
+    for (unsigned i=0;i<5;i++) {
+        assert(!cb.resource_acquire(&domain,&edit,EXT4_RESOURCE_INODE,10+i,NULL));
+        assert(pins[i].guard.write && pins[i].guard.lock->key==10+i);
+    }
+    allocation_fail=1;
+    bool shared=false;
+    assert(!cb.resource_acquire(&domain,&edit,EXT4_RESOURCE_BLOCK_GROUP,4,&shared) && shared);
+    assert(cb.resource_acquire(&domain,&edit,EXT4_RESOURCE_BLOCK_GROUP,4,NULL)==EAGAIN);
+    cb.resource_release(&domain);
+    assert(cb.resource_retry(&domain) && !kernel_io_context_current()->locks);
+    allocation_fail=0;
+    assert(!cb.resource_acquire(&domain,&retry,EXT4_RESOURCE_BLOCK_GROUP,4,NULL));
+    assert(kernel_io_context_current()->locks->write);
+    for (unsigned i=0;i<5;i++) assert(pins[i].guard.write);
+    cb.resource_release(&domain);
+    cb.unlock(&domain);
+    assert(!kernel_io_context_current()->locks && !kernel_io_context_current()->backend_resources.head);
+    for (unsigned i=0;i<5;i++) {
+        struct boaros_lwext4_resource *live=NULL;
+        assert(!boaros_lwext4_inode_get(&domain,10+i,&live) && live==pins[i].resource);
+        boaros_lwext4_inode_put(&domain,&live);
+        boaros_lwext4_inode_put(&domain,&pins[i].resource);
+    }
+    allocation_fail=-1;
+    boaros_lwext4_lock_fini(&domain);
+    puts("PASS borrowed inode resources: pinned across ordered retry without allocating requests");
+}
 static void resource_reclamation_case(struct kernel_heap *heap)
 {
     struct kernel_heap_statistics before,active,after;kernel_heap_get_statistics(heap,&before);
@@ -574,7 +619,7 @@ int main(void)
            !physical_page_allocator_finalize(&pages) && !kernel_heap_init(&heap,&pages,page_address));
     uint64_t available=physical_page_available(&pages);
     resources_case(&heap);shared_resource_case(&heap,1);shared_resource_case(&heap,0);transition_case(&heap);
-    shared_resource_case(&heap,2);shared_group_retry_case(&heap);
+    shared_resource_case(&heap,2);shared_group_retry_case(&heap);borrowed_inode_case(&heap);
     resource_reclamation_case(&heap);last_resource_case(&heap);inode_lifetime_case(&heap);state_readers_case(&heap);
     for(unsigned failure=0;failure<5;failure++)state_rejected_case(&heap,failure);
     puts("PASS state read qualification rejects upgrade, wrong domain/owner and premature backend release");

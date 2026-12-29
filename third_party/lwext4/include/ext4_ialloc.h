@@ -68,6 +68,8 @@ bool ext4_ialloc_verify_bitmap_csum(struct ext4_sblock *sb,
 int ext4_ialloc_inode_present(struct ext4_fs *fs, uint32_t index);
 
 int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir);
+/* Ordered regular-file retirements under the allocation group writer. */
+int ext4_ialloc_free_set(struct ext4_fs *fs, const uint32_t *inodes, unsigned count);
 
 /**@brief Allocate files near their parent and distribute new directories
  * by their component name, group capacity and directory population.

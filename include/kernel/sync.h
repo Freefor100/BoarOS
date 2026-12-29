@@ -56,9 +56,10 @@ struct boaros_lwext4_resource_request {
     struct boaros_lwext4_resource_request *next, *previous;
     struct boaros_lwext4_resource *resource;
     struct kernel_lock_guard guard;
-    unsigned private_inode;
+    bool private_inode;
     /* Requested mode survives abort/replay; guard records the held mode. */
-    unsigned shared;
+    bool shared;
+    bool borrowed; /* The live inode pins this resource for the whole call. */
 };
 struct boaros_lwext4_resource_set {
     struct ext4_operation *operation;

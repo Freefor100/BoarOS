@@ -279,9 +279,10 @@ int ext4_ialloc_inode_present(struct ext4_fs *fs, uint32_t index)
     return result ? result : released;
 }
 
-int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
+static int release_inode_unit(struct ext4_fs *fs, const uint32_t *inodes, unsigned count, bool is_dir)
 {
 	struct ext4_sblock *sb = ext4_fs_super(fs);
+	uint32_t index = inodes[0];
 
 	/* Compute index of block group and load it */
 	uint32_t block_group = ext4_ialloc_get_bgid_of_inode(sb, index);
@@ -337,7 +338,20 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 		return EUCLEAN;
 	}
 
-    rc = jbd_trans_quarantine(fs, index, 1, true);
+    /* A set belongs to one 32-byte journal unit. Reserve all quarantines
+     * and check all old bits before modifying the private bitmap. */
+    for (unsigned i = 1; i < count; i++) {
+        if (inodes[i] <= inodes[i-1] ||
+            !ext4_bmap_is_bit_set(b.data,index_in_group + (inodes[i]-index))) {
+            rc = EUCLEAN;
+            break;
+        }
+    }
+    for (unsigned i = 0; !rc && i < count;) {
+        unsigned start = i++;
+        while (i<count && inodes[i]==inodes[i-1]+1U) ++i;
+        rc = jbd_trans_quarantine(fs,inodes[start],i-start,true);
+    }
     bool single_bit = reuse;
     if (rc == EOK && !reuse) rc = inode_bitmap_prepare(trans, &b, index_in_group, bytes, &single_bit);
     if (rc != EOK) {
@@ -345,10 +359,34 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
         ext4_fs_put_block_group_ref(&bg_ref);
         return rc;
     }
-	/* Free i-node in the bitmap */
-	ext4_bmap_bit_clr(b.data, index_in_group);
-	/* Put back the block with bitmap */
-	rc = inode_bitmap_dirty(&bg_ref, &b, index_in_group, single_bit, bytes);
+    if (count==1) {
+        ext4_bmap_bit_clr(b.data,index_in_group);
+        rc = inode_bitmap_dirty(&bg_ref,&b,index_in_group,single_bit,bytes);
+    } else {
+#if CONFIG_META_CSUM_ENABLE
+        uint32_t crc = single_bit ? inode_bitmap_stored_checksum(sb,bg) : 0;
+#endif
+        for (unsigned i=0;i<count;) {
+            uint32_t bit = index_in_group+(inodes[i]-index);
+            uint32_t byte = bit/8U;
+            uint8_t mask = 0;
+            do {
+                mask |= 1U<<(bit%8U);
+                if (++i==count) break;
+                bit = index_in_group+(inodes[i]-index);
+            } while (bit/8U==byte);
+            b.data[byte] &= (uint8_t)~mask;
+#if CONFIG_META_CSUM_ENABLE
+            if (single_bit) crc=ext4_crc32c_change_byte(crc,mask,bytes-byte-1);
+#endif
+        }
+#if CONFIG_META_CSUM_ENABLE
+        if (single_bit) set_inode_bitmap_checksum(sb,bg,crc);
+        else
+#endif
+            ext4_ialloc_set_bitmap_csum(sb,bg,b.data);
+        rc=ext4_trans_set_tree_dirty_range(&b,(index_in_group/8U)&~31U,32,inode_bitmap_key(&bg_ref));
+    }
 	int release = reuse ? EOK : ext4_block_set(fs->bdev, &b);
 	if (!rc) rc = release;
 	if (rc != EOK) {
@@ -367,7 +405,7 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 
 	/* Update block group free inodes count */
 	uint32_t free_inodes = ext4_bg_get_free_inodes_count(bg, sb);
-	free_inodes++;
+	free_inodes+=count;
 	ext4_bg_set_free_inodes_count(bg, sb, free_inodes);
 
 	bg_ref.dirty = true;
@@ -381,9 +419,29 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	}
 
 	/* Update superblock free inodes count */
-    ext4_fs_account_inodes(fs, 1);
+    ext4_fs_account_inodes(fs, count);
 
 	return EOK;
+}
+
+int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
+{ return release_inode_unit(fs,&index,1,is_dir); }
+
+int ext4_ialloc_free_set(struct ext4_fs *fs,const uint32_t *inodes,unsigned count)
+{
+    uint32_t per_group=ext4_get32(ext4_fs_super(fs),inodes_per_group);
+    while (count) {
+        uint32_t bit = (inodes[0]-1U)%per_group;
+        uint32_t span = 256U-bit%256U;
+        if (span>per_group-bit) span=per_group-bit;
+        unsigned n=1;
+        while (n<count && inodes[n]-inodes[0]<span) ++n;
+        int rc = release_inode_unit(fs,inodes,n,false);
+        if (rc) return rc;
+        inodes+=n;
+        count-=n;
+    }
+    return EOK;
 }
 
 static int ext4_ialloc_start_group(struct ext4_fs *fs, uint32_t parent_inode,

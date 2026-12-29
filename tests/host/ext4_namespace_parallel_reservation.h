@@ -38,16 +38,16 @@ bool __wrap_ext4_bcache_patch_running(const struct ext4_running_patch *targets,u
     const struct ext4_inode *old=(void *)(parent_time_reader.data+parent_time_offset);
     parent_time_before[0]=old->change_inode_time;
     parent_time_before[1]=old->modification_time;
-    uint32_t before[2];
-    assert(targets[0].count==2);
-    for (unsigned i=0;i<2;i++) {
-        assert(targets[0].patches[i].length==sizeof(before[i]));
-        memcpy(&before[i],super->data+targets[0].patches[i].offset,sizeof(before[i]));
-    }
+    /* A reader of the parent must prevent every superblock change,
+     * including a combined update of the free block and inode counts. */
+    uint32_t size=super->buf->bc->bdev->lg_bsize;
+    assert(super->lb_id==EXT4_SUPERBLOCK_OFFSET/size);
+    const void *accepted=super->data+EXT4_SUPERBLOCK_OFFSET%size;
+    struct ext4_sblock before;
+    memcpy(&before,accepted,sizeof(before));
     parent_time_inject_reader=false;
     assert(!__real_ext4_bcache_patch_running(targets,count));
-    for (unsigned i=0;i<2;i++)
-        assert(!memcmp(&before[i],super->data+targets[0].patches[i].offset,sizeof(before[i])));
+    assert(!memcmp(&before,accepted,sizeof(before)));
     assert(old->change_inode_time==parent_time_before[0] &&
         old->modification_time==parent_time_before[1]);
     return false;

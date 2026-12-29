@@ -3737,6 +3737,7 @@ static bool ext4_backend_remove_batch(struct vfs_unlink_item **items,unsigned co
     struct lwext4_mount_adapter *adapter=parent->file.mount->private_data;
     if (mount_error(adapter)) return false;
     struct ext4_unlink_entry entries[VFS_UNLINK_BATCH];
+    struct boaros_lwext4_resource_request inodes[VFS_UNLINK_BATCH+1]={0};
     struct unlink_set set={.count=count,.writer=writer};
     unsigned claimed=0;
     int result=ENOTSUP;
@@ -3753,12 +3754,27 @@ static bool ext4_backend_remove_batch(struct vfs_unlink_item **items,unsigned co
         unsigned pos=i;
         while (pos && entries[pos-1].inode>node->inode) {
             entries[pos]=entries[pos-1];
+            inodes[pos].resource=inodes[pos-1].resource;
             pos--;
         }
         entries[pos]=(struct ext4_unlink_entry){items[i]->name,node->inode};
+        inodes[pos].resource=target->inode_resource;
     }
-    result=ext4_unlink_batch(adapter->mount_point,kernel_vfs_path_inode(parent),
+    uint32_t directory=kernel_vfs_path_inode(parent);
+    unsigned pos=count;
+    while (pos && entries[pos-1].inode>directory) {
+        inodes[pos].resource=inodes[pos-1].resource;
+        pos--;
+    }
+    inodes[pos].resource=((struct lwext4_node *)parent->file.private_data)->inode_resource;
+    boaros_lwext4_plan_inodes(&adapter->backend_lock,inodes,count+1);
+    result=ext4_unlink_batch(adapter->mount_point,directory,
         entries,count,retire_unlink_set,&set);
+    if (result) {
+        /* Invalid mount arguments can fail before backend entry. */
+        struct boaros_lwext4_resource_set *plan=&kernel_io_context_inline()->backend_resources;
+        if (plan->head==inodes) plan->head=plan->tail=NULL;
+    }
 out:
     for (unsigned i=0;i<count;i++)
         if (claimed&(1U<<i)) finish_cached_unlink(adapter,set.nodes[i],items[i]->disposal);

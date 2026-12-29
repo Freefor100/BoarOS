@@ -78,7 +78,9 @@ void jbd_memory_unpin_home(struct jbd_journal *, struct ext4_buf *);
 size_t jbd_allocation_charge(size_t);
 void *jbd_alloc(struct jbd_journal *, size_t);
 void jbd_free(void *);
-enum { JBD_BUFFER_RETURN_BATCH = 8 };
+/* Four retirements can change four directory leaves and four inode table
+ * blocks in addition to a shared group descriptor and its two bitmaps. */
+enum { JBD_BUFFER_RETURN_BATCH = 11 };
 /* Once a joining operation has published, these objects no longer own
  * journal records. Their allocation references keep the budget alive. */
 struct jbd_retired {

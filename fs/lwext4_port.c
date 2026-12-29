@@ -132,6 +132,26 @@ void boaros_lwext4_inode_put(struct boaros_lwext4_domain *domain,
     }
     if(resource)kernel_heap_release(domain->heap,resource);
 }
+#if BOAROS_MAX_CPUS > 1
+void boaros_lwext4_plan_inodes(struct boaros_lwext4_domain *domain,
+    struct boaros_lwext4_resource_request *requests,unsigned count)
+{
+    struct kernel_io_context *ctx=kernel_io_context_inline();
+    struct boaros_lwext4_resource_set *set=&ctx->backend_resources;
+    if (!count || ctx->backend_domain || !__atomic_load_n(&domain->parallel,__ATOMIC_ACQUIRE)) return;
+    for (unsigned i=0;i<count;i++) {
+        struct boaros_lwext4_resource_request *r=&requests[i];
+        if (!r->resource || (i && r[-1].resource->key>=r->resource->key)) return;
+        r->previous=i ? r-1 : NULL;
+        r->next=i+1<count ? r+1 : NULL;
+        r->borrowed=true;
+    }
+    /* Leave the inline slots available for allocation groups. The same
+     * sorted list is used by the first acquisition and by ordered replay. */
+    set->head=requests;
+    set->tail=requests+count-1;
+}
+#endif
 static void resource_request_free(struct boaros_lwext4_domain *domain,
     struct boaros_lwext4_resource_set *set,struct boaros_lwext4_resource_request *request)
 {
@@ -145,6 +165,10 @@ static void resource_requests_discard(struct boaros_lwext4_domain *domain,
 {
     if (set->held_last) __builtin_trap();
     while (set->head) {
+        if (set->head->borrowed) {
+            set->head=set->head->next;
+            continue;
+        }
         /* The caller has finished all replays and owns the request list.
          * Bound lock hold time even for a multi-group truncate. Use the
          * consumed requests to carry detached objects out of the lock. */
@@ -153,6 +177,7 @@ static void resource_requests_discard(struct boaros_lwext4_domain *domain,
             KERNEL_TASK_LOCK_SCOPE(guard,&domain->resource_index);
             for (unsigned i=0;i<BOAROS_LWEXT4_INLINE_RESOURCES && set->head;i++) {
                 struct boaros_lwext4_resource_request *request=set->head;
+                if (request->borrowed) break;
                 if (request->guard.lock) __builtin_trap();
                 set->head=request->next;
                 request->resource=resource_put_locked(domain,request->resource);
@@ -193,7 +218,9 @@ static int resource_request_get(struct boaros_lwext4_domain *domain,
 {
     struct boaros_lwext4_resource_request *before=set->head;
     struct boaros_lwext4_resource probe={.kind=kind,.key=key};
-    while (before && resource_order(before->resource,&probe)<0) before=before->next;
+    /* The allocation group normally follows an ordered list of inodes. */
+    if (set->tail && resource_order(set->tail->resource,&probe)<0) before=NULL;
+    else while (before && resource_order(before->resource,&probe)<0) before=before->next;
     if (before && !resource_order(before->resource,&probe)) {
         *owner=before;*created=0;return EOK;
     }

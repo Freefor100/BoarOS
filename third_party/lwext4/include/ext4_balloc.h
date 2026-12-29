@@ -103,6 +103,9 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref,
  * @return  standard error code*/
 int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 			  ext4_fsblk_t first, uint32_t count, bool file_data);
+/* Release the final file extent in its already qualified inode group. */
+int ext4_balloc_retire_extent(struct ext4_inode_ref *inode, struct ext4_block_group_ref *group,
+                              ext4_fsblk_t first, uint32_t count);
 
 /**@brief   Allocate block procedure.
  * @param   inode_ref inode reference

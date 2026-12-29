@@ -346,6 +346,31 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 	return rc;
 }
 
+/* A regular file retiring with its last name has no orphan chain to
+ * update. Its checked root already identifies the whole allocation and
+ * the group writer is retained across the data and inode bitmap edits. */
+int ext4_balloc_retire_extent(struct ext4_inode_ref *inode, struct ext4_block_group_ref *group,
+                              ext4_fsblk_t first, uint32_t count)
+{
+    struct ext4_fs *fs=inode->fs;
+    struct ext4_sblock *sb=ext4_fs_super(fs);
+    int rc=jbd_trans_quarantine_range(fs,first,count,JBD_QUARANTINE_FILE_DATA);
+    if (rc) return rc;
+    if (!group->fs) {
+        rc=ext4_fs_get_block_group_ref_claim(fs,group->index,group);
+        if (rc) { group->fs=NULL; return rc; }
+    }
+    uint32_t bit=first-ext4_fs_first_bg_block_no(sb,group->index);
+    rc=release_bitmap_range(group,bit,count);
+    if (rc) return rc;
+    struct ext4_bgroup *bg=group->block_group;
+    ext4_bg_set_free_blocks_count(bg,sb,ext4_bg_get_free_blocks_count(bg,sb)+count);
+    group->dirty=true;
+    ext4_fs_account_blocks(fs,count);
+    ext4_inode_set_blocks_count(sb,inode->inode,0);
+    return ext4_trans_try_revoke_range(fs->bdev,first,count);
+}
+
 int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 			    ext4_fsblk_t first, uint32_t count, bool file_data)
 {

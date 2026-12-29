@@ -28,6 +28,12 @@ int boaros_lwext4_inode_get(struct boaros_lwext4_domain *, uint32_t,
     struct boaros_lwext4_resource **);
 void boaros_lwext4_inode_put(struct boaros_lwext4_domain *,
     struct boaros_lwext4_resource **);
+#if BOAROS_MAX_CPUS > 1
+/* The caller pins the inode resources and supplies zeroed request storage
+ * in inode order. It must keep both through the outermost unlock. */
+void boaros_lwext4_plan_inodes(struct boaros_lwext4_domain *,
+    struct boaros_lwext4_resource_request *, unsigned count);
+#endif
 /* Caller holds startup namespace qualification; workers await publication.
  * Drains old backend owners before publishing the parallel domain. */
 void boaros_lwext4_enable_parallel(struct boaros_lwext4_domain *domain, struct ext4_fs *fs);

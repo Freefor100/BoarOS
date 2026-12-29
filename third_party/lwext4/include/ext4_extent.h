@@ -54,8 +54,15 @@ enum { EXT4_EXTENT_MAX_DEPTH = 5 };
 void ext4_extent_tree_init(struct ext4_inode_ref *inode_ref);
 int ext4_extent_remove_tail(struct ext4_inode_ref *inode_ref, uint64_t keep,
     uint32_t window, bool *expanded, bool *done);
-/* The group defaults to the caller's group for an empty extent root. */
-bool ext4_extent_small_root(struct ext4_inode_ref *inode, uint32_t limit, uint32_t *group);
+struct ext4_extent_free_run {
+    ext4_fsblk_t first;
+    uint32_t count;
+};
+/* An empty root keeps the caller's group. A writer can retain the validated
+ * extent until it drops its inode reference. */
+bool ext4_extent_small_root(struct ext4_inode_ref *inode, uint32_t limit, uint32_t *group,
+                            struct ext4_extent_free_run *run);
+int ext4_extent_free_root(struct ext4_inode_ref *ref,const struct ext4_extent_free_run *run);
 
 
 struct ext4_inode_block_range;

@@ -3012,7 +3012,7 @@ bool jbd_trans_try_reuse_superblock(struct jbd_trans *trans)
     struct ext4_operation *operation = &trans->operation;
     if (!journal->grouped || !operation->inode_delta ||
         (operation->block_delta && !(trans->parent_times.sequence &&
-          operation->inode_delta==1 && operation->block_delta>0)) ||
+          operation->inode_delta>0 && operation->block_delta>0)) ||
         operation->ro_flags_add || operation->orphan_chain || operation->orphan_metadata ||
         (!trans->parent_times.sequence && !ext4_fs_serial_writer(operation->fs)) ||
         jbd_trans_find_buf(trans, EXT4_SUPERBLOCK_OFFSET / journal->block_size))
@@ -3097,11 +3097,11 @@ static int jbd_claim_versions(struct jbd_trans *trans,bool apply)
 /* The running group owns both its image and its descriptor. Together with
  * the cache and the edit's baseline these account for all four references
  * when neither version has an outstanding observer. */
-static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running, bool locked)
+static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running, unsigned *budget)
 {
     struct ext4_block_payload *current = jb->block.payload;
     if (current != &running->after->payload || current != running->block.payload ||
-        __atomic_load_n(&current->references, __ATOMIC_ACQUIRE) != 4 ||
+        (!budget && __atomic_load_n(&current->references, __ATOMIC_ACQUIRE) != 4) ||
         __atomic_load_n(&jb->after->payload.references, __ATOMIC_ACQUIRE) != 1)
         return false;
     uint32_t size = jb->trans->journal->block_size, end = size / 32;
@@ -3111,10 +3111,10 @@ static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running,
     uint32_t bytes = 0;
     unsigned count = 0;
     if (jb->patch_end) {
-        unsigned length = (jb->patch_end - jb->patch_first) * 32U;
-        if (length > size / 4) return false;
+        bytes = (jb->patch_end - jb->patch_first) * 32U;
+        if (bytes > size / 4) return false;
         unsigned offset = jb->patch_first * 32U;
-        patches[count++] = (struct ext4_block_patch){offset, length,
+        patches[count++] = (struct ext4_block_patch){offset, bytes,
             (const uint8_t *)jb->after->data + offset};
     } else for (uint32_t first = jbd_range_next(jb->dirty_ranges, 0, end, true);
          first < end;) {
@@ -3130,15 +3130,20 @@ static bool jbd_patch_running(struct jbd_buf *jb, const struct jbd_buf *running,
     }
     uint32_t directory = jb->checked_tree ?
         __atomic_load_n(&jb->after->payload.directory_layout, __ATOMIC_RELAXED) : 0;
-    if (locked) return count && ext4_bcache_patch_joined_locked(&jb->block,patches,count,
-        jb->checked_tree,directory);
+    if (budget) {
+        if (!count || bytes > *budget ||
+            !ext4_bcache_patch_joined_locked(&jb->block,patches,count,jb->checked_tree,directory))
+            return false;
+        *budget -= bytes;
+        return true;
+    }
     return count && ext4_bcache_patch_current(&jb->block, 4, patches, count,
         jb->checked_tree, directory, true);
 }
 
-/* The journal state writer has validated every private version. Merge a
- * bounded prefix of small, single-span edits under one cache guard. Stop
- * before any ownership transfer, allocation, release callback or full copy. */
+/* The journal state writer has validated every private version. Only
+ * already-owned records can join here. A sparse edit or an unseen table
+ * block must not prevent subsequent leaf edits from sharing the guard. */
 static unsigned join_small_edits(struct jbd_trans *trans, struct jbd_trans *running,
                                  struct jbd_buf *super, struct jbd_buf **retired)
 {
@@ -3148,25 +3153,25 @@ static unsigned join_small_edits(struct jbd_trans *trans, struct jbd_trans *runn
      * the bitmap edits. Its counter merge belongs to the ordinary pass. */
     struct jbd_buf *jb=TAILQ_FIRST(&trans->buf_queue);
     if (super && jb==super) jb=TAILQ_NEXT(jb,buf_node);
-    if (!jb || !jb->patch_end) return 0;
+    if (!jb) return 0;
     KERNEL_TASK_LOCK_SCOPE(guard,&cache->metadata);
-    while (n<JBD_BUFFER_RETURN_BATCH-1U) {
-        if (!jb || !jb->patch_end || !jb->private_access || !jb->modified ||
-            jb->before || jb->reserved_rec || jb->block.buf->bc!=cache) break;
+    struct jbd_buf *next;
+    for (unsigned left=JBD_BUFFER_RETURN_BATCH-1U; left && jb && budget; --left,jb=next) {
+        next=TAILQ_NEXT(jb,buf_node);
+        if (!jb->private_access || !jb->modified ||
+            jb->before || jb->reserved_rec || jb->block.buf->bc!=cache) continue;
         struct jbd_block_rec *rec=jb->block_rec;
-        if (!rec || rec->trans!=running) break;
+        if (!rec || rec->trans!=running) continue;
         struct jbd_buf *old=TAILQ_LAST(&rec->dirty_buf_queue,jbd_buf_dirty);
-        unsigned length=(jb->patch_end-jb->patch_first)*32U;
-        if (length>budget || !old || old->trans!=running || old->accepted_super ||
-            jb->block.buf->end_write_arg!=old || jb->block.buf->end_write!=jbd_trans_end_write ||
-            !jbd_patch_running(jb,old,true)) break;
-        budget-=length;
+        if (!old || old->trans!=running || old->accepted_super ||
+            jb->block.buf->end_write_arg!=old || jb->block.buf->end_write!=jbd_trans_end_write)
+            continue;
+        if ((jb->patch_end && (jb->patch_end-jb->patch_first)*32U>budget) ||
+            !jbd_patch_running(jb,old,&budget)) break;
         jbd_put_private_record_state_held(trans->journal,rec);
-        struct jbd_buf *next=TAILQ_NEXT(jb,buf_node);
         TAILQ_REMOVE(&trans->buf_queue,jb,buf_node);
         trans->data_cnt--;
         retired[n++]=jb;
-        jb=next;
     }
     return n;
 }
@@ -3340,7 +3345,7 @@ static int jbd_publish_private(struct jbd_trans *trans, struct jbd_trans *runnin
         struct ext4_buf *buf = jb->block.buf;
         struct jbd_buf *old = running ? TAILQ_LAST(&rec->dirty_buf_queue, jbd_buf_dirty) : NULL;
         bool joining = old && old->trans == running;
-        bool patched = joining && jbd_patch_running(jb, old, false);
+        bool patched = joining && jbd_patch_running(jb, old, NULL);
         if (!patched) {
             /* A checked partial edit was validated against its original
              * baseline. Its initialized clean bytes are still current. */
@@ -3480,11 +3485,24 @@ static int jbd_index_quarantine(struct jbd_journal *journal, struct jbd_quaranti
                                 struct quarantine_join *join)
 {
     struct jbd_quarantine_tree *index = &journal->quarantine_index[q->inode];
-    struct jbd_quarantine *after = RB_NFIND(jbd_quarantine_tree, index, q);
-    struct jbd_quarantine *before = after ? RB_PREV(jbd_quarantine_tree, index, after) :
-        RB_MAX(jbd_quarantine_tree, index);
+    struct jbd_quarantine *after, *before;
+    if (join && journal->running) {
+        after = RB_NFIND(jbd_quarantine_tree, index, q);
+        before = after ? RB_PREV(jbd_quarantine_tree, index, after) :
+            RB_MAX(jbd_quarantine_tree, index);
+    } else {
+        /* With multiple frees the index must already contain the earlier
+         * intervals for overlap detection. Use the insertion descent to
+         * find the gap and undo it under STATE if either neighbour overlaps. */
+        if (RB_INSERT(jbd_quarantine_tree, index, q)) return EUCLEAN;
+        after = RB_NEXT(jbd_quarantine_tree, index, q);
+        before = RB_PREV(jbd_quarantine_tree, index, q);
+    }
     if ((after && after->first - q->first < q->count) ||
-        (before && q->first - before->first < before->count)) return EUCLEAN;
+        (before && q->first - before->first < before->count)) {
+        if (!join || !journal->running) RB_REMOVE(jbd_quarantine_tree,index,q);
+        return EUCLEAN;
+    }
     if (join && journal->running) {
         if (!before || before->allocation || before->owner != journal->running ||
             before->file_data != q->file_data || before->first + before->count != q->first ||
@@ -3498,8 +3516,8 @@ static int jbd_index_quarantine(struct jbd_journal *journal, struct jbd_quaranti
             join->right = before ? after : NULL;
             return EOK;
         }
+        if (RB_INSERT(jbd_quarantine_tree, index, q)) __builtin_trap();
     }
-    if (RB_INSERT(jbd_quarantine_tree, index, q)) __builtin_trap();
     count_quarantine(journal, q);
     q->pending = false;
     return EOK;
