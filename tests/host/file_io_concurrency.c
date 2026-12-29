@@ -1876,6 +1876,25 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     assert(!kernel_vfs_rmdir(mount,name));
     assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
     assert(kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file)==-KERNEL_ENOENT);
+    /* An uncached leaf may use its already verified serial namespace prefix.
+     * Check repeated attributes and both directions of negative invalidation. */
+    const char *probe="/stat-serial";
+    assert(!kernel_vfs_create(mount,probe,0644,&file));
+    uint64_t ino=kernel_vfs_file_inode(&file);
+    assert(!kernel_vfs_close(&file));
+    kernel_vfs_drop_caches(instance->heap->page_allocator,2);
+    assert(!instance->dentry_cache_count);
+    assert(kernel_vfs_statx_fast(&fs,-100,probe,strlen(probe),1,&stat,NULL)==1 &&
+           stat.ino==ino && (stat.mode&0777)==0644 && !instance->dentry_cache_count);
+    assert(!kernel_vfs_unlink(mount,probe));
+    assert(kernel_vfs_statx_fast(&fs,-100,probe,strlen(probe),1,&stat,NULL)==-KERNEL_ENOENT);
+    assert(!kernel_vfs_create(mount,probe,0600,&file) && !kernel_vfs_close(&file));
+    kernel_vfs_drop_caches(instance->heap->page_allocator,2);
+    assert(kernel_vfs_statx_fast(&fs,-100,probe,strlen(probe),1,&stat,NULL)==1 &&
+           (stat.mode&0777)==0600 && !instance->dentry_cache_count);
+    assert(!kernel_vfs_unlink(mount,probe));
+    puts("PASS serial stat-only lookup after reclaim, deletion and recreation");
+    assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
     assert(!kernel_vfs_start_journal_worker(mount));
     if (instance->namespace_parallel)
         assert(!kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file));

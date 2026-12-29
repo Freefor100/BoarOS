@@ -3872,7 +3872,8 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
     struct kernel_vfs_dentry *miss_parent = NULL;
     struct kernel_vfs_mount *miss_mount = NULL;
     uint32_t miss_published = UINT32_MAX;
-    uint32_t saved_dir_seq = 0;
+    uint32_t saved_seq = 0;
+    bool miss_parallel = false;
     size_t leaf_len = 0;
     {
         KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
@@ -3917,7 +3918,7 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
             return -KERNEL_ENOENT;
         }
         if (!child) {
-            if (parallel && instance->ops->stat_inode && instance->ops->lookup_node &&
+            if (instance->ops->stat_inode && instance->ops->lookup_node &&
                 !instance->ops->entry_name &&
                 !(mount->root_path &&
                   (__atomic_load_n(&mount->root_path->references, __ATOMIC_ACQUIRE) & VFS_PATH_CLOSING)) &&
@@ -3926,7 +3927,8 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
                     miss_parent = parent;
                     miss_mount = mount;
                     miss_published = parent->names_published;
-                    saved_dir_seq = dir_seq;
+                    miss_parallel = parallel;
+                    saved_seq = parallel ? dir_seq : serial_seq;
                 } else if (!dentry_put_nonfinal(parent)) {
                     __builtin_trap();
                 }
@@ -3958,13 +3960,18 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
     {
         VFS_NAMESPACE_SCOPE(dir_guard);
         namespace_node_lock(directory, &dir_guard, 0);
+        /* The caller already checked the entire prefix and search access.
+         * On a serial mount the mount-wide sequence protects that snapshot.
+         * A switch to per-directory writers invalidates the serial proof. */
+        const uint32_t *seq = miss_parallel ? &directory->namespace_seq : &instance->namespace_seq;
         if (!instance->quiescing && !directory->unlinked &&
-            !vfs_seq_read_retry(&directory->namespace_seq, saved_dir_seq)) {
+            namespace_is_parallel(instance) == miss_parallel &&
+            !vfs_seq_read_retry(seq, saved_seq)) {
             uint64_t inode = 0;
             int lookup = instance->ops->lookup_node(directory, path + begin, leaf_len, &inode, NULL);
             if (lookup == -KERNEL_ENOENT) {
-                uint32_t seq = vfs_seq_read_begin(&directory->namespace_seq);
-                if (!(seq & 1U)) vfs_negative_insert(miss_parent, seq, path + begin, leaf_len);
+                vfs_negative_insert(miss_parent, miss_parallel ? saved_seq : saved_seq | VFS_NEGATIVE_SERIAL,
+                                    path + begin, leaf_len);
                 clear_mount_expiry(miss_mount);
                 fast_result = -KERNEL_ENOENT;
             } else if (!lookup) {
