@@ -11798,7 +11798,19 @@ struct smap_counts {
     uint32_t **blocks;
     size_t count;
     struct kernel_heap *heap;
+    struct physical_page_range range;
 };
+
+/* A batch carries aligned allocation heads. The allocator's boot ranges
+ * never change, even when a peer unmaps its copy after the snapshot. */
+static inline uint32_t smap_index(const struct smap_counts *map,
+    const struct physical_page_allocator *allocator, uint64_t address)
+{
+    uint64_t delta=address-map->range.base;
+    if (__builtin_expect(delta<map->range.end-map->range.base,1))
+        return map->range.first_page_index+(uint32_t)(delta>>BOAROS_PAGE_SHIFT);
+    return physical_page_mapped_index(allocator,address,NULL);
+}
 
 static void smap_counts_end(struct smap_counts *map)
 {
@@ -11813,12 +11825,11 @@ static enum kernel_mm_status smap_count_mappings(struct smap_counts *map,
 {
     uint64_t cursor=BOAROS_PAGE_SIZE;
     while (cursor<ARCH_MMU_USER_LIMIT) {
-        uint32_t indices[KERNEL_MM_FRAME_BATCH];
-        unsigned n=0;
+        struct kernel_mm_frame_batch frames;
+        uint64_t zero;
         {
             KERNEL_RAW_READ_SCOPE(guard,&r->metadata);
             if (!target && !__atomic_load_n(&r->users,__ATOMIC_ACQUIRE)) break;
-            struct kernel_mm_frame_batch frames;
             frames.file_backed=frames.count=0;
             while (frames.count < KERNEL_MM_FRAME_BATCH && cursor < ARCH_MMU_USER_LIMIT) {
                 uint64_t address;
@@ -11827,19 +11838,18 @@ static enum kernel_mm_status smap_count_mappings(struct smap_counts *map,
                 if (st==ARCH_MMU_STATUS_NOT_MAPPED) break;
                 if (st) return KERNEL_MM_STATUS_STATE;
             }
-            uint64_t zero=__atomic_load_n(&r->anonymous_zero_page,__ATOMIC_RELAXED);
-            for (unsigned i=0;i<frames.count;i++)
-                if (frames.physical[i]!=zero)
-                    indices[n++]=physical_page_mapped_index(r->space.allocator,frames.physical[i],NULL);
+            zero=__atomic_load_n(&r->anonymous_zero_page,__ATOMIC_RELAXED);
         }
-        for (unsigned i=0;i<n;i++) {
-            uint32_t **block=&map->blocks[indices[i]/SMAP_COUNTERS];
+        for (unsigned i=0;i<frames.count;i++) {
+            if (frames.physical[i]==zero) continue;
+            uint32_t index=smap_index(map,r->space.allocator,frames.physical[i]);
+            uint32_t **block=&map->blocks[index/SMAP_COUNTERS];
             if (!*block) {
                 if (!target) continue;
                 if (kernel_heap_allocate_zeroed_nosleep(map->heap,SMAP_COUNTERS,
                     sizeof(**block),(void **)block)) return KERNEL_MM_STATUS_NO_MEMORY;
             }
-            uint32_t *counter=&(*block)[indices[i]%SMAP_COUNTERS];
+            uint32_t *counter=&(*block)[index%SMAP_COUNTERS];
             if (target || *counter) {
                 if (*counter==UINT32_MAX) return KERNEL_MM_STATUS_STATE;
                 ++*counter;
@@ -11855,6 +11865,10 @@ static enum kernel_mm_status smap_counts_begin(struct smap_counts *map, struct k
     struct kernel_mm_record *r, const struct kernel_mm *peers, size_t slots)
 {
     map->heap=heap;
+    for (unsigned i=0;i<r->space.allocator->range_count;i++) {
+        const struct physical_page_range *range=&r->space.allocator->ranges[i];
+        if (range->end-range->base>map->range.end-map->range.base) map->range=*range;
+    }
     map->count=(r->space.allocator->total_pages+SMAP_COUNTERS-1)/SMAP_COUNTERS;
     if (kernel_heap_allocate_zeroed_nosleep(heap,map->count,sizeof(*map->blocks),
             (void **)&map->blocks)) return KERNEL_MM_STATUS_NO_MEMORY;
@@ -11911,7 +11925,8 @@ static void proc_smap_usage(struct kernel_mm_record *record,const struct kernel_
                     if(huge)usage->anonymous_huge+=bytes;
                 }
                 int dirty=!lazy && (anon || elf_zero_fill(v));
-                uint32_t index=physical_page_mapped_index(record->space.allocator,physical,dirty?NULL:&dirty);
+                uint32_t index=dirty ? smap_index(map,record->space.allocator,physical) :
+                    physical_page_mapped_index(record->space.allocator,physical,&dirty);
                 if (!dirty && v->kind==KERNEL_VMA_KIND_FILE_SHARED) {
                     struct mm_file_resident *page=find_file_resident(record,va);
                     dirty=page && page->memory_dirty;

@@ -2303,7 +2303,25 @@ enum riscv_sv39_status riscv_sv39_user_next_owned_run(struct riscv_sv39_user_spa
     if (frames) {
         unsigned room = KERNEL_MM_FRAME_BATCH - frames->count;
         if (remaining > room) remaining = room;
-        kernel_mm_frame_append(frames, entry_address(*slot), user_entry_file_backed(*slot));
+        /* The first leaf has already been checked. On a dense run only
+         * the frame numbers usually differ. Keep the checked prefix and
+         * validate mixed permissions individually, including PROT_NONE. */
+        const uint64_t mask=~RISCV_SV39_PTE_ALLOWED_MASK | RISCV_SV39_PTE_FLAGS_MASK;
+        uint64_t first=*slot;
+        unsigned start=frames->count;
+        unsigned n=1;
+        frames->physical[start]=entry_address(first);
+        while (n<remaining && !((slot[n]^first)&mask)) {
+            frames->physical[start+n]=entry_address(slot[n]);
+            n++;
+        }
+        if (user_entry_file_backed(first))
+            frames->file_backed|=(UINT32_MAX>>(32U-n))<<start;
+        frames->count+=n;
+        *cursor+=(uint64_t)(n-1)*BOAROS_PAGE_SIZE;
+        slot+=n-1;
+        if (n>=remaining) return RISCV_SV39_STATUS_OK;
+        remaining-=n-1;
     }
     for (unsigned i=1;i<remaining && slot[i];++i) {
         if (!valid_user_leaf_entry(slot[i]) && !valid_protected_entry(slot[i])) return RISCV_SV39_STATUS_STATE;

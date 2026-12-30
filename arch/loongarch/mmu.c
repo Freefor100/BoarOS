@@ -867,6 +867,18 @@ enum arch_mmu_status arch_mmu_user_cow_commit_order(struct arch_mmu_user_space *
 enum arch_mmu_status arch_mmu_user_cow_commit(struct arch_mmu_user_space *s, uint64_t v,
     uint64_t cookie, uint64_t replacement, uint32_t permissions, struct kernel_mm_retirement *batch)
 { return arch_mmu_user_cow_commit_order(s, v, cookie, replacement, permissions, 0, batch); }
+/* Skip empty entries in groups without reading past the queried interval. */
+static inline unsigned next_entry(const uint64_t *table, unsigned i, unsigned end)
+{
+    if (i==end || table[i]) return i;
+    for (++i;end-i>=8;i+=8) {
+        const uint64_t *p=table+i;
+        if (p[0]|p[1]|p[2]|p[3]|p[4]|p[5]|p[6]|p[7]) break;
+    }
+    while (i<end && !table[i]) i++;
+    return i;
+}
+
 static enum arch_mmu_status next_owned_leaf(struct arch_mmu_user_space *s,
     uint64_t *cursor, uint64_t end, uint64_t *address, uint64_t **slot, unsigned *remaining)
 {
@@ -876,12 +888,14 @@ static enum arch_mmu_status next_owned_leaf(struct arch_mmu_user_space *s,
     unsigned first_r = *cursor >> 36, first_m = (*cursor >> 25) & (ENTRIES - 1);
     unsigned first_l = (*cursor >> 14) & (ENTRIES - 1);
     uint64_t *root = s->root_entries;
-    for (unsigned r = first_r; r < ENTRIES && ((uint64_t)r << 36) < end; r++) {
-        if (!root[r]) continue;
+    unsigned last_r=(end-1)>>36, last_m=((end-1)>>25)&(ENTRIES-1);
+    unsigned last_l=((end-1)>>14)&(ENTRIES-1);
+    for (unsigned r=next_entry(root,first_r,last_r+1);r<=last_r;r=next_entry(root,r+1,last_r+1)) {
         if (!directory_entry(root[r])) return ARCH_MMU_STATUS_STATE;
         uint64_t *middle = table(s, root[r]);
-        for (unsigned m = r == first_r ? first_m : 0; m < ENTRIES && (((uint64_t)r << 36) | ((uint64_t)m << 25)) < end; m++) {
-            if (!middle[m]) continue;
+        unsigned mend=r==last_r?last_m+1:ENTRIES;
+        for (unsigned m=next_entry(middle,r==first_r?first_m:0,mend);
+             m<mend;m=next_entry(middle,m+1,mend)) {
             if (middle[m] & PTE_HUGE) {
                 if (!(middle[m] & PTE_PRESENT) || ((middle[m] & PTE_ADDRESS) & (HUGE_SIZE-1)))
                     return ARCH_MMU_STATUS_STATE;
@@ -892,15 +906,15 @@ static enum arch_mmu_status next_owned_leaf(struct arch_mmu_user_space *s,
             }
             if (!directory_entry(middle[m])) return ARCH_MMU_STATUS_STATE;
             uint64_t *leaves = table(s, middle[m]);
-            for (unsigned l = r == first_r && m == first_m ? first_l : 0; l < ENTRIES && (((uint64_t)r << 36) | ((uint64_t)m << 25) | ((uint64_t)l << 14)) < end; l++) {
-                if (!leaves[l]) continue;
+            unsigned lend=r==last_r && m==last_m ? last_l+1:ENTRIES;
+            unsigned l=next_entry(leaves,r==first_r && m==first_m?first_l:0,lend);
+            if (l<lend) {
                 if (!(leaves[l] & PTE_PRESENT) || (leaves[l] & PTE_HUGE)) return ARCH_MMU_STATUS_STATE;
                 *address = ((uint64_t)r << 36) | ((uint64_t)m << 25) | ((uint64_t)l << 14);
                 *cursor = *address + BOAROS_PAGE_SIZE;
                 if (slot) {
                     *slot = &leaves[l];
-                    uint64_t pages = (end - *address) >> BOAROS_PAGE_SHIFT;
-                    *remaining = pages < ENTRIES - l ? pages : ENTRIES - l;
+                    *remaining = lend-l;
                 }
                 return ARCH_MMU_STATUS_OK;
             }
