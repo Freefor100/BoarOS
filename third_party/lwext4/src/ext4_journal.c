@@ -3171,7 +3171,7 @@ static unsigned join_small_edits(struct jbd_trans *trans, struct jbd_trans *runn
             jb->block.buf->end_write_arg!=old || jb->block.buf->end_write!=jbd_trans_end_write)
             continue;
         if ((jb->patch_end && (jb->patch_end-jb->patch_first)*32U>budget) ||
-            !jbd_patch_running(jb,old,&budget)) break;
+            !jbd_patch_running(jb,old,&budget)) continue;
         jbd_put_private_record_state_held(trans->journal,rec);
         TAILQ_REMOVE(&trans->buf_queue,jb,buf_node);
         trans->data_cnt--;

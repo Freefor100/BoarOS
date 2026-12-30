@@ -30,6 +30,7 @@ struct orphan_file_block {
 struct ext4_orphan_index {
     struct orphan_record *table;
     size_t capacity, occupied, count, pending;
+    uint32_t published_nonempty;
     uint32_t head, chain_head, seed, file_blocks, slots, words;
     struct orphan_file_block *blocks;
     uint64_t *free_slots;
@@ -167,6 +168,10 @@ static bool operation_record(struct ext4_fs *fs, uint32_t inode, struct orphan_r
         if (change->after_present) *record = change->after;
         return change->after_present;
     }
+    /* Only an accepted empty set is conclusive. The internal count can
+     * pass through zero during a rehash or a transaction's slot swap. */
+    if (!__atomic_load_n(&fs->orphan_index->published_nonempty,__ATOMIC_ACQUIRE))
+        return false;
     ext4_fs_state_read_lock(fs);
     struct orphan_record *accepted = index_find(fs->orphan_index, inode);
     if (accepted) *record = *accepted;
@@ -291,6 +296,8 @@ void ext4_orphan_trans_finish_state_held(struct jbd_trans *trans, bool abort)
     }
     if (change && !abort && fs && fs->orphan_index && trans->operation.orphan_chain)
         fs->orphan_index->chain_head = trans->operation.orphan_head;
+    if (!abort)
+        __atomic_store_n(&change->index->published_nonempty,change->index->count!=0,__ATOMIC_RELEASE);
     for (struct ext4_orphan_undo *entry = change; entry; entry = entry->next) {
         if (!entry->index->pending) __builtin_trap();
         entry->index->pending--;
@@ -528,6 +535,7 @@ static int load_index(struct ext4_fs *fs, struct ext4_inode_ref *caller)
     }
     if (r == EOK) r = scan_file(fs, index, caller);
     if (r != EOK) { index_free(index); return r; }
+    index->published_nonempty = index->count!=0;
     fs->orphan_index = index;
     return EOK;
 }
