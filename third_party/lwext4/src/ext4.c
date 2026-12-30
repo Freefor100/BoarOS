@@ -6894,7 +6894,8 @@ enum ext4_write_mode {
 
 static int ext4_write_spans(ext4_file *file, ext4_file *owner,
     struct file_write_span *spans, unsigned count, enum ext4_write_mode mode,
-    const struct file_data_source **sources, struct file_writeback_wait *wait)
+    const struct file_data_source **sources, struct file_writeback_wait *wait,
+    unsigned *window)
 {
 	if (!file || !file->mp || count > EXT4_FILE_WRITEBACK_MAX || (count && !spans)) return EINVAL;
 	for (unsigned i = 0; i < count; i++) spans[i].written = 0;
@@ -6992,6 +6993,9 @@ Retry:
                 remember_absent ? absent_sources : NULL);
             if (!resources) break;
             r = ext4_group_reclaim_goal(file->mp, resources, &goal);
+            if (r==ENOMEM && resources==JBD_JOURNAL_MEMORY && window && !wait &&
+                mode==EXT4_WRITE_BUFFERED && count>1 && !jbd_journal_error(journal))
+                *window=count/2;
             }
             if (r) break;
             r = ext4_group_wait_with_retry(file->mp, goal.sequence,
@@ -7284,10 +7288,10 @@ Completed:
 
 static __attribute__((noinline)) int ext4_write_spans_small(ext4_file *file,
     ext4_file *owner, struct file_write_span *spans, unsigned count, enum ext4_write_mode mode,
-    struct file_writeback_wait *wait)
+    struct file_writeback_wait *wait, unsigned *window)
 {
     const struct file_data_source *sources[EXT4_BLOCK_BATCH_MAX];
-    return ext4_write_spans(file, owner, spans, count, mode, sources, wait);
+    return ext4_write_spans(file, owner, spans, count, mode, sources, wait, window);
 }
 
 int ext4_fwrite(ext4_file *file, const void *buffer, size_t size, size_t *written)
@@ -7295,7 +7299,7 @@ int ext4_fwrite(ext4_file *file, const void *buffer, size_t size, size_t *writte
 	if (!file || !file->mp) return EINVAL;
 	EXT4_MP_LOCK(file->mp);
 	struct file_write_span span = {.offset=file->fpos, .buffer=buffer, .size=size};
-	int r = ext4_write_spans_small(file, file, &span, 1, EXT4_WRITE_BUFFERED, NULL);
+	int r = ext4_write_spans_small(file, file, &span, 1, EXT4_WRITE_BUFFERED, NULL, NULL);
 	if (written) *written = span.written;
 	EXT4_MP_UNLOCK(file->mp);
 	return r;
@@ -7322,8 +7326,19 @@ static int ext4_fpwrite_batch_mode(ext4_file *file, struct file_write_span *span
         local = *file;
     }
     uint64_t initial_size = local.fsize;
-    int r = sources ? ext4_write_spans(&local, file, spans, count, mode, sources, wait) :
-        ext4_write_spans_small(&local, file, spans, count, mode, wait);
+    unsigned start=0, window=count;
+    int r;
+    do {
+        unsigned n=count-start<window ? count-start : window;
+        struct file_write_span *part=start ? spans+start : spans;
+        r = sources ? ext4_write_spans(&local,file,part,n,mode,sources,wait,&window) :
+            ext4_write_spans_small(&local,file,part,n,mode,wait,&window);
+        /* A single device window may exhaust the entire journal budget.
+         * Retry only an unstarted window and retain any accepted prefix. */
+        if (window<n) continue;
+        if (r) break;
+        start+=n;
+    } while (start<count);
     const struct ext4_lock *locks=file->mp->fs.os_locks;
     bool parallel=BOAROS_MAX_CPUS > 1 && locks && locks->resource_acquire;
     struct ext4_delalloc_chunk *retired=NULL;
@@ -7448,7 +7463,7 @@ Retry:
         while (!result && batch->prepared<count) {
             unsigned i=batch->prepared;
             ext4_file local=*files[i];
-            result=ext4_write_spans_small(&local,files[i],sets[i].spans,sets[i].count,EXT4_WRITE_BUFFERED,NULL);
+            result=ext4_write_spans_small(&local,files[i],sets[i].spans,sets[i].count,EXT4_WRITE_BUFFERED,NULL,NULL);
             if (result) break;
             batch->prepared++;
         }
