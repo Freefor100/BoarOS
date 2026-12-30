@@ -8796,8 +8796,15 @@ static size_t writeback_files(struct kernel_page_cache *cache,
                  * range with a partial last page keeps the scalar path. */
                 if (ranges[count]->window.end <= (last << BOAROS_PAGE_SHIFT) ||
                     ranges[count]->window.end-(last << BOAROS_PAGE_SHIFT)<BOAROS_PAGE_SIZE) break;
-            } else if (dirty->count!=1 || kernel_vfs_node_size(node)>BOAROS_PAGE_SIZE ||
-                !node->instance->ops->writeback_small_candidate(node)) break;
+            } else {
+                /* Keep a complete fresh file together. A multi-page file
+                 * must fit beside another file in this writeback window. */
+                if (!dirty->count || dirty->count>capacity-pages ||
+                    (!count && dirty->count==capacity) ||
+                    kernel_vfs_node_size(node)>(dirty->count<<BOAROS_PAGE_SHIFT) ||
+                    !node->instance->ops->writeback_small_candidate(node)) break;
+                last=dirty->count-1;
+            }
             struct kernel_page_cache_entry *entry=dirty_at_or_after(node,first);
             if (!ranges && entry) {
                 CACHE_INDEX_SCOPE(index,node);
@@ -8810,7 +8817,8 @@ static size_t writeback_files(struct kernel_page_cache *cache,
                     __atomic_load_n(&entry->writes,__ATOMIC_RELAXED)) break;
                 entries[end++]=entry;
             }
-            if (end==pages || (entry && entry->page_index<=last)) break;
+            if (end==pages || (entry && entry->page_index<=last) ||
+                (!ranges && end-pages!=dirty->count)) break;
             sets[count]=(struct file_write_set){work->spans+pages,(unsigned)(end-pages)};
             for (;pages<end;pages++) entry_borrow_indexed(entries[pages]);
         }
@@ -8847,6 +8855,11 @@ static size_t writeback_files(struct kernel_page_cache *cache,
         size_t cursor=prepared[i].begin,begin,end;
         if (!next_writeback_span(entries[i],&prepared[i],&cursor,&spans[i]) ||
             next_writeback_range(entries[i],&prepared[i],&cursor,&begin,&end)) goto Release;
+    }
+    if (!ranges) for (unsigned i=0;i<count;i++) {
+        const struct file_write_set *set=&sets[i];
+        const struct file_write_span *tail=&set->spans[set->count-1];
+        if (tail->offset+tail->size!=kernel_vfs_node_size(nodes[i])) goto Release;
     }
     if (nodes[0]->instance->ops->writeback_files(nodes,sets,(unsigned)count,data_result)) goto Release;
     accepted=count;

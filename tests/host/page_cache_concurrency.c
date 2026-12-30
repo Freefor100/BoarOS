@@ -1320,18 +1320,27 @@ static void range_head_progress(struct kernel_page_cache *cache,struct kernel_vf
 static void mount_writeback_cases(struct kernel_page_cache *cache,
     struct kernel_vfs_mount *mount,const char *directory,unsigned parallel)
 {
-    for (unsigned fault=0;fault<4;fault++) {
+    for (unsigned fault=0;fault<6;fault++) {
         struct kernel_vfs_file files[4]={{0}};
+        size_t sizes[4]={512,512,512,512};
+        if (fault>=4) {
+            sizes[1]=3*BOAROS_PAGE_SIZE+17;
+            sizes[3]=2*BOAROS_PAGE_SIZE;
+        }
         char name[64];
         for (unsigned i=0;i<4;i++) {
             snprintf(name,sizeof(name),"%s/small-%u-%u-%u",fault==3 && i<2?directory:"",parallel,fault,i);
             assert(!kernel_vfs_create(mount,name,0600,&files[i]));
-            unsigned char bytes[512];memset(bytes,0x55+i,sizeof(bytes));
+            unsigned char *bytes=malloc(sizes[i]);assert(bytes);
+            memset(bytes,0x55+i,sizes[i]);
             size_t done=0;
-            assert(!kernel_vfs_pwrite(&files[i],0,bytes,sizeof(bytes),&done) && done==sizeof(bytes));
+            assert(!kernel_vfs_pwrite(&files[i],0,bytes,sizes[i],&done) && done==sizes[i]);
+            free(bytes);
         }
         small_files_committed=small_files_aborted=small_files_completed=0;
-        small_files_watch=1;small_files_fault=fault?2:0;
+        /* A late private write failure must roll back the earlier spans
+         * of the same file as well as the preceding files. */
+        small_files_watch=1;small_files_fault=fault==5 ? 5 : (fault && fault<4 ? 2 : 0);
         small_files_check_groups=fault==3;
         small_files_first_group=UINT32_MAX;
         small_files_crossed_group=false;
@@ -1349,13 +1358,14 @@ static void mount_writeback_cases(struct kernel_page_cache *cache,
             small_files_scalar_failure=NULL;
             assert(!kernel_vfs_sync_mount(mount,NULL));
         } else assert(!result);
-        if (fault) assert(small_files_aborted==1 && !small_files_fault);
+        if (fault && fault!=4) assert(small_files_aborted==1 && !small_files_fault);
         else assert(small_files_committed==4 && !small_files_aborted);
         for (unsigned i=0;i<4;i++) {
             assert(!kernel_page_cache_invalidate_node(cache,kernel_vfs_file_node(&files[i])));
-            unsigned char bytes[512];size_t done=0;
-            assert(!kernel_vfs_pread(&files[i],0,bytes,sizeof(bytes),&done,NULL) && done==sizeof(bytes));
+            unsigned char *bytes=malloc(sizes[i]);assert(bytes);size_t done=0;
+            assert(!kernel_vfs_pread(&files[i],0,bytes,sizes[i],&done,NULL) && done==sizes[i]);
             for (size_t j=0;j<done;j++) assert(bytes[j]==0x55+i);
+            free(bytes);
             assert(!kernel_vfs_close(&files[i]));
         }
     }

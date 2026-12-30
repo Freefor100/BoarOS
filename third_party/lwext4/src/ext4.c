@@ -7387,9 +7387,16 @@ int ext4_fpwrite_files(ext4_file *const *files, const struct file_write_set *set
             sets[i].count>EXT4_BLOCK_BATCH_MAX) goto Unlock;
         /* Parallel mount writeback holds each inode writer. Only fresh
          * ranges use ordered journal data without a direct I/O phase. */
-        if (parallel && (file->fsize || sets[i].count!=1 || sets[i].spans[0].offset ||
-            !sets[i].spans[0].size || !__atomic_load_n(&file->delalloc->fresh_extent,__ATOMIC_RELAXED)))
-            goto Unlock;
+        if (parallel) {
+            if (file->fsize || !__atomic_load_n(&file->delalloc->fresh_extent,__ATOMIC_RELAXED))
+                goto Unlock;
+            uint64_t next=0;
+            for (unsigned j=0;j<sets[i].count;j++) {
+                const struct file_write_span *span=&sets[i].spans[j];
+                if (!span->size || span->offset!=next || span->size>UINT64_MAX-next) goto Unlock;
+                next+=span->size;
+            }
+        }
         bool journaled=false;
         unsigned block=fs->bdev->lg_bsize;
         for (unsigned j=0;j<sets[i].count;j++) {
@@ -7473,7 +7480,8 @@ Retry:
          * one already held. Replay the aborted transaction with the new
          * resource in order, never its private byte counts or mappings. */
         if (parallel && result==EAGAIN && ext4_operation_resource_retry(fs)) {
-            for (unsigned i=0;i<count;i++) sets[i].spans[0].written=0;
+            for (unsigned i=0;i<count;i++)
+                for (unsigned j=0;j<sets[i].count;j++) sets[i].spans[j].written=0;
             goto Retry;
         }
         if (!result) {
