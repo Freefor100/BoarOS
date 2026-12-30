@@ -11892,6 +11892,8 @@ static void proc_smap_usage(struct kernel_mm_record *record,const struct kernel_
         usage->swapped=kernel_memory_object_swapped_range(v->backing,first,first+pages)<<BOAROS_PAGE_SHIFT;
     }
     uint64_t cursor=v->start,pss=0,pss_dirty=0;
+    const bool anonymous=v->kind==KERNEL_VMA_KIND_ANONYMOUS &&
+        v->role!=KERNEL_VMA_ROLE_VVAR && v->role!=KERNEL_VMA_ROLE_VDSO;
     while(cursor<v->end) {
         KERNEL_RAW_READ_SCOPE(guard,&record->metadata);
         struct kernel_mm_frame_batch frames;
@@ -11908,14 +11910,43 @@ static void proc_smap_usage(struct kernel_mm_record *record,const struct kernel_
                 uint64_t start=va<v->start?v->start:va;
                 bytes=(cursor>v->end?v->end:cursor)-start;
             }
+            /* Without MADV_FREE every owned anonymous base page except the
+             * shared zero page is dirty. Classify the run once, preserving
+             * per-page fractional rounding for multiply mapped frames. */
+            if (anonymous && !huge && !record->lazy_count) {
+                unsigned own=0,shared=0;
+                uint64_t share=0;
+                for (unsigned i=first;i<frames.count;i++) {
+                    uint64_t physical=frames.physical[i];
+                    if (physical==record->anonymous_zero_page) continue;
+                    uint32_t index=smap_index(map,record->space.allocator,physical);
+                    uint32_t n=map->blocks[index/SMAP_COUNTERS][index%SMAP_COUNTERS];
+                    if (n==1) {
+                        own++;
+                        continue;
+                    }
+                    if (!n) __builtin_trap();
+                    shared++;
+                    share+=((uint64_t)BOAROS_PAGE_SIZE<<SMAP_PSS_SHIFT)/n;
+                }
+                uint64_t private_bytes=(uint64_t)own<<BOAROS_PAGE_SHIFT;
+                uint64_t shared_bytes=(uint64_t)shared<<BOAROS_PAGE_SHIFT;
+                usage->private_dirty+=private_bytes;
+                usage->shared_dirty+=shared_bytes;
+                usage->resident+=private_bytes+shared_bytes;
+                usage->anonymous+=private_bytes+shared_bytes;
+                share+=private_bytes<<SMAP_PSS_SHIFT;
+                pss+=share;
+                pss_dirty+=share;
+                continue;
+            }
             for(unsigned i=first;i<frames.count;i++,va+=BOAROS_PAGE_SIZE) {
                 uint64_t physical=frames.physical[i];
                 if(physical==record->anonymous_zero_page)continue;
                 usage->resident+=bytes;
                 bool lazy=lazy_find(record,va)!=NULL;
                 if(lazy)usage->lazy_free+=bytes;
-                bool anon=v->kind==KERNEL_VMA_KIND_ANONYMOUS && v->role!=KERNEL_VMA_ROLE_VVAR &&
-                    v->role!=KERNEL_VMA_ROLE_VDSO;
+                bool anon=anonymous;
                 if(v->kind==KERNEL_VMA_KIND_FILE_PRIVATE && !(frames.file_backed & (1U<<i))) {
                     struct mm_file_resident *page=find_file_resident(record,va);
                     anon=!page || page->private;
