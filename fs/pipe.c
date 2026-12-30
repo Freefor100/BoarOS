@@ -247,6 +247,13 @@ static __attribute__((noinline)) void pipe_notify_pending(struct kernel_pipe *pi
     int readers,int writers,int both)
 {
     KERNEL_IRQ_SCOPE(irq);
+#if BOAROS_USER_SMP
+    if (readers && !writers && !both && __atomic_load_n(&pipe->bytes,__ATOMIC_RELAXED)) {
+        enum kernel_scheduler_status status=kernel_wait_queue_wake_readers(&pipe->read_queue);
+        if (status && status!=KERNEL_SCHEDULER_STATUS_NOT_INITIALIZED) __builtin_trap();
+        return;
+    }
+#endif
     if (readers) pipe_wake_queue(&pipe->read_queue);
     if (writers) pipe_wake_queue(&pipe->write_queue);
     if (both) pipe_wake_queue(&pipe->both_queue);

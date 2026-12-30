@@ -299,6 +299,11 @@ enum kernel_scheduler_status kernel_wait_queue_wake_one(
     struct kernel_wait_queue *queue);
 enum kernel_scheduler_status kernel_wait_queue_wake_all(
     struct kernel_wait_queue *queue);
+#if BOAROS_USER_SMP
+/* Wake all as usual. A single remote reader may establish reply timing. */
+enum kernel_scheduler_status kernel_wait_queue_wake_readers(
+    struct kernel_wait_queue *queue);
+#endif
 
 /*
  * Sleeps until woken through `queue` (NULL = pure timeout sleep) or until

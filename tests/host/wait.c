@@ -1074,9 +1074,9 @@ static void singleton_default_wake(void)
         wake_queue_acquisitions=0;
         register_during_wake=&late;
         assert(!(committed?kernel_wait_queue_wake_all(&queue):kernel_wait_queue_wake_one(&queue)));
-        /* The guarded snapshot and late registration each take the lock
-         * once. Waking a committed token also removes its default node. */
-        assert(wake_queue_acquisitions==2+committed);
+        /* Selection and late registration each take the lock once. The
+         * committed node is removed under the selection lock. */
+        assert(wake_queue_acquisitions==2);
         assert(!register_during_wake && !queue.borrows &&
             !kernel_wait_record_borrows(&task.wait) && !kernel_wait_node_references(&task.node));
         measured_wake_queue=0;
