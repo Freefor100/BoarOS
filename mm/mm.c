@@ -191,6 +191,7 @@ struct anonymous_access {
 struct kernel_mm_record {
     struct kernel_mm_retired_sources retired_sources;
     uint64_t futex_id;
+    uint64_t private_origin; /* Inherited by fork, replaced with the address space on exec. */
     struct swap_slot *swapped;
     uint32_t swap_count;
     uint64_t swap_cursor,swap_next;
@@ -736,6 +737,7 @@ enum kernel_mm_status kernel_mm_create(
     record->instruction_generation = 1;
     record->anonymous_zero_page = KERNEL_MM_NO_PAGE;
     record->futex_id = reserve_mm_identity();
+    record->private_origin = record->futex_id;
     if (!record->futex_id) return abandon_unresolved_record(mm, allocator,
         record_page_address, KERNEL_MM_STATUS_NO_MEMORY);
     record->references = 1U;
@@ -1994,6 +1996,7 @@ static enum kernel_mm_status mm_fork_impl(
     destination_record->instruction_generation = 1;
     destination_record->anonymous_zero_page = KERNEL_MM_NO_PAGE;
     destination_record->futex_id = reserve_mm_identity();
+    destination_record->private_origin = source_record->private_origin;
     if (!destination_record->futex_id) return abandon_unresolved_record(destination,
         source->allocator, record_page_address, KERNEL_MM_STATUS_NO_MEMORY);
     destination_record->references = 1U;
@@ -11820,21 +11823,55 @@ static void smap_counts_end(struct smap_counts *map)
     kernel_heap_release(map->heap,map->blocks);
 }
 
+/* Private anonymous memory can be shared by fork, but not by two
+ * independently constructed address spaces. A peer can still share files,
+ * special mappings and memory objects. Copy only the numeric scan bounds
+ * while both kinds of VMA editor are excluded. Never wait for another
+ * address space's operation gate while holding the target writer. */
+static uint64_t smap_peer_window(struct kernel_mm_record *r, uint64_t *cursor)
+{
+    if (BOAROS_MAX_CPUS>1 && r->vma_lock.shared_metadata!=&r->operations.metadata)
+        return ARCH_MMU_USER_LIMIT;
+    KERNEL_RAW_SCOPE(guard,&r->operations.metadata);
+    if (r->operations.writer || r->vma_lock.writer || !r->vmas)
+        return ARCH_MMU_USER_LIMIT;
+    uint32_t count;
+    const struct kernel_vma *areas=kernel_vma_set_suffix(r->vmas,*cursor,&count);
+    uint64_t end=*cursor;
+    for (uint32_t i=0;i<count && i<16;i++) {
+        const struct kernel_vma *v=areas+i;
+        if (v->kind==KERNEL_VMA_KIND_ANONYMOUS &&
+            (v->role==KERNEL_VMA_ROLE_MMAP || v->role==KERNEL_VMA_ROLE_HEAP ||
+             v->role==KERNEL_VMA_ROLE_STACK)) {
+            if (end>*cursor) return end;
+            *cursor=v->end;
+        }
+        end=v->end;
+    }
+    if (count<=16 && end==*cursor) *cursor=ARCH_MMU_USER_LIMIT;
+    return end;
+}
+
 static enum kernel_mm_status smap_count_mappings(struct smap_counts *map,
-    struct kernel_mm_record *r, bool target)
+    struct kernel_mm_record *r, bool target, bool independent)
 {
     uint64_t cursor=BOAROS_PAGE_SIZE;
+    uint64_t end=independent ? 0 : ARCH_MMU_USER_LIMIT;
     while (cursor<ARCH_MMU_USER_LIMIT) {
+        if (cursor>=end) {
+            end=smap_peer_window(r,&cursor);
+            if (cursor>=end) continue;
+        }
         struct kernel_mm_frame_batch frames;
         uint64_t zero;
         {
             KERNEL_RAW_READ_SCOPE(guard,&r->metadata);
             if (!target && !__atomic_load_n(&r->users,__ATOMIC_ACQUIRE)) break;
             frames.file_backed=frames.count=0;
-            while (frames.count < KERNEL_MM_FRAME_BATCH && cursor < ARCH_MMU_USER_LIMIT) {
+            while (frames.count < KERNEL_MM_FRAME_BATCH && cursor < end) {
                 uint64_t address;
                 enum arch_mmu_status st=arch_mmu_user_next_owned_run(&r->space,&cursor,
-                    ARCH_MMU_USER_LIMIT,&address,&frames);
+                    end,&address,&frames);
                 if (st==ARCH_MMU_STATUS_NOT_MAPPED) break;
                 if (st) return KERNEL_MM_STATUS_STATE;
             }
@@ -11872,9 +11909,12 @@ static enum kernel_mm_status smap_counts_begin(struct smap_counts *map, struct k
     map->count=(r->space.allocator->total_pages+SMAP_COUNTERS-1)/SMAP_COUNTERS;
     if (kernel_heap_allocate_zeroed_nosleep(heap,map->count,sizeof(*map->blocks),
             (void **)&map->blocks)) return KERNEL_MM_STATUS_NO_MEMORY;
-    enum kernel_mm_status status=smap_count_mappings(map,r,true);
-    for (size_t i=0;i<slots && !status;i++)
-        if (peers[i].record) status=smap_count_mappings(map,peers[i].record,false);
+    enum kernel_mm_status status=smap_count_mappings(map,r,true,false);
+    for (size_t i=0;i<slots && !status;i++) {
+        struct kernel_mm_record *peer=peers[i].record;
+        if (peer) status=smap_count_mappings(map,peer,false,
+            peer->private_origin!=r->private_origin);
+    }
     return status;
 }
 

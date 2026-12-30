@@ -268,25 +268,38 @@ static void write_only_mapping(void)
 
 static void replaced_mm(const char *program)
 {
+    int fd=memfd_create("exec-share",0);
+    CHECK(fd>=0 && !ftruncate(fd,page) && pwrite(fd,"s",1,0)==1);
+    volatile unsigned char *shared=mmap(NULL,page,PROT_READ,MAP_SHARED,fd,0);
+    CHECK(shared!=MAP_FAILED && *shared=='s');
     int to[2],from[2];CHECK(!pipe(to)&&!pipe(from));pid_t c=fork();CHECK(c>=0);
     if(!c){
-        char input[24],output[24];snprintf(input,sizeof(input),"%d",to[0]);snprintf(output,sizeof(output),"%d",from[1]);
-        execl(program,program,"--exec-child",input,output,(char *)0);_exit(1);
+        char input[24],output[24],backing[24];
+        snprintf(input,sizeof(input),"%d",to[0]);snprintf(output,sizeof(output),"%d",from[1]);
+        snprintf(backing,sizeof(backing),"%d",fd);
+        execl(program,program,"--exec-child",input,output,backing,(char *)0);_exit(1);
     }
     uintptr_t pointer;CHECK(read(from[0],&pointer,sizeof(pointer))==sizeof(pointer));
+    /* exec replaced the private address space, but both mappings of the
+     * inherited file must still contribute to its proportional size. */
+    check_smaps(getpid(),shared,page,page/2,1);
     unsigned char value=0;struct iovec local={&value,1},remote={(void *)pointer,1};
     CHECK(process_vm_readv(c,&local,1,&remote,1,0)==1&&value==119);
     value=123;CHECK(process_vm_writev(c,&local,1,&remote,1,0)==1);
     byte(to[1]);joined(c);
+    check_smaps(getpid(),shared,page,page,1);
+    CHECK(!munmap((void *)shared,page) && !close(fd));
     CHECK(!close(to[0])&&!close(to[1])&&!close(from[0])&&!close(from[1]));
     puts("PROCESS_MEMORY CASE exec-new-mm PASS");
 }
 int main(int argc,char **argv)
 {
     page=sysconf(_SC_PAGESIZE);CHECK(page==4096||page==16384);
-    if(argc==4&&!strcmp(argv[1],"--exec-child")){
+    if(argc==5&&!strcmp(argv[1],"--exec-child")){
         int input=atoi(argv[2]),output=atoi(argv[3]);
         unsigned char *p=mmap(0,page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);CHECK(p!=MAP_FAILED);
+        volatile unsigned char *s=mmap(NULL,page,PROT_READ,MAP_SHARED,atoi(argv[4]),0);
+        CHECK(s!=MAP_FAILED && *s=='s');
         p[0]=119;uintptr_t pointer=(uintptr_t)p;CHECK(write(output,&pointer,sizeof(pointer))==sizeof(pointer));
         await(input);CHECK(p[0]==123);_exit(0);
     }
