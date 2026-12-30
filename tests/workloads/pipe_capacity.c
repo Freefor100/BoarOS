@@ -36,6 +36,12 @@ static void packets(void)
     CHECK(read(fd[0],data,2*page)==3 && !memcmp(data,"two",3));
     CHECK(read(fd[0],data,2*page)==4 && !memcmp(data,"tail",4));
     CHECK(!fcntl(alias,F_SETFL,O_DIRECT|O_NONBLOCK));
+    /* Empty ring with a reusable page. A failed source copy must not
+     * publish a packet, and a later short read must discard its suffix. */
+    CHECK(syscall(SYS_write,alias,0,3)==-1 && errno==EFAULT);
+    CHECK(!ioctl(fd[0],FIONREAD,&left) && !left);
+    CHECK(write(alias,"abc",3)==3 && read(fd[0],data,1)==1 && data[0]=='a');
+    CHECK(!ioctl(fd[0],FIONREAD,&left) && !left);
     CHECK(write(alias,data,page+5)==(ssize_t)page+5);
     CHECK(read(fd[0],data,2*page)==(ssize_t)page && read(fd[0],data,2*page)==5);
     CHECK(write(alias,"first",5)==5 && write(alias,"second",6)==6);

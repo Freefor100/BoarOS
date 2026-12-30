@@ -1485,7 +1485,8 @@ static enum kernel_files_status read_socket_pinned(
     return KERNEL_FILES_STATUS_OK;
 }
 
-static enum kernel_files_status read_pipe(struct kernel_files *files, struct kernel_mm *mm,
+static inline __attribute__((always_inline)) enum kernel_files_status read_pipe(
+    struct kernel_files *files, struct kernel_mm *mm,
     struct kernel_open_file_description *description, const struct kernel_uaccess_iovec *iov,
     size_t iov_count, uint64_t count, uint32_t flags, int64_t *result)
 {
@@ -3021,7 +3022,7 @@ static enum kernel_files_status write_socket_pinned(
     return status;
 }
 
-static enum kernel_files_status write_pipe(struct kernel_mm *mm,
+static inline __attribute__((always_inline)) enum kernel_files_status write_pipe(struct kernel_mm *mm,
     struct kernel_open_file_description *description, const struct kernel_uaccess_iovec *iov,
     size_t iov_count, uint64_t count, uint32_t flags, int no_signal, int64_t *result)
 {

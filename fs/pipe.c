@@ -1310,7 +1310,32 @@ static enum kernel_pipe_status pipe_write_source(struct kernel_pipe *pipe,struct
 enum kernel_pipe_status kernel_pipe_writev(struct kernel_pipe *pipe,struct kernel_mm *mm,
     const struct kernel_uaccess_iovec *iov,size_t iov_count,uint64_t count,uint32_t flags,
     struct kernel_pipe_result *result)
-{ return pipe_write_source(pipe,mm,iov,iov_count,count,flags,result,0); }
+{
+#if ARCH_UACCESS_NATIVE && PHYSICAL_PAGE_PIPE_CACHES && !BOAROS_COST_DIAGNOSTICS
+    /* The previous reader may have left its page in the empty ring. Copy
+     * before transferring ownership to the slot. A failed copy leaves the
+     * spare available and the slow path can fault without holding the lock. */
+    if (count && count<=PIPE_SHORT_COPY && iov_count==1 && iov->length>=count &&
+        !__atomic_load_n(&pipe->bytes,__ATOMIC_RELAXED)) {
+        PIPE_META(guard,pipe);
+        uint32_t slot=pipe->tail;
+        void *page=pipe->spare.page;
+        if (page && pipe->readers && !pipe->slots && !pipe->buffers[slot].page &&
+            !kernel_rwlock_busy_locked(&pipe->write_lock.lock,1) &&
+            kernel_copy_from_user_nofault_locked(mm,page,iov->base,count)==count) {
+            pipe->spare.page=NULL;
+            pipe->buffers[slot].page=page;
+            pipe_publish_write(pipe,slot,count,0,1,!!(flags&KERNEL_FILES_O_DIRECT));
+            kernel_raw_lock_release(&guard);
+            pipe_notify(pipe,1,0);
+            pipe_async(pipe,KERNEL_ASYNC_POLL_IN);
+            *result=(struct kernel_pipe_result){.bytes=(int64_t)count};
+            return KERNEL_PIPE_STATUS_OK;
+        }
+    }
+#endif
+    return pipe_write_source(pipe,mm,iov,iov_count,count,flags,result,0);
+}
 enum kernel_pipe_status kernel_pipe_write_buffer(struct kernel_pipe *pipe,const void *buffer,
     size_t count,uint32_t flags,struct kernel_pipe_result *result)
 {

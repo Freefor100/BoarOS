@@ -8,11 +8,7 @@
 
 #define PHYSICAL_PAGE_MAX_ORDER 31U
 #define PHYSICAL_PAGE_BASE_BATCH 8U
-#if defined(__aarch64__)
-#define PHYSICAL_PAGE_PIPE_CACHES 0U
-#else
 #define PHYSICAL_PAGE_PIPE_CACHES 8U
-#endif
 
 #if PHYSICAL_PAGE_PIPE_CACHES
 /* The ring lock protects the idle page. Its direct-map translator is fixed
