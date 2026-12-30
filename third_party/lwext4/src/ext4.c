@@ -2780,48 +2780,39 @@ int ext4_file_set_flags(ext4_file *file,uint32_t mask,uint32_t flags,
     return result;
 }
 
-static int ext4_file_set_owner_once(ext4_file *file, uint32_t uid, uint32_t gid, uint32_t privilege_mode)
+struct ext4_owner_change { ext4_file *file;uint32_t uid,gid,mode; };
+static int ext4_apply_owner(void *context)
 {
-    if (!file || !file->mp || !file->mp->mounted) return EINVAL;
+    const struct ext4_owner_change *change=context;
+    ext4_file *file=change->file;
     struct ext4_mountpoint *mp = file->mp;
     struct ext4_inode_ref ref;
-    int r = EOK;
-    EXT4_MP_LOCK(mp);
-    if (mp->fs.read_only) { r = EROFS; goto Unlock; }
-    r = ext4_trans_start(mp);
-    if (r != EOK) goto Unlock;
+    /* The metadata executor already owns the mount and journal transaction.
+     * A nonjournal mount still needs its block-cache operation scope. */
+    bool local=!mp->fs.jbd_journal;
+    int r=local ? ext4_trans_start(mp) : EOK;
+    if (r) return r;
     r = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
     if (r == EOK) {
         uint32_t mode = ext4_inode_get_mode(ext4_fs_super(&mp->fs), ref.inode);
         if ((mode & 0170000U) != 0040000U) {
-            if (privilege_mode!=UINT32_MAX) mode=privilege_mode;
+            if (change->mode!=UINT32_MAX) mode=change->mode;
             else {mode &= ~04000U;if (mode & 0010U) mode &= ~02000U;}
-            /* 同一 undo 边界删除文件 capability，失败不能留下半次 chown。 */
-            r = ext4_xattr_remove(&ref, 6, "capability", 10);
-            if (r == ENODATA) r = EOK;
+            if (!ext4_xattr_empty(&ref)) {
+                r = ext4_xattr_remove(&ref, 6, "capability", 10);
+                if (r == ENODATA) r = EOK;
+            }
         }
         if (r == EOK) {
-            if (uid != UINT32_MAX) ext4_inode_set_uid(ref.inode, uid);
-            if (gid != UINT32_MAX) ext4_inode_set_gid(ref.inode, gid);
+            if (change->uid != UINT32_MAX) ext4_inode_set_uid(ref.inode, change->uid);
+            if (change->gid != UINT32_MAX) ext4_inode_set_gid(ref.inode, change->gid);
             ext4_inode_set_mode(ext4_fs_super(&mp->fs), ref.inode, mode);
             ref.dirty = true;
             ext4_touch_inode(mp, &ref, EXT4_TIME_CTIME, file->time_owner);
         }
         r = ext4_result(r, ext4_fs_put_inode_ref(&ref));
     }
-    r = ext4_trans_finish(mp, r);
-Unlock:
-    if (r != EOK && ext4_current_trans(&mp->fs) && !ext4_current_trans(&mp->fs)->error)
-        ext4_current_trans(&mp->fs)->error = r;
-    EXT4_MP_UNLOCK(mp);
-    return r;
-}
-
-struct ext4_owner_change { ext4_file *file;uint32_t uid,gid,mode; };
-static int ext4_apply_owner(void *context)
-{
-    struct ext4_owner_change *request=context;
-    return ext4_file_set_owner_once(request->file,request->uid,request->gid,request->mode);
+    return local ? ext4_trans_finish(mp,r) : r;
 }
 int ext4_file_set_owner(ext4_file *file,uint32_t uid,uint32_t gid, uint32_t privilege_mode)
 {
@@ -4506,11 +4497,14 @@ static __attribute__((noinline)) int ext4_unlink_batch_names(struct ext4_inode_r
     if (count <= EXT4_DIR_UNLINK_SET && parent->index <= (UINT32_MAX >> 3) &&
         fs->bdev->lg_bsize <= 4096 && ext4_sb_feature_ro_com(&fs->sb,EXT4_FRO_COM_METADATA_CSUM)) {
         struct ext4_dir_search_result found[EXT4_DIR_UNLINK_SET], *order[EXT4_DIR_UNLINK_SET];
+        struct ext4_block index_root = EXT4_BLOCK_ZERO();
+        uint32_t lookup_block = 0;
         unsigned held = 0;
         for (unsigned i = 0; i < count; ++i) {
             struct ext4_dir_search_result *item = &found[i];
             const char *name = entries[i].name;
-            result = ext4_dir_find_entry(item,parent,name,strlen(name),false);
+            result = ext4_dir_find_entry_from(item,parent,name,strlen(name),false,
+                                               &lookup_block,&index_root);
             /* The index path can fail to release after finding a leaf. */
             if (item->block.lb_id) ++held;
             if (result) break;
@@ -4527,6 +4521,8 @@ static __attribute__((noinline)) int ext4_unlink_batch_names(struct ext4_inode_r
             }
             order[j] = item;
         }
+        if (index_root.lb_id)
+            result = ext4_result(result,ext4_block_set(fs->bdev,&index_root));
         for (unsigned i = 0; !result && i < count;) {
             unsigned end = i+1;
             while (end < count && order[end]->block.lb_id == order[i]->block.lb_id) ++end;
@@ -9290,7 +9286,7 @@ static int lookup_child(struct ext4_mountpoint *mp, uint32_t parent_inode,
         result = ENOTDIR;
         goto PutParent;
     }
-    result = ext4_dir_find_entry_from(&found, &parent, name, name_length, false, lookup_block);
+    result = ext4_dir_find_entry_from(&found, &parent, name, name_length, false, lookup_block, NULL);
     verified = result == EOK || result == ENOENT;
     if (result == EOK) {
         uint32_t index = ext4_dir_en_get_inode(found.dentry);

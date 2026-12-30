@@ -1900,8 +1900,14 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
         assert(!kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file));
     assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
     assert(kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file)==-KERNEL_ENOENT);
+    const char *nested="/absent/leaf/child";
+    if (instance->namespace_parallel)
+        assert(kernel_vfs_open_cached_fast(&fs,NULL,nested,strlen(nested),4,&file)==-KERNEL_ENOENT);
+    assert(kernel_vfs_mkdir(mount,"/absent/",0777)==-KERNEL_EEXIST);
     struct kernel_credentials other={.fsuid=70001,.fsgid=70001};
     const struct kernel_credentials *saved=kernel_credentials_override(&other);
+    assert(!kernel_vfs_open_cached_fast(&fs,NULL,nested,strlen(nested),4,&file));
+    assert(kernel_vfs_stat_path(mount,nested,1,&stat)==-KERNEL_EACCES);
     assert(!kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL));
     assert(!kernel_vfs_cached_readlink_error(&fs,name,strlen(name)));
     assert(!kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file));
@@ -1911,6 +1917,8 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     assert(!kernel_vfs_path_root(mount,heap,&root));
     assert(!kernel_vfs_create(mount,"/other",0600,&file) && !kernel_vfs_close(&file));
     assert(!kernel_vfs_rename_at(root,root,root,"/other",name,0));
+    assert(kernel_vfs_open_cached_fast(&fs,NULL,nested,strlen(nested),4,&file)!=-KERNEL_ENOENT);
+    assert(kernel_vfs_stat_path(mount,nested,1,&stat)==-KERNEL_ENOTDIR);
     assert(kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file)!=-KERNEL_ENOENT);
     if(file.private_data) assert(!kernel_vfs_close(&file));
     assert(!kernel_vfs_stat_path(mount,name,1,&stat));
@@ -1926,6 +1934,7 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     assert(kernel_vfs_cached_readlink_error(&fs,dirs[2],strlen(dirs[2]))==-KERNEL_EINVAL);
     assert(kernel_vfs_cached_readlink_error(&fs,dirs[5],strlen(dirs[5]))==-KERNEL_EINVAL);
     saved=kernel_credentials_override(&other);
+    assert(kernel_vfs_mkdir(mount,dirs[5],0700)==-KERNEL_EACCES);
     assert(!kernel_vfs_cached_readlink_error(&fs,dirs[5],strlen(dirs[5])));
     char buffer[16];size_t bytes;
     assert(kernel_vfs_readlink_at(root,root,dirs[5],buffer,sizeof(buffer),&bytes)==-KERNEL_EACCES);

@@ -785,18 +785,23 @@ static int ext4_dir_dx_next_block(struct ext4_inode_ref *inode_ref,
 
 static int ext4_dir_dx_read_path(struct ext4_inode_ref *inode, size_t name_len,
     const char *name, struct ext4_hash_info *hinfo, struct ext4_dir_idx_block *path,
-    struct ext4_dir_idx_block **leaf)
+    struct ext4_dir_idx_block **leaf, struct ext4_block *index_root)
 {
     struct ext4_fs *fs = inode->fs;
-    ext4_fsblk_t root_address;
-    int result = ext4_fs_get_inode_dblk_idx(inode, 0, &root_address, false);
-    if (result) return result;
     struct ext4_block root;
-    result = ext4_block_get(fs->bdev, &root, root_address);
-    if (result) return result;
-    path[0].b = root;
-    *leaf = path;
-    if (!ext4_dir_dx_block_verify(inode, &root)) return EUCLEAN;
+    if (index_root && index_root->lb_id) {
+        root = *index_root;
+    } else {
+        ext4_fsblk_t root_address;
+        int result = ext4_fs_get_inode_dblk_idx(inode, 0, &root_address, false);
+        if (result) return result;
+        result = ext4_block_get(fs->bdev, &root, root_address);
+        if (result) return result;
+        path[0].b = root;
+        *leaf = path;
+        if (!ext4_dir_dx_block_verify(inode, &root)) return EUCLEAN;
+        if (index_root) *index_root = root;
+    }
     if (ext4_dir_hinfo_init(hinfo, &root, &fs->sb, name_len, name))
         return EXT4_ERR_BAD_DX_DIR;
     return ext4_dir_dx_get_leaf(hinfo, inode, &root, leaf, path, false);
@@ -819,7 +824,7 @@ int ext4_dir_dx_insert_checked(struct ext4_inode_ref *parent,
 {
     struct ext4_hash_info hinfo;
     struct ext4_dir_idx_block path[2], *leaf = NULL;
-    int result = ext4_dir_dx_read_path(parent, name_len, name, &hinfo, path, &leaf);
+    int result = ext4_dir_dx_read_path(parent, name_len, name, &hinfo, path, &leaf, NULL);
     ext4_fsblk_t address;
     if (!result) result = ext4_fs_get_inode_dblk_idx(parent,
         ext4_dir_dx_entry_get_block(leaf->position), &address, false);
@@ -831,13 +836,13 @@ int ext4_dir_dx_insert_checked(struct ext4_inode_ref *parent,
 
 int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 			   struct ext4_inode_ref *inode_ref, size_t name_len,
-			   const char *name, bool write)
+			   const char *name, bool write, struct ext4_block *index_root)
 {
     int rc2;
     struct ext4_fs *fs = inode_ref->fs;
     struct ext4_hash_info hinfo;
     struct ext4_dir_idx_block dx_blocks[2], *dx_block = NULL;
-    int rc = ext4_dir_dx_read_path(inode_ref, name_len, name, &hinfo, dx_blocks, &dx_block);
+    int rc = ext4_dir_dx_read_path(inode_ref, name_len, name, &hinfo, dx_blocks, &dx_block, index_root);
     if (rc) goto cleanup;
 
 	do {
@@ -886,7 +891,9 @@ int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 	rc = ENOENT;
 
 cleanup:
-    return ext4_dir_dx_put_path(fs, dx_blocks, dx_block, rc);
+    /* A borrowed root survives even a failed lookup. The search owns
+     * only the index blocks below it and transfers a hit to result. */
+    return ext4_dir_dx_put_path(fs, dx_blocks + (index_root && index_root->lb_id), dx_block, rc);
 }
 
 /**@brief  Compare function used to pass in quicksort implementation.

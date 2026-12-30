@@ -83,7 +83,7 @@ int ext4_dir_dx_promote(struct ext4_inode_ref *dir, struct ext4_block *root);
  */
 int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 			   struct ext4_inode_ref *inode_ref, size_t name_len,
-			   const char *name, bool write);
+			   const char *name, bool write, struct ext4_block *index_root);
 
 /**@brief Add new entry to indexed directory
  * @param parent Directory i-node

@@ -591,7 +591,8 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 
 int ext4_dir_find_entry_from(struct ext4_dir_search_result *result,
 			struct ext4_inode_ref *parent, const char *name,
-			uint32_t name_len, bool write, uint32_t *lookup_block)
+			uint32_t name_len, bool write, uint32_t *lookup_block,
+			struct ext4_block *index_root)
 {
 	int r;
 	struct ext4_sblock *sb = &parent->fs->sb;
@@ -605,7 +606,7 @@ int ext4_dir_find_entry_from(struct ext4_dir_search_result *result,
 	/* Index search */
 	if ((ext4_sb_feature_com(sb, EXT4_FCOM_DIR_INDEX)) &&
 	    (ext4_inode_has_flag(parent->inode, EXT4_INODE_FLAG_INDEX))) {
-		r = ext4_dir_dx_find_entry(result, parent, name_len, name, write);
+		r = ext4_dir_dx_find_entry(result, parent, name_len, name, write, index_root);
 		return r == EXT4_ERR_BAD_DX_DIR ? EUCLEAN : r;
 	}
 #endif
@@ -652,7 +653,7 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 			struct ext4_inode_ref *parent, const char *name,
 			uint32_t name_len, bool write)
 {
-	return ext4_dir_find_entry_from(result, parent, name, name_len, write, NULL);
+	return ext4_dir_find_entry_from(result, parent, name, name_len, write, NULL, NULL);
 }
 
 int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
@@ -1019,14 +1020,29 @@ Finish:;
 }
 #endif
 
+static inline bool directory_name_equal(const uint8_t *stored, const char *name,
+		uint32_t bytes, bool word_prefix, uint32_t first)
+{
+	if (word_prefix) {
+		if (*(const directory_word *)(const void *)stored != first) return false;
+		stored += sizeof(first);
+		name += sizeof(first);
+		bytes -= sizeof(first);
+	}
+	if (!bytes) return true;
+	--bytes;
+	return stored[bytes] == (uint8_t)name[bytes] &&
+	       (!bytes || !memcmp(stored, name, bytes));
+}
+
 static inline __attribute__((always_inline)) int find_directory_record(uint8_t *data,
 		size_t remaining, uint32_t name_mask, size_t name_len, const char *name,
 		struct ext4_dir_search_result *result, bool aligned, bool checked,
 		struct ext4_block_payload *learn, uint32_t layout, uint32_t observed,
-		bool word_name)
+		bool word_prefix)
 {
 	uint32_t name_word = 0;
-	if (word_name)
+	if (word_prefix)
 		name_word = to_le32((uint32_t)(uint8_t)name[0] | (uint32_t)(uint8_t)name[1] << 8 |
 			(uint32_t)(uint8_t)name[2] << 16 | (uint32_t)(uint8_t)name[3] << 24);
 	struct ext4_dir_en *previous = NULL;
@@ -1048,12 +1064,10 @@ static inline __attribute__((always_inline)) int find_directory_record(uint8_t *
 				header >> 24 == EXT4_DIRENTRY_DIR_CSUM;
 			if (!tail && length - split >= 8) first_possible = data - begin;
 		}
-		/* Equal-length names often share a long prefix. Reject a different
-		 * suffix before comparing the full name in a validated record. */
+		/* Directory names can share either a suffix or a long prefix.
+		 * Compare the aligned first word and the final byte only once. */
 		if (!found && bytes == name_len && used &&
-		    (word_name || !bytes || data[8U + bytes - 1] == (uint8_t)name[bytes - 1]) &&
-		    (word_name ? *(const directory_word *)(const void *)(data+8) == name_word :
-		        !memcmp(name, de->name, name_len))) {
+		    directory_name_equal(data+8, name, bytes, word_prefix, name_word)) {
 			result->dentry = de;
 			result->previous = previous;
 			if (!learn) return EOK;
@@ -1087,7 +1101,7 @@ int ext4_dir_find_in_block(struct ext4_block *block, struct ext4_sblock *sb,
 		bool matched = (observed & DIRECTORY_LAYOUT_MASK) == layout;
 		if (matched && (observed & DIRECTORY_LAYOUT_CHECKED)) {
 			/* The layout proof covers this aligned four-byte name field. */
-			if (name_len==sizeof(directory_word))
+			if (name_len>=sizeof(directory_word))
 				return find_directory_record(block->data,size,name_mask,name_len,name,result,true,true,NULL,0,0,true);
 			return find_directory_record(block->data,size,name_mask,name_len,name,result,true,true,NULL,0,0,false);
 		}

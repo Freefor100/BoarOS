@@ -2482,6 +2482,45 @@ static void check_unlink_leaf(struct ext4_fs *fs)
     puts("PASS unlink leaf: adjacent and sparse records, retained reader and checksum");
 }
 
+/* Grow through the single-leaf layout, then fail after borrowing the
+ * index for two names. A subsequent batch must see the unchanged set. */
+static void check_unlink_index(struct ext4_fs *fs)
+{
+    CHECK(ext4_dir_mk("/idx")==EOK);
+    ext4_dir dir;
+    CHECK(ext4_dir_open(&dir,"/idx")==EOK);
+    uint32_t parent=dir.f.inode;
+    CHECK(ext4_dir_close(&dir)==EOK);
+    char paths[24][200];
+    struct ext4_unlink_entry selected[4];
+    for (unsigned i=0;i<24;i++) {
+        snprintf(paths[i],sizeof(paths[i]),"/idx/%03u-%0180u",i,i);
+        ext4_file f;
+        CHECK(ext4_fopen(&f,paths[i],"w+")==EOK);
+        if (i%6==0) selected[i/6]=(struct ext4_unlink_entry){paths[i]+5,f.inode};
+        CHECK(ext4_fclose(&f)==EOK);
+    }
+    CHECK(ext4_journal_group_drain("/")==EOK);
+    struct ext4_inode_ref ref;
+    CHECK(ext4_fs_get_inode_ref_read(fs,parent,&ref)==EOK);
+    CHECK(ext4_inode_has_flag(ref.inode,EXT4_INODE_FLAG_INDEX));
+    CHECK(ext4_fs_put_inode_ref(&ref)==EOK);
+    unsigned retired=0;
+    const char *saved=selected[2].name;
+    selected[2].name="absent";
+    CHECK(ext4_unlink_batch("/",parent,selected,4,batch_retired,&retired)==ENOENT && !retired);
+    selected[2].name=saved;
+    CHECK(ext4_unlink_batch("/",parent,selected,4,batch_retired,&retired)==EOK && retired==1);
+    CHECK(ext4_journal_group_drain("/")==EOK);
+    for (unsigned i=0;i<24;i++) {
+        ext4_file f;
+        int status=ext4_fopen(&f,paths[i],"r");
+        CHECK(status==(i%6 ? EOK : ENOENT));
+        if (!status) CHECK(ext4_fclose(&f)==EOK);
+    }
+    puts("PASS indexed unlink: missing third name, retry, surviving entries");
+}
+
 static void check_recursive_removal(bool removed)
 {
     ext4_file file;
@@ -2608,7 +2647,10 @@ static void group_unlink_batch(struct ext4_fs *fs, unsigned cut)
     CHECK(ext4_mount_setup_locks("/",&locks)==EOK);
     struct ext4_journal_runtime runtime={.now_ns=group_clock};
     CHECK(ext4_journal_group_enable("/", &runtime, 4*1024*1024)==EOK);
-    if (cut==2) check_unlink_leaf(fs);
+    if (cut==2) {
+        check_unlink_leaf(fs);
+        check_unlink_index(fs);
+    }
     struct jbd_journal *journal=fs->jbd_journal;
     const uint32_t root=EXT4_INODE_ROOT_INDEX;
     struct ext4_unlink_entry entries[UNLINK_FILES];

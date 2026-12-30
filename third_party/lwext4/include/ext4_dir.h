@@ -269,10 +269,13 @@ int ext4_dir_insert_checked_leaf(struct ext4_inode_ref *parent, ext4_fsblk_t blo
  * @return Error code
  */
 /* A modifying caller needs the transaction's writable leaf. Pure lookups
- * retain the accepted/read view, including any already-private transaction view. */
+ * retain the accepted/read view, including any already-private transaction view.
+ * For a read batch under one parent lock, index_root may point to a zeroed
+ * block. The caller releases it before the first edit, including on error. */
 int ext4_dir_find_entry_from(struct ext4_dir_search_result *result,
 			struct ext4_inode_ref *parent, const char *name,
-			uint32_t name_len, bool write, uint32_t *lookup_block);
+			uint32_t name_len, bool write, uint32_t *lookup_block,
+			struct ext4_block *index_root);
 
 int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 			struct ext4_inode_ref *parent, const char *name,
