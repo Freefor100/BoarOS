@@ -1020,31 +1020,23 @@ Finish:;
 }
 #endif
 
-static inline bool directory_name_equal(const uint8_t *stored, const char *name,
-		uint32_t bytes, bool word_prefix, uint32_t first)
-{
-	if (word_prefix) {
-		if (*(const directory_word *)(const void *)stored != first) return false;
-		stored += sizeof(first);
-		name += sizeof(first);
-		bytes -= sizeof(first);
-	}
-	if (!bytes) return true;
-	--bytes;
-	return stored[bytes] == (uint8_t)name[bytes] &&
-	       (!bytes || !memcmp(stored, name, bytes));
-}
-
 static inline __attribute__((always_inline)) int find_directory_record(uint8_t *data,
 		size_t remaining, uint32_t name_mask, size_t name_len, const char *name,
 		struct ext4_dir_search_result *result, bool aligned, bool checked,
 		struct ext4_block_payload *learn, uint32_t layout, uint32_t observed,
-		bool word_prefix)
+		bool word_name)
 {
-	uint32_t name_word = 0;
-	if (word_prefix)
-		name_word = to_le32((uint32_t)(uint8_t)name[0] | (uint32_t)(uint8_t)name[1] << 8 |
-			(uint32_t)(uint8_t)name[2] << 16 | (uint32_t)(uint8_t)name[3] << 24);
+	size_t prefix = 0;
+	uint32_t name_word = 0, mask = 0;
+	if (word_name) {
+		/* Verified records include the padding of their final aligned
+		 * word. Read only the actual name bytes from the caller. */
+		prefix = (name_len - 1) & ~(size_t)3;
+		for (unsigned i = 0; i < name_len - prefix; ++i)
+			name_word |= (uint32_t)(uint8_t)name[prefix + i] << (8U * i);
+		name_word = to_le32(name_word);
+		mask = to_le32(UINT32_MAX >> (8U * (4U - (name_len - prefix))));
+	}
 	struct ext4_dir_en *previous = NULL;
 	bool found = false;
 	const uint8_t *begin = data;
@@ -1064,10 +1056,13 @@ static inline __attribute__((always_inline)) int find_directory_record(uint8_t *
 				header >> 24 == EXT4_DIRENTRY_DIR_CSUM;
 			if (!tail && length - split >= 8) first_possible = data - begin;
 		}
-		/* Directory names can share either a suffix or a long prefix.
-		 * Compare the aligned first word and the final byte only once. */
+		/* Reject differing suffixes before scanning a common prefix. */
 		if (!found && bytes == name_len && used &&
-		    directory_name_equal(data+8, name, bytes, word_prefix, name_word)) {
+		    (word_name ?
+		        ((*(const directory_word *)(const void *)(data+8+prefix) & mask) == name_word &&
+		         (!prefix || !memcmp(name, de->name, prefix))) :
+		        (!bytes || (data[8U+bytes-1] == (uint8_t)name[bytes-1] &&
+		                    !memcmp(name, de->name, bytes-1))))) {
 			result->dentry = de;
 			result->previous = previous;
 			if (!learn) return EOK;
@@ -1100,8 +1095,7 @@ int ext4_dir_find_in_block(struct ext4_block *block, struct ext4_sblock *sb,
 		uint32_t observed=__atomic_load_n(&block->payload->directory_layout,__ATOMIC_ACQUIRE);
 		bool matched = (observed & DIRECTORY_LAYOUT_MASK) == layout;
 		if (matched && (observed & DIRECTORY_LAYOUT_CHECKED)) {
-			/* The layout proof covers this aligned four-byte name field. */
-			if (name_len>=sizeof(directory_word))
+			if (name_len && name_len<=name_mask)
 				return find_directory_record(block->data,size,name_mask,name_len,name,result,true,true,NULL,0,0,true);
 			return find_directory_record(block->data,size,name_mask,name_len,name,result,true,true,NULL,0,0,false);
 		}

@@ -225,6 +225,27 @@ static void directory_record_search(struct ext4_sblock *super)
     ext4_dir_en_set_entry_len(later,0);
     CHECK(ext4_dir_find_in_block(&block,super,3,"bad",&result)==EUCLEAN);
     CHECK(payload.directory_layout==UINT32_MAX);
+    /* A verified name can end at any byte of its last word. Padding is
+     * unrelated to the name; a matching suffix still needs a prefix check. */
+    char query[255];
+    for (unsigned n=1;n<=sizeof(query);n++) {
+        memset(storage,0xa5,size);
+        memset(query,'x',n);
+        ext4_dir_en_set_inode(first,13);
+        ext4_dir_en_set_entry_len(first,size);
+        first->name_len=n;
+        first->in.inode_type=EXT4_DE_REG_FILE;
+        memcpy(storage+8,query,n);
+        ext4_block_payload_init(&payload,storage,NULL);
+        CHECK(ext4_dir_find_in_block(&block,super,n,query,&result)==EOK);
+        CHECK(payload.directory_layout && result.dentry==first);
+        CHECK(ext4_dir_find_in_block(&block,super,n,query,&result)==EOK);
+        query[n-1]='y';
+        CHECK(ext4_dir_find_in_block(&block,super,n,query,&result)==ENOENT);
+        query[n-1]='x';
+        query[0]='y';
+        CHECK(ext4_dir_find_in_block(&block,super,n,query,&result)==ENOENT);
+    }
     puts("PASS directory search: aligned and unaligned records preserve legacy lengths, removed entries and corrupt bounds");
 }
 
