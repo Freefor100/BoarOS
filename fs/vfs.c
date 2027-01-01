@@ -3627,12 +3627,12 @@ static struct kernel_vfs_path *cached_mount_edge_locked(struct kernel_vfs_mount 
 /* Bound both the ancestor validation and the total walk under the state lock. */
 enum { CACHED_DIRECTORY_DEPTH = 8 };
 
-/* The first component was already parsed. Later component starts only
- * advance, so the saved second end applies exactly while it is ahead. */
+/* After a prefix hit the walk often resumes directly at the last name.
+ * A zero leaf offset means the caller has not parsed that boundary. */
 static inline size_t cached_component_end(const char *path,size_t length,size_t begin,
-    size_t second_end)
+    size_t leaf_begin)
 {
-    if (begin < second_end) return second_end;
+    if (leaf_begin && begin == leaf_begin) return length;
     while (begin < length && path[begin] != '/') begin++;
     return begin;
 }
@@ -3647,7 +3647,7 @@ static struct kernel_vfs_dentry *walk_cached_directories_locked(
     struct kernel_vfs_mount *mount,struct kernel_vfs_instance *instance,
     struct kernel_vfs_dentry *start_dentry,struct kernel_vfs_dentry *root_dentry,
     const struct kernel_credentials *cred,bool parallel,bool allow_mkdir_prefix,
-    const char *path,size_t length,size_t second_end,size_t *begin_io,size_t *end_io,size_t *cursor_io,
+    const char *path,size_t length,size_t leaf_begin,size_t *begin_io,size_t *end_io,size_t *cursor_io,
     struct kernel_vfs_path **edge_out,bool *mount_edge_out,
     bool *parent_checked_out,uint32_t *parent_seq_out, bool *missing)
 {
@@ -3717,7 +3717,7 @@ static struct kernel_vfs_dentry *walk_cached_directories_locked(
             }
             if (ok) {
                 begin+=recent_stat_prefix.length;
-                cursor=cached_component_end(path,length,begin,second_end);
+                cursor=cached_component_end(path,length,begin,leaf_begin);
                 end=cursor;
                 while (cursor<length && path[cursor]=='/') cursor++;
                 if (cursor==length) {
@@ -3773,7 +3773,7 @@ static struct kernel_vfs_dentry *walk_cached_directories_locked(
         if (!child->recently_used) child->recently_used = 1;
         parent=child;
         begin=cursor;
-        cursor=cached_component_end(path,length,begin,second_end);
+        cursor=cached_component_end(path,length,begin,leaf_begin);
         end=cursor;
         while (cursor<length && path[cursor]=='/') cursor++;
     }
@@ -3948,7 +3948,7 @@ static inline bool cached_parent_changed(const struct cached_open_parent *parent
  * lookups run under the same name protection. Neither the borrowed string
  * nor the temporary relative anchor may escape to backend lookup. */
 static __attribute__((noinline)) int cached_stat_link_locked(struct kernel_vfs_path *root,
-    const struct kernel_credentials *cred, struct cached_open_parent *parent,
+    const struct kernel_credentials *cred, const char *path, struct cached_open_parent *parent,
     struct kernel_vfs_dentry **child)
 {
     struct kernel_vfs_path *anchor = parent->anchor;
@@ -3961,6 +3961,18 @@ static __attribute__((noinline)) int cached_stat_link_locked(struct kernel_vfs_p
     size_t length = 0;
     const char *target = instance->ops->cached_link((*child)->file.private_data, &length);
     if (!target || !length || length > 256U) return 0;
+    /* A sibling lookup can keep the original search permission and mount.
+     * An absolute target must repeat the entire prefix, including the last
+     * slash. The caller revalidates the same parent after sampling the inode. */
+    size_t prefix = target[0] == '/' ? parent->leaf : 0;
+    if ((!prefix || (length > prefix && !memcmp(target,path,prefix))) &&
+        length - prefix <= 255 && cached_component_end(target,length,prefix,0) == length) {
+        const char *name = target + prefix;
+        size_t count = length - prefix;
+        if (name[0] == '.' && (count == 1 || (count == 2 && name[1] == '.'))) return 0;
+        *child = find_child_name(parent->directory,name,count);
+        return *child != NULL;
+    }
     size_t begin = 0;
     while (begin < length && target[begin] == '/') begin++;
     if (begin == length) return 0;
@@ -3996,9 +4008,10 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, struct kernel_vfs_
     size_t end = cursor;
     while (cursor < length && path[cursor] == '/') cursor++;
 
-    /* The imported bytes are immutable. Keep the next boundary even if the
-     * directory hint misses or the walk continues through a mount edge. */
-    size_t second_end = cursor < length ? cached_component_end(path,length,cursor,0) : 0;
+    /* Locate the leaf in the immutable input before taking the state lock.
+     * This also covers a deep cached prefix and a final mount crossing. */
+    size_t leaf_begin = cursor < length ? length : 0;
+    while (leaf_begin > cursor && path[leaf_begin - 1] != '/') leaf_begin--;
 
     const struct kernel_credentials *cred = kernel_credentials_current();
     struct kernel_vfs_dentry *miss_parent = NULL, *pinned_child = NULL;
@@ -4016,10 +4029,10 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, struct kernel_vfs_
         struct cached_open_parent result;
         struct kernel_vfs_dentry *child = NULL;
         int hit = cached_leaf_locked(start,root,cred,path,length,begin,end,cursor,0,
-                                     second_end,&result,&child);
+                                     leaf_begin,&result,&child);
         if (hit <= 0) return hit;
         if (child && follow_final && (child->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFLNK) {
-            hit = cached_stat_link_locked(root, cred, &result, &child);
+            hit = cached_stat_link_locked(root, cred, path, &result, &child);
             if (hit <= 0) return hit;
         }
         struct kernel_vfs_mount *mount = result.anchor->file.mount;
@@ -4159,7 +4172,7 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, struct kernel_vfs_
 static inline __attribute__((always_inline)) bool cached_open_parent_locked(struct kernel_vfs_path *start,
     const struct kernel_vfs_path *root, const struct kernel_credentials *cred,
     const char *path, size_t length, size_t begin, size_t end, size_t cursor,
-    bool mutation, size_t second_end, struct cached_open_parent *out, bool *missing)
+    bool mutation, size_t leaf_begin, struct cached_open_parent *out, bool *missing)
 {
     struct kernel_vfs_mount *mount;
     struct kernel_vfs_instance *instance;
@@ -4197,7 +4210,7 @@ static inline __attribute__((always_inline)) bool cached_open_parent_locked(stru
         /* A single directory edge can use the existing positive hint.
          * State protects its binding through rename, exchange and reclaim.
          * Search the anchor here and check the parent in cached_leaf_locked. */
-        if (second_end && second_end == length && !crossed &&
+        if (leaf_begin == cursor && !crossed &&
             (start->dentry->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFDIR) {
             struct kernel_vfs_dentry *hint =
                 __atomic_load_n(&start->dentry->lookup_hint,__ATOMIC_RELAXED);
@@ -4220,7 +4233,7 @@ static inline __attribute__((always_inline)) bool cached_open_parent_locked(stru
         struct kernel_vfs_path *edge = NULL;
         parent = walk_cached_directories_locked(
             mount, instance, start->dentry, root->dentry, cred, parallel, false,
-            path, length, second_end, &begin, &end, &cursor, crossed ? NULL : &edge, NULL,
+            path, length, leaf_begin, &begin, &end, &cursor, crossed ? NULL : &edge, NULL,
             mutation ? NULL : &parent_checked, &dir_seq, missing);
         if (missing && *missing) return false;
         if (!edge) break;
@@ -4228,7 +4241,7 @@ static inline __attribute__((always_inline)) bool cached_open_parent_locked(stru
                           namespace_is_parallel(instance))) return false;
         start = edge;
         begin = cursor;
-        cursor = cached_component_end(path,length,begin,second_end);
+        cursor = cached_component_end(path,length,begin,leaf_begin);
         end = cursor;
         while (cursor < length && path[cursor] == '/') cursor++;
     }
@@ -4277,11 +4290,11 @@ static struct kernel_vfs_path *cached_mutation_parent(struct vfs_path_walk *walk
  * A positive name still needs the final directory sequence check. */
 static inline int cached_leaf_locked(struct kernel_vfs_path *start,struct kernel_vfs_path *root,
     const struct kernel_credentials *cred,const char *path,size_t length,size_t begin,
-    size_t end,size_t cursor,unsigned resolve,size_t second_end,struct cached_open_parent *result,
+    size_t end,size_t cursor,unsigned resolve,size_t leaf_begin,struct cached_open_parent *result,
     struct kernel_vfs_dentry **child)
 {
     bool missing=false;
-    if (!cached_open_parent_locked(start,root,cred,path,length,begin,end,cursor,false,second_end,result,
+    if (!cached_open_parent_locked(start,root,cred,path,length,begin,end,cursor,false,leaf_begin,result,
                                    resolve ? NULL : &missing))
         return missing ? -KERNEL_ENOENT : 0;
     struct kernel_vfs_mount *mount=result->anchor->file.mount;

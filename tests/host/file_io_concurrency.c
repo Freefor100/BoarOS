@@ -2049,6 +2049,9 @@ static void cached_stat_mount_case(struct kernel_heap *heap,struct kernel_fs_con
     assert(!kernel_vfs_stat_at(view,paths.root,"absolute",1,&st) && st.ino==ino);
     assert(kernel_vfs_statx_fast(fs,view,"absolute",8,1,&st,&extra)==1 &&
            st.ino==ino && extra.mount_id==mounted->id);
+    const char *link="/stat-view/absolute";
+    assert(kernel_vfs_statx_fast(fs,NULL,link,strlen(link),1,&st,&extra)==1 &&
+           st.ino==ino && extra.mount_id==mounted->id);
     assert(kernel_vfs_statx_fast(fs,view,"relative",8,1,&st,NULL)==1 && st.ino==ino);
     assert(kernel_vfs_statx_fast(fs,view,"relative",8,0,&st,NULL)==1 &&
            (st.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFLNK);
@@ -2070,6 +2073,7 @@ static void cached_stat_mount_case(struct kernel_heap *heap,struct kernel_fs_con
     assert(!kernel_vfs_path_xattr(view,KERNEL_XATTR_SET,KERNEL_ACL_ACCESS,&acl,sizeof(acl),0));
     saved=kernel_credentials_override(&other);
     assert(!kernel_vfs_statx_fast(fs,NULL,name,strlen(name),1,&st,NULL));
+    assert(!kernel_vfs_statx_fast(fs,NULL,link,strlen(link),1,&st,NULL));
     assert(kernel_vfs_stat_at(paths.root,paths.root,name,1,&st)==-KERNEL_EACCES);
     assert(kernel_credentials_override(saved)==&other);
     /* Linux acl_permission_check consults the ACL only with nonzero group
@@ -2082,6 +2086,7 @@ static void cached_stat_mount_case(struct kernel_heap *heap,struct kernel_fs_con
     assert(kernel_credentials_override(saved)==&other);
     assert(!kernel_vfs_path_xattr(view,KERNEL_XATTR_REMOVE,KERNEL_ACL_ACCESS,NULL,0,0));
     assert(!kernel_vfs_unlink(mounted,"/entry"));
+    assert(kernel_vfs_statx_fast(fs,NULL,link,strlen(link),1,&st,NULL)!=1);
     assert(kernel_vfs_stat_at(paths.root,paths.root,name,1,&st)==-KERNEL_ENOENT);
     assert(kernel_vfs_statx_fast(fs,NULL,name,strlen(name),1,&st,NULL)==-KERNEL_ENOENT);
     assert(!kernel_vfs_create_at(view,paths.root,"entry",0644,&file,0));
@@ -2101,6 +2106,8 @@ static void cached_stat_mount_case(struct kernel_heap *heap,struct kernel_fs_con
            st.ino==kernel_vfs_file_inode(&sibling));
     assert(!kernel_vfs_rename_at(view,view,paths.root,"entry",other_name,2U));
     assert(kernel_vfs_statx_fast(fs,view,"entry",5,1,&st,NULL)==1 &&
+           st.ino==kernel_vfs_file_inode(&sibling));
+    assert(kernel_vfs_statx_fast(fs,NULL,link,strlen(link),1,&st,NULL)==1 &&
            st.ino==kernel_vfs_file_inode(&sibling));
     assert(kernel_vfs_statx_fast(fs,view,other_name,strlen(other_name),1,&st,NULL)==1 &&
            st.ino==old_ino);
