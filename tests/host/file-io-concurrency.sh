@@ -23,6 +23,7 @@ if [ "${FILE_IO_HOST_TCP:-1}" = 1 ]; then
     FILE_IO_HOST_FLAGS="${FILE_IO_HOST_FLAGS:-} -DTCP_IO_CASES -include sys/types.h -include limits.h"
     FILE_IO_HOST_LDFLAGS="${FILE_IO_HOST_LDFLAGS:-} -Wl,--wrap=kernel_wait_prepare_poll,--wrap=kernel_wait_park,--wrap=kernel_wait_park_and_finish,--wrap=kernel_wait_finish,--wrap=kernel_mm_pin_user_page,--wrap=kernel_mm_resolve_user_pin,--wrap=kernel_socket_read_user,--wrap=kernel_socket_finish_read,--wrap=kernel_socket_stream_commitv"
     FILE_IO_HOST_LDFLAGS="$FILE_IO_HOST_LDFLAGS -Wl,--wrap=kernel_socket_receive_timeout,--wrap=kernel_socket_send_timeout,--wrap=kernel_socket_reserve_read,--wrap=kernel_socket_stream_reserve,--wrap=kernel_socket_write_unix,--wrap=kernel_time_monotonic_ns"
+    FILE_IO_HOST_LDFLAGS="$FILE_IO_HOST_LDFLAGS -Wl,--wrap=kernel_socket_stream_begin_reserve"
 fi
 set --
 for symbol in $(sed -n 's/^EXCLUDED(\([^)]*\)).*/\1/p' tests/host/file_io_excluded.c); do

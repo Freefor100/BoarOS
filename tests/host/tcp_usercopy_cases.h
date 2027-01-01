@@ -111,6 +111,16 @@ int __wrap_kernel_socket_reserve_read(struct kernel_socket *socket,struct kernel
     }
     return __real_kernel_socket_reserve_read(socket,task,request,owner,capacity,nonblock,message);
 }
+/* The first attempt takes ownership and reserves space in one call.
+ * A nonblocking send on a full socket never reaches the retry hook. */
+int __real_kernel_socket_stream_begin_reserve(struct kernel_socket_write_request *,
+    struct kernel_open_file_description **,struct kernel_socket *,uint32_t,uint32_t);
+int __wrap_kernel_socket_stream_begin_reserve(struct kernel_socket_write_request *request,
+    struct kernel_open_file_description **owner,struct kernel_socket *socket,uint32_t size,uint32_t flags)
+{
+    tcp_nonblock_attempt();
+    return __real_kernel_socket_stream_begin_reserve(request,owner,socket,size,flags);
+}
 int __real_kernel_socket_stream_reserve(struct kernel_socket_write_request *,uint32_t,uint32_t);
 int __wrap_kernel_socket_stream_reserve(struct kernel_socket_write_request *request,uint32_t size,uint32_t flags)
 {
@@ -584,7 +594,11 @@ static void tcp_nonblock_io(struct kernel_files *handle,int writing,int vector,i
         fprintf(stderr,"FAIL nonblock %s vector=%d MSG_DONTWAIT=%d F_SETFL=%d: result=%lld receive_timeout=%u send_timeout=%u\n",
             writing?"write":"read",vector,message,change,(long long)result,tcp_timeout_receives,tcp_timeout_sends);
     assert(result==-KERNEL_EAGAIN && !tcp_timeout_receives && !tcp_timeout_sends);
-    if(change) {assert(!pthread_join(changer,0));assert(tcp_nonblock_attempted && tcp_nonblock_changed && !tcp_nonblock_change);}
+    if(change) {
+        assert(__atomic_load_n(&tcp_nonblock_attempted,__ATOMIC_ACQUIRE));
+        assert(!pthread_join(changer,0));
+        assert(tcp_nonblock_changed && !tcp_nonblock_change);
+    }
     assert(kernel_wait_record_phase(&kernel_task_current()->wait)==KERNEL_WAIT_FINISHED && !kernel_io_context_current()->user_pins);
 }
 static void tcp_nonblock_timeout_case(struct kernel_heap *heap,int unix_socket)
