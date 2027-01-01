@@ -182,6 +182,19 @@ static void unix_cred_release(struct unix_credentials *cred)
 }
 
 struct kernel_socket {
+    /* Keep the state sampled on each read-ready check together. */
+    struct socket_packet *packets_head;
+    struct kernel_socket_read_request *read_request;
+    unsigned pending_live;
+    int pending_error;
+    uint8_t type;
+    uint8_t domain;
+    uint8_t listening;
+    uint8_t connected;
+    uint8_t read_closed;
+    uint8_t write_closed;
+    uint8_t peer_closed;
+    uint8_t connecting;
     struct kernel_heap *heap;
     struct kernel_raw_lock endpoint_lock;
     struct kernel_net_namespace *net_namespace;
@@ -190,7 +203,6 @@ struct kernel_socket {
     unsigned filter_locked;
     struct kernel_wait_queue wait;
     struct kernel_wait_queue async_events;
-    struct socket_packet *packets_head;
     struct socket_packet *packets_tail;
     struct socket_packet *retired_head, *retired_tail;
     struct socket_packet *udp_spares;
@@ -201,13 +213,12 @@ struct kernel_socket {
     uint64_t disconnects;
     struct socket_pending *pending_head;
     struct socket_pending *pending_tail;
-    struct kernel_socket_read_request *read_request;
     struct kernel_socket_write_request *writes_head, *writes_tail;
     struct kernel_socket *write_retry_next;
     struct kernel_socket *inet_next, **inet_previous;
     struct socket_link work_links[4];
     struct kernel_socket *listener;
-    unsigned work_flags, pending_live;
+    unsigned work_flags;
     uint8_t pending_ready, destroying;
     struct udp_pcb *udp;
     struct socket_udp_pending *udp_pending;
@@ -226,7 +237,6 @@ struct kernel_socket {
     uint32_t unix_packets;
     uint64_t unix_memory;
     struct socket_packet *unix_stream_spares[2];
-    int pending_error;
     uint8_t reuseaddr, reuseport;
     uint8_t keepalive, udp_icmp_error; /* Positive errno, independent of generic endpoint errors. */
     uint32_t keep_idle, keep_intvl, keep_cnt;
@@ -248,16 +258,8 @@ struct kernel_socket {
     uint8_t udp_spare_count, udp_inline_spare_count, udp_retire_pending;
     uint8_t udp_recv_fixed;
     int error;
-    uint8_t type;
-    uint8_t domain;
     uint8_t family;
     uint8_t v6only;
-    uint8_t listening;
-    uint8_t connecting;
-    uint8_t connected;
-    uint8_t peer_closed;
-    uint8_t read_closed;
-    uint8_t write_closed;
     struct kernel_socket_address saved_local;
     struct kernel_socket_address saved_peer;
     ip_addr_t udp_bind_ip;
@@ -10608,8 +10610,40 @@ uint64_t kernel_socket_receive_timeout(struct kernel_socket *socket)
     return __atomic_load_n(&socket->receive_timeout_ns,__ATOMIC_RELAXED);
 }
 
+/* All UNIX endpoints share socket_state_lock. Read-only queries use only
+ * local state. Only a datagram write query may arm a peer-space wakeup. */
+static inline __attribute__((always_inline)) uint32_t unix_poll_locked(
+    struct kernel_socket *socket, uint32_t mask)
+{
+    const uint32_t writes = KERNEL_POLLOUT | KERNEL_POLLWRNORM;
+    const uint32_t stream_writes = writes | KERNEL_POLLWRBAND;
+    bool oriented = socket_connection_oriented(socket);
+    uint32_t events = socket->pending_error ? KERNEL_POLLERR : 0;
+    COST_ADD(NETWORK_POLL_CALLS, 1);
+    if ((socket->packets_head || socket->read_closed || (oriented && socket->pending_live)) &&
+        !socket->read_request)
+        events |= KERNEL_POLLIN | KERNEL_POLLRDNORM;
+    if (socket->read_closed) events |= KERNEL_POLLRDHUP;
+    if ((socket->read_closed && socket->write_closed) ||
+        (oriented && !socket->connected && !socket->listening))
+        events |= KERNEL_POLLHUP;
+    if (mask & stream_writes) {
+        if (oriented) {
+            if (!socket->listening && unix_writable(socket)) events |= stream_writes;
+        } else if (mask & writes) {
+            struct kernel_socket *peer = socket->peer;
+            if (!peer || peer->read_closed) events |= writes;
+            else if (unix_queue_full(socket, peer)) socket->unix_space_wait = 1;
+            else if (unix_writable(socket)) events |= writes;
+        }
+    }
+    return events & mask;
+}
+
 static uint32_t socket_poll_locked(struct kernel_socket *socket, uint32_t mask)
 {
+    if (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX)
+        return unix_poll_locked(socket, mask);
     const uint32_t read_events = KERNEL_POLLIN | KERNEL_POLLRDNORM;
     const uint32_t write_events = KERNEL_POLLOUT | KERNEL_POLLWRNORM;
     uint32_t events = 0;
@@ -10618,37 +10652,6 @@ static uint32_t socket_poll_locked(struct kernel_socket *socket, uint32_t mask)
     unsigned *polling=socket_poll_depth();
     (*polling)++;
 #endif
-    if (socket->domain == KERNEL_SOCKET_DOMAIN_UNIX) {
-        if(socket->pending_error)events|=KERNEL_POLLERR;
-        if(socket_connection_oriented(socket)) {
-            if((socket->packets_head || socket->read_closed || socket->pending_live) && !socket->read_request)
-                events|=KERNEL_POLLIN|KERNEL_POLLRDNORM;
-            if(socket->read_closed)events|=KERNEL_POLLRDHUP;
-            if((socket->read_closed && socket->write_closed) || (!socket->connected && !socket->listening))
-                events|=KERNEL_POLLHUP;
-            const uint32_t stream_write = write_events | KERNEL_POLLWRBAND;
-            if ((mask & stream_write) && !socket->listening && unix_writable(socket))
-                events |= stream_write;
-        } else {
-            if ((socket->packets_head != 0 || socket->read_closed) && socket->read_request == 0)
-                events |= KERNEL_POLLIN | KERNEL_POLLRDNORM;
-            if (socket->read_closed) events |= KERNEL_POLLRDHUP;
-            if (socket->read_closed && socket->write_closed) events |= KERNEL_POLLHUP;
-            if (mask & write_events) {
-                if (socket->peer && !socket->peer->read_closed) {
-                    if (unix_queue_full(socket,socket->peer)) socket->unix_space_wait=1;
-                    else if (unix_writable(socket)) events |= write_events;
-                } else {
-                    events |= write_events;
-                }
-            }
-        }
-#if BOAROS_COST_DIAGNOSTICS
-        (*polling)--;
-#endif
-        return events & mask;
-    }
-
     if (kernel_socket_preserves_messages(socket)) {
         if ((socket->packets_head != 0 || socket->read_closed) && socket->read_request == 0)
             events |= KERNEL_POLLIN | KERNEL_POLLRDNORM;
@@ -10690,9 +10693,7 @@ uint32_t kernel_socket_unix_poll_snapshot(struct kernel_socket *socket, uint32_t
     (void)state;
     if (BOAROS_LOCK_DEBUG && arch_interrupt_is_enabled()) __builtin_trap();
 #endif
-    /* UNIX readiness only inspects endpoint and peer fields, and may set
-     * unix_space_wait. No notification, callback or allocation is needed. */
-    return socket_poll_locked(socket, mask);
+    return unix_poll_locked(socket, mask);
 }
 
 uint32_t kernel_socket_poll_mask(struct kernel_socket *socket, uint32_t mask,
@@ -10721,9 +10722,16 @@ void kernel_socket_poll_batch(struct kernel_socket_poll_entry *batch, unsigned c
 #else
         KERNEL_IRQ_LOCK_SCOPE(state, lock);
 #endif
-        do {
-            batch[i].ready = socket_poll_locked(batch[i].socket, batch[i].mask);
-        } while (++i < end);
+        /* Lock selection already established the entire run's domain. */
+        if (lock == &socket_state_lock) {
+            do {
+                batch[i].ready = unix_poll_locked(batch[i].socket, batch[i].mask);
+            } while (++i < end);
+        } else {
+            do {
+                batch[i].ready = socket_poll_locked(batch[i].socket, batch[i].mask);
+            } while (++i < end);
+        }
     }
 }
 

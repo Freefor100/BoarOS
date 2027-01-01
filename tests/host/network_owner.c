@@ -5255,6 +5255,23 @@ static void tcp_readiness_direction(void)
               batch[i].ready);
     CHECK(state_acquires == before_batch + 1);
     kernel_raw_lock_release(&state);
+
+    /* Cross the batch limit with alternating directions on two UNIX
+     * endpoints. Only b has data. */
+    CHECK(write_buffer(a,"x",1,0) == 1);
+    struct kernel_socket_poll_entry local[KERNEL_SOCKET_POLL_BATCH + 1];
+    for (unsigned i = 0; i < sizeof(local)/sizeof(local[0]); i++)
+        local[i] = (struct kernel_socket_poll_entry){
+            i & 1 ? a : b,
+            KERNEL_POLLIN | KERNEL_POLLHUP | KERNEL_POLLERR |
+            (i & 2 ? KERNEL_POLLOUT : 0), UINT32_MAX
+        };
+    before_batch = state_acquires;
+    kernel_socket_poll_batch(local, sizeof(local)/sizeof(local[0]));
+    CHECK(state_acquires == before_batch + 2);
+    for (unsigned i = 0; i < sizeof(local)/sizeof(local[0]); i++)
+        CHECK(local[i].ready == ((i & 1 ? 0 : KERNEL_POLLIN) |
+                                 (i & 2 ? KERNEL_POLLOUT : 0)));
     kernel_socket_destroy(a);
     kernel_socket_destroy(b);
 
@@ -6392,6 +6409,15 @@ static void unix_named_datagram(void)
     for(unsigned i=0;i<11;i++)CHECK(write_buffer(sender,"q",1,KERNEL_SOCKET_MSG_DONTWAIT)==1);
     CHECK(!sender->unix_space_wait && !kernel_socket_poll_mask(sender,KERNEL_POLLIN,NULL) &&
         !sender->unix_space_wait);
+    struct kernel_socket_poll_entry space[] = {
+        {sender, KERNEL_POLLIN | KERNEL_POLLWRBAND, UINT32_MAX},
+        {b, KERNEL_POLLIN, 0}
+    };
+    kernel_socket_poll_batch(space, 2);
+    CHECK(!space[0].ready && space[1].ready == KERNEL_POLLIN && !sender->unix_space_wait);
+    space[0].mask = KERNEL_POLLOUT;
+    kernel_socket_poll_batch(space, 2);
+    CHECK(!space[0].ready && sender->unix_space_wait);
     CHECK(write_buffer(sender,"q",1,KERNEL_SOCKET_MSG_DONTWAIT)==-KERNEL_EAGAIN);
     CHECK(!(kernel_socket_poll(sender,NULL)&KERNEL_POLLOUT) && sender->unix_space_wait);
     saved=read_named_packet(b,"q");kernel_socket_address_release(&saved);

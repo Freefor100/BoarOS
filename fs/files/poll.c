@@ -541,6 +541,62 @@ finish:
     return KERNEL_FILES_STATUS_OK;
 }
 
+static inline unsigned select_result(const struct kernel_pollfd *pfd, unsigned events,
+    uint64_t *reads, uint64_t *writes, uint64_t *exceptions)
+{
+    unsigned word = (unsigned)pfd->fd / 64;
+    uint64_t bit = UINT64_C(1) << ((unsigned)pfd->fd % 64);
+    unsigned n = 0;
+    if ((pfd->events & KERNEL_POLLIN) &&
+        (events & (KERNEL_POLLIN | KERNEL_POLLRDNORM | KERNEL_POLLHUP | KERNEL_POLLERR | KERNEL_POLLNVAL))) {
+        reads[word] |= bit;
+        n++;
+    }
+    if ((pfd->events & KERNEL_POLLOUT) &&
+        (events & (KERNEL_POLLOUT | KERNEL_POLLWRNORM | KERNEL_POLLERR | KERNEL_POLLNVAL))) {
+        writes[word] |= bit;
+        n++;
+    }
+    if ((pfd->events & KERNEL_POLLPRI) && (events & (KERNEL_POLLPRI | KERNEL_POLLNVAL))) {
+        exceptions[word] |= bit;
+        n++;
+    }
+    return n;
+}
+
+#if BOAROS_MAX_CPUS > 1
+unsigned kernel_files_select_unix_ready(struct kernel_files *files,
+    struct select_snapshot *snapshot, uint64_t *reads, uint64_t *writes, uint64_t *exceptions)
+{
+    unsigned ready = 0;
+    for (unsigned first = 0; first < snapshot->count; first += KERNEL_SOCKET_POLL_BATCH) {
+        struct kernel_socket_poll_entry batch[KERNEL_SOCKET_POLL_BATCH];
+        unsigned count = snapshot->count - first;
+        if (count > KERNEL_SOCKET_POLL_BATCH) count = KERNEL_SOCKET_POLL_BATCH;
+        struct poll_active *items = snapshot->active + first;
+        for (unsigned i = 0; i < count; ++i) {
+            batch[i].socket = items[i].file->socket;
+            batch[i].mask = items[i].pfd.events | KERNEL_POLLERR | KERNEL_POLLHUP;
+        }
+        kernel_socket_poll_batch(batch, count);
+        for (unsigned i = 0; i < count; ++i) {
+            if (snapshot->reads_only) {
+                if (batch[i].ready) {
+                    unsigned fd = items[i].pfd.fd;
+                    reads[fd / 64] |= UINT64_C(1) << (fd % 64);
+                    ready++;
+                }
+            } else {
+                ready += select_result(&items[i].pfd, batch[i].ready, reads, writes, exceptions);
+            }
+        }
+    }
+    poll_release(files, snapshot->active, snapshot->count);
+    snapshot->count = 0;
+    return ready;
+}
+#endif
+
 enum kernel_files_status kernel_files_pselect6(
     struct kernel_files *files,
     struct kernel_mm *mm,
@@ -563,7 +619,7 @@ enum kernel_files_status kernel_files_pselect6(
     uint64_t *out_efds = &stack_fds[5];
     void *heap_bitsets = 0;
     struct poll_active stack_active[KERNEL_SELECT_INLINE];
-    struct select_snapshot snapshot = {.active = stack_active};
+    struct select_snapshot snapshot = {.active = stack_active, .reads_only = !user_writefds && !user_exceptfds};
     uint64_t target_monotonic_ns = 0U;
     int has_timeout = 0;
     int zero_timeout = 0;
@@ -715,8 +771,17 @@ enum kernel_files_status kernel_files_pselect6(
         goto copy_fds;
     }
 
-    /* Even one directly ready bit makes this a nonblocking query. Still
-     * collect all other matching bits before returning the combined sets. */
+    /* The scan already classified and pinned these endpoints. If there
+     * is no reason to sleep, reuse them directly without a second service
+     * selection pass or constructing the waiter's stack frame. */
+#if BOAROS_MAX_CPUS > 1
+    if ((immediate || total_bits) && !snapshot.other_sources) {
+        total_bits += kernel_files_select_unix_ready(files, &snapshot, out_rfds, out_wfds, out_efds);
+        poll_restore_sigmask(task, saved_mask, mask_modified, 0);
+        sigmask_restored = 1;
+        goto copy_fds;
+    }
+#endif
     ret = core_poll_run(files, task, NULL, snapshot.count, target_monotonic_ns,
                         immediate || total_bits, mask_modified, saved_mask, snapshot.active);
     sigmask_restored = 1;
@@ -724,28 +789,7 @@ enum kernel_files_status kernel_files_pselect6(
     if (ret >= 0) {
         for (uint32_t i = 0; i < snapshot.count; i++) {
             const struct kernel_pollfd *pfd = &snapshot.active[i].pfd;
-            int32_t fd = pfd->fd;
-            uint32_t widx = (uint32_t)fd / 64U;
-            uint64_t bit = UINT64_C(1) << ((uint32_t)fd % 64U);
-            int r = (in_rfds[widx] & bit) != 0U;
-            int w = (in_wfds[widx] & bit) != 0U;
-            int e = (in_efds[widx] & bit) != 0U;
-            if (r &&
-                (pfd->revents &
-                 (KERNEL_POLLIN | KERNEL_POLLRDNORM | KERNEL_POLLHUP |
-                  KERNEL_POLLERR | KERNEL_POLLNVAL)) != 0) {
-                out_rfds[widx] |= bit;
-                total_bits++;
-            }
-            if (w &&
-                (pfd->revents & (KERNEL_POLLOUT | KERNEL_POLLWRNORM | KERNEL_POLLERR | KERNEL_POLLNVAL)) != 0) {
-                out_wfds[widx] |= bit;
-                total_bits++;
-            }
-            if (e && (pfd->revents & (KERNEL_POLLPRI | KERNEL_POLLNVAL)) != 0) {
-                out_efds[widx] |= bit;
-                total_bits++;
-            }
+            total_bits += select_result(pfd, pfd->revents, out_rfds, out_wfds, out_efds);
         }
     }
 

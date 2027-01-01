@@ -105,7 +105,15 @@ uint32_t kernel_open_file_poll(struct kernel_open_file_description *f,uint32_t r
       return KERNEL_POLLIN|KERNEL_POLLRDNORM|KERNEL_POLLOUT|KERNEL_POLLWRNORM;
   return readable?(requested&(KERNEL_POLLIN|KERNEL_POLLRDNORM)):0; }
 uint32_t kernel_socket_poll_mask(struct kernel_socket *socket,uint32_t mask,struct kernel_wait_queue **out)
-{ CHECK(socket==(void *)&target);return kernel_open_file_poll(&target,mask,out); }
+{
+    CHECK(socket==(void *)&target);
+    if (target.unix_socket && record.references>1 && unix_events) {
+        CHECK(refs && !table_locked && !out);
+        polls++;
+        return unix_events & mask;
+    }
+    return kernel_open_file_poll(&target,mask,out);
+}
 uint32_t kernel_socket_unix_poll_snapshot(struct kernel_socket *socket, uint32_t mask,
     struct kernel_raw_guard *state)
 {
@@ -589,6 +597,52 @@ static void unix_select(void)
     puts("UNIX sockets: bounded borrowed snapshots, masks, waits and shared close passed");
 }
 
+static void shared_unix_sets(void)
+{
+    struct kernel_mm mm = {0};
+    struct kernel_task task = {.files=live_files,.signal_blocked=2};
+    uint64_t mask=4;
+    struct kernel_sigset_argpack pack={(uintptr_t)&mask,sizeof(mask)};
+    const uint64_t high=(UINT64_C(1)<<36)-1;
+    /* A regular file makes the request nonblocking. The 99 pinned sockets
+     * cross a bitmap word, the inline array and a partial final batch. */
+    for (unsigned hangup=0;hangup<2;hangup++) {
+        reset();
+        target.kind=KERNEL_OPEN_FILE_KIND_SOCKET;
+        target.unix_socket=1;
+        for (unsigned i=0;i<100;i++) slots[i].description=&target;
+        slots[64].description=&regular;
+        indexed[1].ready=1;
+        unix_events=hangup?KERNEL_POLLHUP:KERNEL_POLLERR;
+        uint64_t r[]={UINT64_MAX,high},w[]={UINT64_MAX,high},e[]={UINT64_MAX,high};
+        int64_t result;
+        CHECK(!kernel_files_pselect6(&task.files,&mm,&task,100,(uintptr_t)r,
+            (uintptr_t)w,(uintptr_t)e,0,(uintptr_t)&pack,&result));
+        CHECK(result==(hangup?101:200) && r[0]==UINT64_MAX && r[1]==high);
+        CHECK(w[0]==(hangup?0:UINT64_MAX) && w[1]==(hangup?1:high) && !e[0] && !e[1]);
+        CHECK(pins==99 && polls==99 && !refs && !allocs && !parks && task.signal_blocked==2);
+    }
+    /* Read-only batches may be consumed before validation ends. A late
+     * bad fd must discard the partial result and put every remaining pin. */
+    for (unsigned bad=0;bad<2;bad++) {
+        reset();
+        target.kind=KERNEL_OPEN_FILE_KIND_SOCKET;
+        target.unix_socket=1;
+        for (unsigned i=0;i<100-bad;i++) slots[i].description=&target;
+        struct kernel_timespec zero={0};
+        uint64_t r[]={UINT64_MAX,high};
+        int64_t result;
+        fail_alloc=1;
+        unix_events=bad?0:KERNEL_POLLHUP;
+        CHECK(!kernel_files_pselect6(&task.files,&mm,&task,100,(uintptr_t)r,0,0,
+            (uintptr_t)&zero,(uintptr_t)&pack,&result));
+        CHECK(result==(bad?-KERNEL_EBADF:100) && r[0]==UINT64_MAX && r[1]==high);
+        CHECK(pins==100-bad && polls==(bad?96:100) && !refs && !allocations &&
+              !parks && task.signal_blocked==2);
+    }
+    reset();
+}
+
 int main(void)
 {
     empty_waits();
@@ -598,6 +652,7 @@ int main(void)
     mixed_select();
     select_pipe_read_end();
     unix_select();
+    shared_unix_sets();
     struct kernel_pollfd p[5];
     reset();p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};readable=1;
     CHECK(run(p,1,0)==1 && p[0].revents==KERNEL_POLLIN);

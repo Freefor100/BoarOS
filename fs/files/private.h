@@ -180,8 +180,14 @@ struct poll_active {
 struct select_snapshot {
     struct poll_active *active;
     unsigned count;
+    bool other_sources;
+    bool reads_only;
 };
 
+#if BOAROS_MAX_CPUS > 1
+unsigned kernel_files_select_unix_ready(struct kernel_files *, struct select_snapshot *,
+    uint64_t *reads, uint64_t *writes, uint64_t *exceptions);
+#endif
 void kernel_files_pin_poll(struct kernel_files *, struct poll_active *, uint32_t count);
 /* Return ready count in the completed prefix, and its length for fallback. */
 int kernel_files_poll_immediate(struct kernel_files *, struct kernel_pollfd *, uint32_t,

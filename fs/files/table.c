@@ -1094,14 +1094,13 @@ static inline unsigned select_count(uint64_t bits)
     return (unsigned)((bits * UINT64_C(0x0101010101010101)) >> 56);
 }
 
-/* Keep the shared-table loop free of the borrowed endpoint guard: the
- * table and UNIX locks have equal rank and must never nest here. */
-static inline __attribute__((always_inline)) int scan_select(
+int kernel_files_scan_select(
     struct kernel_files *files, unsigned nfds, const uint64_t *readfds,
     const uint64_t *writefds, const uint64_t *exceptfds, uint64_t *out_read,
-    uint64_t *out_write, bool immediate, struct select_snapshot *snapshot, bool borrow)
+    uint64_t *out_write, bool immediate, struct select_snapshot *snapshot)
 {
     enum { SELECT_BATCH = 64, PIN_BATCH = 8 };
+    const bool borrow = poll_borrow_unix(files);
     unsigned capacity = KERNEL_SELECT_INLINE;
     int ready = 0;
     const unsigned words = KERNEL_FILES_BITMAP_WORDS(nfds);
@@ -1188,6 +1187,10 @@ static inline __attribute__((always_inline)) int scan_select(
                     if (BOAROS_MAX_CPUS > 1 && borrow) poll_guard_leave(&guard);
                     if (kernel_open_file_acquire(file) != KERNEL_OPEN_FILE_STATUS_OK)
                         __builtin_trap();
+#if BOAROS_MAX_CPUS > 1
+                    if (file->kind != KERNEL_OPEN_FILE_KIND_SOCKET || !file->unix_socket)
+                        snapshot->other_sources = true;
+#endif
                     pins--;
                     pending = (struct kernel_pollfd){
                         .fd = fd,
@@ -1215,6 +1218,16 @@ static inline __attribute__((always_inline)) int scan_select(
             } while (word < words && left && pins && !overflow);
         }
         if (overflow) {
+#if BOAROS_MAX_CPUS > 1
+            /* Only a read-only query can discard this prefix without
+             * arming peer-space notifications before a possible bad fd.
+             * Keep the overflow pin across the unlocked batch as usual. */
+            if (snapshot->reads_only && !snapshot->other_sources && (immediate || ready)) {
+                ready += kernel_files_select_unix_ready(files, snapshot, out_read, NULL, NULL);
+                snapshot->active[snapshot->count++] = (struct poll_active){pending, overflow};
+                continue;
+            }
+#endif
             /* Keep the validated file across allocation, even if a concurrent
              * close or dup2 reuses this fd before we resume the scan. */
             int grown = select_grow(files, snapshot, estimate);
@@ -1229,29 +1242,6 @@ static inline __attribute__((always_inline)) int scan_select(
         }
     }
     return ready;
-}
-
-#if BOAROS_MAX_CPUS > 1
-static __attribute__((noinline)) int scan_shared_select(struct kernel_files *files, unsigned nfds, const uint64_t *readfds,
-    const uint64_t *writefds, const uint64_t *exceptfds, uint64_t *out_read,
-    uint64_t *out_write, bool immediate, struct select_snapshot *snapshot)
-{
-    return scan_select(files, nfds, readfds, writefds, exceptfds,
-                       out_read, out_write, immediate, snapshot, false);
-}
-#endif
-
-int kernel_files_scan_select(struct kernel_files *files, unsigned nfds, const uint64_t *readfds,
-    const uint64_t *writefds, const uint64_t *exceptfds, uint64_t *out_read,
-    uint64_t *out_write, bool immediate, struct select_snapshot *snapshot)
-{
-#if BOAROS_MAX_CPUS > 1
-    if (!poll_borrow_unix(files))
-        return scan_shared_select(files, nfds, readfds, writefds, exceptfds,
-                                  out_read, out_write, immediate, snapshot);
-#endif
-    return scan_select(files, nfds, readfds, writefds, exceptfds,
-                       out_read, out_write, immediate, snapshot, true);
 }
 
 enum kernel_files_status kernel_files_pin_epoll_control(
