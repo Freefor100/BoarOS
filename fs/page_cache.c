@@ -339,7 +339,7 @@ CACHE_INDEX_METHODS(cache_dirty, kernel_page_cache_dirty_tree, dirty_link)
 /* The inode index protects page lookup and membership. Cache metadata owns
  * the instance lists and counters. If both are needed, take metadata first. */
 #if BOAROS_MAX_CPUS > 1
-#define CACHE_INDEX_SCOPE(name,node) KERNEL_RAW_SCOPE(name,&(node)->cache_index_lock)
+#define CACHE_INDEX_SCOPE(name,node) KERNEL_RAW_WRITE_SCOPE(name,&(node)->cache_index_lock)
 #else
 #define CACHE_INDEX_SCOPE(name,node) ((void)(node))
 #endif
@@ -384,7 +384,9 @@ static __attribute__((noinline)) struct kernel_page_cache_entry *index_find(
 static inline __attribute__((always_inline)) struct kernel_page_cache_entry *index_find_scalar(
     struct kernel_vfs_node *node, uint64_t index)
 {
-    struct kernel_page_cache_entry *entry = node->cache_read_hint;
+    /* Concurrent readers may advance the hint, but only an exclusive
+     * index owner can unlink its target or invalidate its storage. */
+    struct kernel_page_cache_entry *entry = __atomic_load_n(&node->cache_read_hint,__ATOMIC_RELAXED);
     if (!entry || entry->page_index != index) {
         /* The index lock protects both neighbours. A gap in either
          * direction still means the requested page is absent. */
@@ -394,7 +396,7 @@ static inline __attribute__((always_inline)) struct kernel_page_cache_entry *ind
                 RB_PREV(kernel_page_cache_tree, &node->cache_pages, entry);
             if (entry && entry->page_index != index) entry = NULL;
         } else entry = index_find(node, index);
-        node->cache_read_hint = entry;
+        __atomic_store_n(&node->cache_read_hint,entry,__ATOMIC_RELAXED);
     }
     return entry;
 }
@@ -4931,7 +4933,9 @@ static inline __attribute__((always_inline)) size_t try_read_resident(const stru
         destination=kernel_mm_borrow_ready_user(mm,address,true,&mapping);
         if (!destination) return 0;
     }
-    CACHE_INDEX_SCOPE(guard,node);
+    /* No fault, pin or index mutation below this point. A writer excludes
+     * these copies before attaching an alias or retiring a cache entry. */
+    KERNEL_RAW_READ_SCOPE(guard,&node->cache_index_lock);
     uint64_t size=kernel_vfs_node_size(node);
     if (node->cache_index_closed || !read_cache_open(node) || position>=size) return 0;
 #if BOAROS_USER_SMP && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
@@ -5491,7 +5495,7 @@ scalar:;
         if (node->cache_index_closed) {
             kernel_raw_lock_release(&index);
             kernel_mutex_lock(&cache->record->metadata,&lookup);
-            kernel_raw_lock_acquire(&node->cache_index_lock,&index);
+            kernel_raw_rwlock_write_acquire(&node->cache_index_lock,&index);
         }
 #else
         CACHE_READ_SCOPE(lookup, cache, request->count <= READ_INDEX_BATCH);

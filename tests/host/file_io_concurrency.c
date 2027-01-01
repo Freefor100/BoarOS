@@ -1969,6 +1969,57 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     puts("PASS serial and per-directory negative lookup, mode transition, permissions and rename");
 }
 
+static void cached_stat_parent_case(struct kernel_fs_context *fs)
+{
+    KERNEL_FS_PATHS(paths,fs);
+    struct kernel_vfs_path *dir=NULL;
+    struct kernel_vfs_file file={0};
+    struct kernel_vfs_stat st;
+    const char *hit="/anchor/leaf",*miss="/anchor/leaf-log";
+    assert(!kernel_vfs_mkdir_at(paths.root,paths.root,"anchor",0755,0));
+    assert(!kernel_vfs_path_resolve(paths.root,paths.root,"anchor",1,&dir));
+    assert(!kernel_vfs_create_at(dir,paths.root,"leaf",0600,&file,0));
+    uint64_t ino=kernel_vfs_file_inode(&file);
+    assert(!kernel_vfs_close(&file));
+    assert(kernel_vfs_stat_at(paths.root,paths.root,miss,1,&st)==-KERNEL_ENOENT);
+    for (unsigned i=0;i<2;i++) {
+        assert(kernel_vfs_statx_fast(fs,NULL,hit,strlen(hit),1,&st,NULL)==1 && st.ino==ino);
+        assert(kernel_vfs_statx_fast(fs,NULL,miss,strlen(miss),1,&st,NULL)==-KERNEL_ENOENT);
+    }
+    /* A second component followed by separators can still be a directory.
+     * Do not reuse its end after a cached prefix has already consumed it. */
+    const char *deep="/anchor//sub///nested";
+    assert(!kernel_vfs_mkdir_at(dir,paths.root,"sub",0755,0));
+    assert(!kernel_vfs_create_at(dir,paths.root,"sub/nested",0600,&file,0));
+    for (unsigned i=0;i<2;i++)
+        assert(kernel_vfs_statx_fast(fs,NULL,deep,strlen(deep),1,&st,NULL)==1 &&
+               st.ino==kernel_vfs_file_inode(&file));
+    assert(!kernel_vfs_close(&file));
+    assert(!kernel_vfs_unlink_at(dir,paths.root,"sub/nested",0));
+    assert(!kernel_vfs_unlink_at(dir,paths.root,"sub",1));
+    /* The directory hint grants no permission and cannot follow a rename
+     * to the old path. A live dirfd continues to refer to the moved directory. */
+    assert(!kernel_vfs_path_set_mode(dir,0700));
+    struct kernel_credentials other={.fsuid=70001,.fsgid=70001};
+    const struct kernel_credentials *saved=kernel_credentials_override(&other);
+    assert(kernel_vfs_stat_at(paths.root,paths.root,hit,1,&st)==-KERNEL_EACCES);
+    assert(!kernel_vfs_statx_fast(fs,NULL,hit,strlen(hit),1,&st,NULL));
+    assert(!kernel_vfs_statx_fast(fs,NULL,miss,strlen(miss),1,&st,NULL));
+    assert(kernel_credentials_override(saved)==&other);
+    assert(!kernel_vfs_create_at(dir,paths.root,"leaf-log",0600,&file,0));
+    assert(kernel_vfs_statx_fast(fs,NULL,miss,strlen(miss),1,&st,NULL)==1 &&
+           st.ino==kernel_vfs_file_inode(&file));
+    assert(!kernel_vfs_close(&file));
+    assert(!kernel_vfs_rename_at(paths.root,paths.root,paths.root,"anchor","moved",0));
+    assert(kernel_vfs_statx_fast(fs,NULL,hit,strlen(hit),1,&st,NULL)!=1);
+    assert(kernel_vfs_statx_fast(fs,NULL,"moved//leaf",11,1,&st,NULL)==1 && st.ino==ino);
+    assert(kernel_vfs_statx_fast(fs,dir,"leaf",4,1,&st,NULL)==1 && st.ino==ino);
+    assert(!kernel_vfs_unlink_at(dir,paths.root,"leaf-log",0));
+    assert(!kernel_vfs_unlink_at(dir,paths.root,"leaf",0));
+    assert(!kernel_vfs_path_release(&dir));
+    assert(!kernel_vfs_unlink_at(paths.root,paths.root,"moved",1));
+}
+
 static void cached_stat_mount_case(struct kernel_heap *heap,struct kernel_fs_context *fs)
 {
     KERNEL_FS_PATHS(paths,fs);
@@ -2175,6 +2226,7 @@ static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mou
     assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,0,0,&result) && result==-KERNEL_ENOENT);
     assert(!kernel_vfs_rmdir(mount,"/prefix-observation/sub"));
     assert(!kernel_vfs_rmdir(mount,"/prefix-observation"));
+    cached_stat_parent_case(&directory);
     cached_stat_mount_case(heap,&directory);
     assert(!kernel_files_release(&local) && !kernel_fs_context_release(&directory));
     assert(!kernel_vfs_unlink(mount,"/pathname-storage"));

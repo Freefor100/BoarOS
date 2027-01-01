@@ -159,7 +159,7 @@ struct kernel_vfs_node {
 #endif
     uint64_t shared_write_bytes; /* Committed MAYWRITE VMA bytes, including read-only mappings. */
 #if BOAROS_MAX_CPUS > 1
-    struct kernel_raw_lock cache_index_lock;
+    struct kernel_raw_rwlock cache_index_lock;
     uint8_t cache_index_closed;
 #if defined(__loongarch__) && BOAROS_USER_SMP
     bool cache_write_waiting;

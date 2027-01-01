@@ -239,19 +239,24 @@ static void cache_raw_observe(struct kernel_raw_lock *lock)
     }
     if (read_counts && lock==cache_group_lock) read_counts->group_locks++;
 }
+static struct { struct kernel_raw_rwlock *index; unsigned entered, resume; } clean_reclaim_pause;
 #ifndef CACHE_MM_CASES
-static struct { struct kernel_raw_lock *index; unsigned entered, resume; } clean_reclaim_pause;
 void __real_kernel_raw_lock_acquire(struct kernel_raw_lock *,struct kernel_raw_guard *);
 void __wrap_kernel_raw_lock_acquire(struct kernel_raw_lock *lock,struct kernel_raw_guard *guard)
 {
     cache_raw_observe(lock);
     __real_kernel_raw_lock_acquire(lock,guard);
+}
+#endif
+void __real_kernel_raw_rwlock_write_acquire(struct kernel_raw_rwlock *,struct kernel_raw_guard *);
+void __wrap_kernel_raw_rwlock_write_acquire(struct kernel_raw_rwlock *lock,struct kernel_raw_guard *guard)
+{
+    __real_kernel_raw_rwlock_write_acquire(lock,guard);
     if (lock==__atomic_load_n(&clean_reclaim_pause.index,__ATOMIC_ACQUIRE)) {
         __atomic_store_n(&clean_reclaim_pause.entered,1,__ATOMIC_RELEASE);
         wait_progress(&clean_reclaim_pause.resume,1);
     }
 }
-#endif
 uint64_t __real_physical_page_available(const struct physical_page_allocator *);
 uint64_t __wrap_physical_page_available(const struct physical_page_allocator *allocator)
 {
@@ -386,7 +391,7 @@ enum kernel_scheduler_status __wrap_kernel_wait_prepare(struct kernel_wait_queue
         __atomic_store_n(&durable_wait.wait_entered,1,__ATOMIC_RELEASE);
     }
     int delaying = delay_load_registration == 1 &&
-        kernel_raw_lock_owned(&kernel_vfs_file_node(current_file)->cache_index_lock);
+        kernel_raw_lock_owned(&kernel_vfs_file_node(current_file)->cache_index_lock.writer);
     if (delaying) {
         delay_load_registration = 2;
         __atomic_store_n(&load_registration_entered, 1, __ATOMIC_RELEASE);
