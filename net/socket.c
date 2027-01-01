@@ -10691,6 +10691,27 @@ uint32_t kernel_socket_poll_mask(struct kernel_socket *socket, uint32_t mask,
 uint32_t kernel_socket_poll(struct kernel_socket *socket, struct kernel_wait_queue **queue)
 { return kernel_socket_poll_mask(socket, UINT32_MAX, queue); }
 
+void kernel_socket_poll_batch(struct kernel_socket_poll_entry *batch, unsigned count)
+{
+    /* UNIX peers share the same lock. Other domains can share a lock only
+     * through aliases of the same endpoint. Never nest endpoint locks. */
+    unsigned i = 0;
+    while (i < count) {
+        struct kernel_raw_lock *lock = socket_endpoint_lock(batch[i].socket);
+        unsigned end = i + 1;
+        while (end < count && end - i < KERNEL_SOCKET_POLL_BATCH &&
+               socket_endpoint_lock(batch[end].socket) == lock) ++end;
+#if BOAROS_COST_DIAGNOSTICS
+        SOCKET_ENDPOINT(state, batch[i].socket);
+#else
+        KERNEL_IRQ_LOCK_SCOPE(state, lock);
+#endif
+        do {
+            batch[i].ready = socket_poll_locked(batch[i].socket, batch[i].mask);
+        } while (++i < end);
+    }
+}
+
 #if BOAROS_MAX_CPUS == 1
 int kernel_socket_stream_ready_snapshot(struct kernel_socket *socket, uint32_t mask, uint32_t *ready)
 {

@@ -1,4 +1,5 @@
 #include "private.h"
+#include "../open_file_internal.h"
 #include <kernel/epoll.h>
 
 #include <arch/context.h>
@@ -172,12 +173,32 @@ static int poll_snapshot(struct poll_active *active, uint32_t count,
 {
     int ready = 0;
     for (uint32_t i = 0; i < count; i++) {
-        struct kernel_pollfd *pfd = active[i].pfd;
+        struct kernel_pollfd *pfd = &active[i].pfd;
         struct kernel_open_file_description *file = active[i].file;
+        /* The snapshot already owns these open files, including their
+         * attachments. Only the endpoint state needs to be resampled. */
+        if (query != POLL_QUERY_EPOLL && file && file->kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
+            struct kernel_socket_poll_entry batch[KERNEL_SOCKET_POLL_BATCH];
+            unsigned n = 0;
+            do {
+                struct poll_active *entry = active + i + n;
+                batch[n].socket = entry->file->socket;
+                batch[n].mask = (uint16_t)entry->pfd.events | KERNEL_POLLERR | KERNEL_POLLHUP;
+                ++n;
+            } while (n < KERNEL_SOCKET_POLL_BATCH && i+n < count && active[i+n].file &&
+                     active[i+n].file->kind == KERNEL_OPEN_FILE_KIND_SOCKET);
+            kernel_socket_poll_batch(batch, n);
+            for (unsigned j = 0; j < n; ++j) {
+                active[i+j].pfd.revents = (int16_t)batch[j].ready;
+                ready += batch[j].ready != 0;
+            }
+            i += n-1;
+            continue;
+        }
         uint32_t events = 0;
         if (!file) events = KERNEL_POLLNVAL;
         else {
-            int epoll = kernel_open_file_kind(file) == KERNEL_OPEN_FILE_KIND_EPOLL;
+            int epoll = file->kind == KERNEL_OPEN_FILE_KIND_EPOLL;
             if (query == POLL_QUERY_WAIT && epoll) {
                 if ((pfd->events & (KERNEL_POLLIN | KERNEL_POLLRDNORM)) && kernel_epoll_wait_pending(file, 0))
                     *epoll_pending = 1;
@@ -229,6 +250,15 @@ static int poll_run_socket(struct kernel_socket *socket, struct kernel_task *tas
     return events != 0;
 }
 
+static void poll_release(struct kernel_files *files, struct poll_active *active, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        if (active[i].file && kernel_open_file_release(&active[i].file) ==
+            KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED && active[i].file)
+            kernel_files_queue_description(files, active[i].file);
+    }
+}
+
 static int core_poll_run(
     struct kernel_files *files,
     struct kernel_task *task,
@@ -238,18 +268,18 @@ static int core_poll_run(
     int immediate,
     int mask_modified,
     uint64_t saved_mask,
-    struct kernel_open_file_description **snapshot)
+    struct poll_active *snapshot)
 {
     KERNEL_SERVICE_SCOPE_IF(service, 0);
     struct poll_active stack_active[KERNEL_POLL_STACK_CAPACITY];
     struct kernel_wait_node stack_nodes[KERNEL_POLL_STACK_CAPACITY];
-    struct poll_active *active = stack_active;
+    struct poll_active *active = snapshot ? snapshot : stack_active;
     struct kernel_wait_node *nodes = stack_nodes;
     void *heap_active = NULL, *heap_nodes = NULL;
     int ready_count = 0;
     int error = 0;
 
-    if (nfds > KERNEL_POLL_STACK_CAPACITY) {
+    if (!snapshot && nfds > KERNEL_POLL_STACK_CAPACITY) {
         uint32_t needed = 0;
         for (uint32_t i = 0; i < nfds; i++) needed += pfds[i].fd >= 0;
         if (needed > KERNEL_POLL_STACK_CAPACITY) {
@@ -261,32 +291,31 @@ static int core_poll_run(
         }
     }
 
-    /* Keep the original pollfd positions for copy-out. Only nonnegative
-     * descriptors enter the readiness and wait passes. */
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < nfds; i++) {
-        if (pfds[i].fd < 0) {
-            pfds[i].revents = 0;
-            continue;
+    /* pselect supplies the compact list pinned during its bitmap scan. */
+    uint32_t count = nfds;
+    if (!snapshot) {
+        count = 0;
+        for (uint32_t i = 0; i < nfds; i++) {
+            if (pfds[i].fd < 0) {
+                pfds[i].revents = 0;
+                continue;
+            }
+            active[count++] = (struct poll_active){.pfd = pfds[i]};
         }
-        struct poll_active *entry = &active[count++];
-        *entry = (struct poll_active){.pfd = &pfds[i]};
-        if (snapshot) {
-            entry->file = snapshot[i];
-            snapshot[i] = NULL;
-        }
+        if (count) kernel_files_pin_poll(files, active, count);
     }
-    if (!snapshot && count) kernel_files_pin_poll(files, active, count);
     if (count == 1 && active[0].file && kernel_open_file_kind(active[0].file) == KERNEL_OPEN_FILE_KIND_SOCKET) {
         int result = poll_run_socket(kernel_open_file_socket(active[0].file), task,
-            active[0].pfd, target_monotonic_ns, immediate);
+            &active[0].pfd, target_monotonic_ns, immediate);
         if (result < 0) error = result;
         else ready_count = result;
         goto finish;
     }
 #if BOAROS_USER_SMP
     /* 先持有真实FD快照，再选择设备执行位置；prepared token期间不迁移。 */
-    for (uint32_t i = 0; i < count; i++) if (active[i].file && kernel_open_file_poll_requires_cpu0(active[i].file)) {
+    for (uint32_t i = 0; i < count; i++) if (active[i].file &&
+            active[i].file->kind != KERNEL_OPEN_FILE_KIND_SOCKET &&
+            kernel_open_file_poll_requires_cpu0(active[i].file)) {
         kernel_service_scope_begin(&service);
         break;
     }
@@ -324,7 +353,7 @@ static int core_poll_run(
             struct kernel_open_file_description *file = active[i].file;
             if (!file) continue;
             struct kernel_wait_queue *queue = 0;
-            uint32_t events = (uint16_t)active[i].pfd->events;
+            uint32_t events = (uint16_t)active[i].pfd.events;
             enum kernel_open_file_kind kind = kernel_open_file_kind(file);
             if (kind == KERNEL_OPEN_FILE_KIND_SOCKET) {
                 queue=kernel_socket_wait_queue(kernel_open_file_socket(file));
@@ -356,8 +385,11 @@ static int core_poll_run(
 finish:
     poll_restore_sigmask(task, saved_mask, mask_modified, error == -KERNEL_EINTR);
 
-    for (uint32_t i = 0; i < count; i++)
-        if (active[i].file) (void)kernel_open_file_release(&active[i].file);
+    if (!snapshot && !error) {
+        for (uint32_t i = 0, j = 0; i < nfds; ++i)
+            if (pfds[i].fd >= 0) pfds[i].revents = active[j++].pfd.revents;
+    }
+    poll_release(files, active, count);
     if (heap_nodes) kernel_heap_release(files->heap, heap_nodes);
     if (heap_active) kernel_heap_release(files->heap, heap_active);
 
@@ -502,9 +534,8 @@ enum kernel_files_status kernel_files_pselect6(
     uint64_t *out_wfds = &stack_fds[4];
     uint64_t *out_efds = &stack_fds[5];
     void *heap_bitsets = 0;
-    struct kernel_pollfd stack_pfds[KERNEL_POLL_STACK_CAPACITY];
-    struct kernel_pollfd *pfds = stack_pfds;
-    void *heap_pfds = 0;
+    struct poll_active stack_active[KERNEL_POLL_STACK_CAPACITY];
+    struct select_snapshot snapshot = {.active = stack_active};
     uint64_t target_monotonic_ns = 0U;
     int has_timeout = 0;
     int zero_timeout = 0;
@@ -643,80 +674,47 @@ enum kernel_files_status kernel_files_pselect6(
         in_wfds[words-1]&=mask;
         in_efds[words-1]&=mask;
     }
-    unsigned count;
-    int snapshot_ready;
-    struct kernel_open_file_description *small_snapshot[KERNEL_POLL_STACK_CAPACITY]={0};
-    ret=kernel_files_scan_select(files,(unsigned)nfds,in_rfds,in_wfds,in_efds,
-        &count,&snapshot_ready,out_rfds,out_wfds,immediate,small_snapshot);
-    if (ret) goto cleanup;
-    if (snapshot_ready>0 || (immediate && snapshot_ready==0)) {
-        total_bits=snapshot_ready;
-        poll_restore_sigmask(task,saved_mask,mask_modified,0);
-        sigmask_restored=1;
+    ret = kernel_files_scan_select(files, (unsigned)nfds, in_rfds, in_wfds, in_efds,
+        out_rfds, out_wfds, immediate, &snapshot);
+    if (ret < 0) {
+        poll_release(files, snapshot.active, snapshot.count);
+        goto cleanup;
+    }
+    total_bits = ret;
+    if (!snapshot.count && (total_bits || immediate)) {
+        poll_restore_sigmask(task, saved_mask, mask_modified, 0);
+        sigmask_restored = 1;
         goto copy_fds;
     }
 
-    if (count > KERNEL_POLL_STACK_CAPACITY) {
-        enum kernel_heap_status hs = kernel_heap_allocate(
-            files->heap, count * sizeof(*pfds), &heap_pfds);
-        if (hs != KERNEL_HEAP_STATUS_OK) {
-            ret = -KERNEL_ENOMEM;
-            goto cleanup;
-        }
-        pfds = (struct kernel_pollfd *)heap_pfds;
-    }
-
-    struct select_fd_iterator iterator = {
-        .readfds = in_rfds, .writefds = in_wfds, .exceptfds = in_efds,
-        .words = (unsigned)words
-    };
-    uint32_t idx = 0U;
-    for (int fd = select_next_fd(&iterator); fd >= 0; fd = select_next_fd(&iterator)) {
-        uint32_t widx = (uint32_t)fd / 64U;
-        uint64_t bit = UINT64_C(1) << ((uint32_t)fd % 64U);
-        int r = (in_rfds[widx] & bit) != 0U;
-        int w = (in_wfds[widx] & bit) != 0U;
-        int e = (in_efds[widx] & bit) != 0U;
-        pfds[idx++] = (struct kernel_pollfd){
-            .fd = fd,
-            .events =
-                (int16_t)((r ? (KERNEL_POLLIN | KERNEL_POLLRDNORM) : 0) |
-                          (w ? (KERNEL_POLLOUT | KERNEL_POLLWRNORM) : 0) |
-                          (e ? KERNEL_POLLPRI : 0))
-        };
-    }
-
-    ret = core_poll_run(files,
-                        task,
-                        pfds,
-                        count,
-                        target_monotonic_ns,
-                        immediate,
-                        mask_modified,
-                        saved_mask,small_snapshot[0]?small_snapshot:NULL);
+    /* Even one directly ready bit makes this a nonblocking query. Still
+     * collect all other matching bits before returning the combined sets. */
+    ret = core_poll_run(files, task, NULL, snapshot.count, target_monotonic_ns,
+                        immediate || total_bits, mask_modified, saved_mask, snapshot.active);
     sigmask_restored = 1;
 
     if (ret >= 0) {
-        for (uint32_t i = 0; i < count; i++) {
-            int32_t fd = pfds[i].fd;
+        for (uint32_t i = 0; i < snapshot.count; i++) {
+            const struct kernel_pollfd *pfd = &snapshot.active[i].pfd;
+            int32_t fd = pfd->fd;
             uint32_t widx = (uint32_t)fd / 64U;
             uint64_t bit = UINT64_C(1) << ((uint32_t)fd % 64U);
             int r = (in_rfds[widx] & bit) != 0U;
             int w = (in_wfds[widx] & bit) != 0U;
             int e = (in_efds[widx] & bit) != 0U;
             if (r &&
-                (pfds[i].revents &
+                (pfd->revents &
                  (KERNEL_POLLIN | KERNEL_POLLRDNORM | KERNEL_POLLHUP |
                   KERNEL_POLLERR | KERNEL_POLLNVAL)) != 0) {
                 out_rfds[widx] |= bit;
                 total_bits++;
             }
             if (w &&
-                (pfds[i].revents & (KERNEL_POLLOUT | KERNEL_POLLWRNORM | KERNEL_POLLERR | KERNEL_POLLNVAL)) != 0) {
+                (pfd->revents & (KERNEL_POLLOUT | KERNEL_POLLWRNORM | KERNEL_POLLERR | KERNEL_POLLNVAL)) != 0) {
                 out_wfds[widx] |= bit;
                 total_bits++;
             }
-            if (e && (pfds[i].revents & (KERNEL_POLLPRI | KERNEL_POLLNVAL)) != 0) {
+            if (e && (pfd->revents & (KERNEL_POLLPRI | KERNEL_POLLNVAL)) != 0) {
                 out_efds[widx] |= bit;
                 total_bits++;
             }
@@ -768,9 +766,8 @@ cleanup:
     if (!sigmask_restored) {
         poll_restore_sigmask(task, saved_mask, mask_modified, 0);
     }
-    if (heap_pfds != 0) {
-        kernel_heap_release(files->heap, heap_pfds);
-    }
+    if (snapshot.active != stack_active)
+        kernel_heap_release(files->heap, snapshot.active);
     if (heap_bitsets != 0) {
         kernel_heap_release(files->heap, heap_bitsets);
     }

@@ -39,7 +39,7 @@ enum kernel_files_status kernel_files_copy_user_path(struct kernel_mm *, uint64_
 
 #define KERNEL_FILES_INITIAL_CAPACITY 32U
 #define KERNEL_FILES_MAX_CAPACITY ((uint32_t)KERNEL_RLIMIT_NOFILE_CAP)
-#define KERNEL_FILES_INLINE_BITMAP_CAPACITY 512U
+#define KERNEL_FILES_INLINE_BITMAP_CAPACITY 256U
 #define KERNEL_FILES_BITMAP_WORDS(capacity) (((capacity) + 63U) / 64U)
 #define KERNEL_FILES_FD_CLOEXEC UINT32_C(1)
 #define KERNEL_FILES_FD_RESERVED UINT32_C(2)
@@ -81,6 +81,12 @@ struct kernel_file_slot {
     uint32_t flags;
 };
 
+/* Both bits change under the file table lock. A reservation occupies a
+ * number, but only an installed ordinary file is unconditionally ready. */
+struct kernel_fd_bits {
+    uint64_t occupied, ready;
+};
+
 struct kernel_files_record {
     struct kernel_files_retire_queue cleanup;
     struct kernel_open_file_description *cached_description;
@@ -93,9 +99,8 @@ struct kernel_files_record {
     struct kernel_raw_lock metadata_lock;
     uint8_t retired;
     uint8_t cached_count;
-    /* Under metadata_lock, a bit covers an installed description or a reservation. */
-    uint64_t *occupied;
-    uint64_t inline_occupied[KERNEL_FILES_BITMAP_WORDS(KERNEL_FILES_INLINE_BITMAP_CAPACITY)];
+    struct kernel_fd_bits *bits;
+    struct kernel_fd_bits inline_bits[KERNEL_FILES_BITMAP_WORDS(KERNEL_FILES_INLINE_BITMAP_CAPACITY)];
 };
 #if BOAROS_COST_DIAGNOSTICS
 /* 同级对象锁很多；单列实际 FD 表争用，复用 raw guard 的计时。 */
@@ -150,39 +155,23 @@ struct kernel_pollfd {
 };
 
 struct poll_active {
-    struct kernel_pollfd *pfd;
+    struct kernel_pollfd pfd;
     struct kernel_open_file_description *file;
 };
 
-struct select_fd_iterator {
-    const uint64_t *readfds;
-    const uint64_t *writefds;
-    const uint64_t *exceptfds;
-    unsigned words;
-    unsigned next_word;
-    uint64_t pending;
+/* Keep the validated descriptor and its owner together across growth. */
+struct select_snapshot {
+    struct poll_active *active;
+    unsigned count;
 };
-
-/* The caller masks the final partial word before iteration. */
-static inline int select_next_fd(struct select_fd_iterator *iterator)
-{
-    while (!iterator->pending && iterator->next_word < iterator->words) {
-        unsigned word = iterator->next_word++;
-        iterator->pending = iterator->readfds[word] | iterator->writefds[word] |
-                            iterator->exceptfds[word];
-    }
-    if (!iterator->pending) return -1;
-    unsigned bit = kernel_first_set_u64(iterator->pending);
-    iterator->pending &= iterator->pending - 1U;
-    return (int)((iterator->next_word - 1U) * 64U + bit);
-}
 
 void kernel_files_pin_poll(struct kernel_files *, struct poll_active *, uint32_t count);
 int kernel_files_poll_immediate(struct kernel_files *, struct kernel_pollfd *, uint32_t);
-int kernel_files_scan_select(struct kernel_files *,unsigned nfds,const uint64_t *readfds,
-    const uint64_t *writefds,const uint64_t *exceptfds,unsigned *count,int *ready,
-    uint64_t *out_read, uint64_t *out_write, bool immediate,
-    struct kernel_open_file_description **small_snapshot);
+/* Returns the number of directly ready bits or a negative error. The caller
+ * owns the snapshot and all its pins, including on a late validation error. */
+int kernel_files_scan_select(struct kernel_files *, unsigned nfds, const uint64_t *readfds,
+    const uint64_t *writefds, const uint64_t *exceptfds, uint64_t *out_read,
+    uint64_t *out_write, bool immediate, struct select_snapshot *);
 
 struct kernel_open_file_storage;
 enum kernel_files_status kernel_files_reserve_open(struct kernel_files *, uint32_t *,

@@ -366,6 +366,13 @@ uint32_t kernel_socket_poll(struct kernel_socket *socket,
                             struct kernel_wait_queue **queue);
 uint32_t kernel_socket_poll_mask(struct kernel_socket *, uint32_t mask,
                                 struct kernel_wait_queue **queue);
+/* The caller pins each socket for the whole snapshot. */
+enum { KERNEL_SOCKET_POLL_BATCH = 8 };
+struct kernel_socket_poll_entry {
+    struct kernel_socket *socket;
+    uint32_t mask, ready;
+};
+void kernel_socket_poll_batch(struct kernel_socket_poll_entry *, unsigned count);
 #if BOAROS_MAX_CPUS == 1
 /* Interrupts disabled and the caller protects the socket lifetime.
  * Stream readiness is a bounded snapshot of endpoint state. */

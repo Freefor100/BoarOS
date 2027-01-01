@@ -256,7 +256,7 @@ static void finish_files(struct kernel_files *files,
 }
 
 static enum kernel_heap_status allocate_fd_bitmap(struct kernel_heap *heap,
-    uint64_t **bitmap)
+    struct kernel_fd_bits **bitmap)
 {
     return kernel_heap_allocate_zeroed(heap,
         KERNEL_FILES_BITMAP_WORDS(KERNEL_FILES_MAX_CAPACITY), sizeof(**bitmap),
@@ -268,11 +268,11 @@ static uint32_t find_empty_locked(const struct kernel_files_record *record,
 {
     if (minimum >= upper) return upper;
     uint32_t word = minimum / 64U;
-    uint64_t empty = ~record->occupied[word] >> (minimum % 64U);
+    uint64_t empty = ~record->bits[word].occupied >> (minimum % 64U);
     while (!empty) {
         minimum = ++word * 64U;
         if (minimum >= upper) return upper;
-        empty = ~record->occupied[word];
+        empty = ~record->bits[word].occupied;
     }
     uint32_t fd = minimum + ((empty & 1U) ? 0U : kernel_first_set_u64(empty));
     return fd < upper ? fd : upper;
@@ -284,11 +284,11 @@ static uint32_t find_occupied_locked(const struct kernel_files_record *record,
 {
     if (minimum >= upper) return upper;
     uint32_t word = minimum / 64U;
-    uint64_t occupied = record->occupied[word] >> (minimum % 64U);
+    uint64_t occupied = record->bits[word].occupied >> (minimum % 64U);
     while (!occupied) {
         minimum = ++word * 64U;
         if (minimum >= upper) return upper;
-        occupied = record->occupied[word];
+        occupied = record->bits[word].occupied;
     }
     uint32_t fd = minimum + ((occupied & 1U) ? 0U : kernel_first_set_u64(occupied));
     return fd < upper ? fd : upper;
@@ -296,14 +296,16 @@ static uint32_t find_occupied_locked(const struct kernel_files_record *record,
 
 static void occupy_fd_locked(struct kernel_files_record *record, uint32_t fd)
 {
-    record->occupied[fd / 64U] |= UINT64_C(1) << (fd % 64U);
+    record->bits[fd / 64U].occupied |= UINT64_C(1) << (fd % 64U);
     if (fd == record->next_fd)
         record->next_fd = find_empty_locked(record, fd + 1U, record->statistics.capacity);
 }
 
 static void free_fd_locked(struct kernel_files_record *record, uint32_t fd)
 {
-    record->occupied[fd / 64U] &= ~(UINT64_C(1) << (fd % 64U));
+    uint64_t keep = ~(UINT64_C(1) << (fd % 64U));
+    record->bits[fd / 64U].occupied &= keep;
+    record->bits[fd / 64U].ready &= keep;
     if (fd < record->next_fd) record->next_fd = fd;
 }
 
@@ -347,9 +349,9 @@ static enum kernel_files_status create_files(
                        : KERNEL_FILES_STATUS_STATE;
         }
     }
-    record->occupied = record->inline_occupied;
+    record->bits = record->inline_bits;
     if (capacity > KERNEL_FILES_INLINE_BITMAP_CAPACITY) {
-        heap_status = allocate_fd_bitmap(heap, &record->occupied);
+        heap_status = allocate_fd_bitmap(heap, &record->bits);
         if (heap_status != KERNEL_HEAP_STATUS_OK) {
             kernel_heap_release(heap, slots);
             kernel_heap_release(heap, record);
@@ -478,7 +480,7 @@ Retry:
     bool sole = files_sole_owner(source);
     if (sole) {
         capacity = src->statistics.capacity;
-        if (capacity <= 64U && !(src->occupied[0] >> FORK_INLINE_SLOTS))
+        if (capacity <= 64U && !(src->bits[0].occupied >> FORK_INLINE_SLOTS))
             capacity = FORK_INLINE_SLOTS;
     } else {
         KERNEL_FILES_SCOPE(guard, source);
@@ -518,7 +520,9 @@ Retry:
             break;
         }
         copy->slots[fd] = *slot;
-        copy->occupied[fd / 64U] |= UINT64_C(1) << (fd % 64U);
+        uint64_t bit = UINT64_C(1) << (fd % 64U);
+        copy->bits[fd / 64U].occupied |= bit;
+        copy->bits[fd / 64U].ready |= src->bits[fd / 64U].ready & bit;
         if (fd == next) next++;
         copy->statistics.current_open_fds++;
         if (slot->flags & KERNEL_FILES_FD_CLOEXEC)
@@ -628,7 +632,7 @@ static enum kernel_files_status ensure_slot_capacity(
     uint32_t capacity=observed;
     while (capacity < needed) capacity *= 2;
     struct kernel_file_slot *candidate=0, *old=0;
-    uint64_t *bitmap=0;
+    struct kernel_fd_bits *bitmap=0;
     enum kernel_heap_status status=kernel_heap_allocate_zeroed(files->heap,
         capacity, sizeof(*candidate), (void **)&candidate);
     if (!status && capacity > KERNEL_FILES_INLINE_BITMAP_CAPACITY &&
@@ -647,8 +651,8 @@ static enum kernel_files_status ensure_slot_capacity(
             memcpy(candidate, record->slots, current * sizeof(*candidate));
             if (current != FORK_INLINE_SLOTS) old=record->slots;
             if (bitmap && current <= KERNEL_FILES_INLINE_BITMAP_CAPACITY) {
-                memcpy(bitmap, record->inline_occupied, sizeof(record->inline_occupied));
-                record->occupied=bitmap;
+                memcpy(bitmap, record->inline_bits, sizeof(record->inline_bits));
+                record->bits=bitmap;
                 bitmap=0;
             }
             record->slots=candidate;
@@ -726,6 +730,10 @@ static void publish_fd_locked(struct kernel_files_record *record,
      * publishes the description. Keep that flag on the installed slot. */
     flags |= slot->flags & KERNEL_FILES_FD_CLOEXEC;
     slot->description = *owner;
+    if ((*owner)->kind == KERNEL_OPEN_FILE_KIND_REGULAR && !(*owner)->device) {
+        unsigned fd = (unsigned)(slot - record->slots);
+        record->bits[fd / 64U].ready |= UINT64_C(1) << (fd % 64U);
+    }
     slot->flags = flags;
     record->statistics.current_open_fds++;
     if (record->statistics.current_open_fds > record->statistics.peak_open_fds)
@@ -953,7 +961,7 @@ void kernel_files_pin_poll(struct kernel_files *files, struct poll_active *activ
         uint32_t end = first + FD_BATCH < count ? first + FD_BATCH : count;
         KERNEL_FILES_SCOPE(guard, files);
         for (uint32_t i = first; i < end; ++i) {
-            struct kernel_open_file_description *file = lookup_locked(files, active[i].pfd->fd);
+            struct kernel_open_file_description *file = lookup_locked(files, active[i].pfd.fd);
             if (file && kernel_open_file_acquire(file) == KERNEL_OPEN_FILE_STATUS_OK)
                 active[i].file = file;
         }
@@ -996,65 +1004,159 @@ int kernel_files_poll_immediate(struct kernel_files *files,struct kernel_pollfd 
     return ready;
 }
 
-int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint64_t *readfds,
-    const uint64_t *writefds,const uint64_t *exceptfds,unsigned *count,int *ready,
-    uint64_t *out_read, uint64_t *out_write, bool immediate,
-    struct kernel_open_file_description **small_snapshot)
+/* Called outside the table guard. The estimate excludes known fixed bits.
+ * A concurrent replacement may require growing again. Under memory pressure
+ * use a smaller batch if some of the remaining bits resolve directly. */
+static int select_grow(struct kernel_files *files, struct select_snapshot *snapshot,
+    unsigned capacity)
 {
-    enum { SELECT_BATCH = 64 };
-    unsigned descriptors = 0, ready_bits = 0;
-    bool direct = true;
-    struct kernel_open_file_description *candidates[KERNEL_POLL_STACK_CAPACITY];
-    struct select_fd_iterator iterator = {
-        .readfds = readfds, .writefds = writefds, .exceptfds = exceptfds,
-        .words = KERNEL_FILES_BITMAP_WORDS(nfds)
-    };
-    if (small_snapshot) small_snapshot[0] = NULL;
-    int fd = select_next_fd(&iterator);
-    while (fd >= 0) {
-        KERNEL_FILES_SCOPE(guard, files);
-        for (unsigned visited = 0; visited < SELECT_BATCH && fd >= 0; visited++) {
-            struct kernel_open_file_description *file = lookup_locked(files, fd);
-            if (!file) return -KERNEL_EBADF;
-            if (small_snapshot && descriptors < KERNEL_POLL_STACK_CAPACITY)
-                candidates[descriptors] = file;
-            descriptors++;
-            if (direct) {
-                int events=poll_slot_ready(file);
-                if (events<0 || (events & KERNEL_POLLNVAL)) direct=false;
-                else {
-                    unsigned word=(unsigned)fd / 64U;
-                    uint64_t bit=UINT64_C(1) << ((unsigned)fd % 64U);
-                    if ((readfds[word]&bit) && (events&(KERNEL_POLLIN|KERNEL_POLLERR))) {
-                        out_read[word]|=bit;
-                        ready_bits++;
-                    }
-                    if ((writefds[word]&bit) && (events&(KERNEL_POLLOUT|KERNEL_POLLERR))) {
-                        out_write[word]|=bit;
-                        ready_bits++;
+    unsigned count = snapshot->count;
+    void *storage;
+    size_t stride = sizeof(*snapshot->active);
+    if (kernel_heap_allocate(files->heap, capacity * stride, &storage) != KERNEL_HEAP_STATUS_OK) {
+        if (capacity <= count * 2U) return -KERNEL_ENOMEM;
+        capacity = count * 2U;
+        if (kernel_heap_allocate(files->heap, capacity * stride, &storage) != KERNEL_HEAP_STATUS_OK)
+            return -KERNEL_ENOMEM;
+    }
+    memcpy(storage, snapshot->active, count * stride);
+    if (count > KERNEL_POLL_STACK_CAPACITY)
+        kernel_heap_release(files->heap, snapshot->active);
+    snapshot->active = storage;
+    return (int)capacity;
+}
+
+/* Count a whole readiness word using integer operations, including on
+ * targets where a compiler popcount would require vector registers. */
+static inline unsigned select_count(uint64_t bits)
+{
+    bits -= (bits >> 1) & UINT64_C(0x5555555555555555);
+    bits = (bits & UINT64_C(0x3333333333333333)) +
+           ((bits >> 2) & UINT64_C(0x3333333333333333));
+    bits = (bits + (bits >> 4)) & UINT64_C(0x0f0f0f0f0f0f0f0f);
+    return (unsigned)((bits * UINT64_C(0x0101010101010101)) >> 56);
+}
+
+int kernel_files_scan_select(struct kernel_files *files, unsigned nfds, const uint64_t *readfds,
+    const uint64_t *writefds, const uint64_t *exceptfds, uint64_t *out_read,
+    uint64_t *out_write, bool immediate, struct select_snapshot *snapshot)
+{
+    enum { SELECT_BATCH = 64, PIN_BATCH = 8 };
+    unsigned capacity = KERNEL_POLL_STACK_CAPACITY;
+    int ready = 0;
+    const unsigned words = KERNEL_FILES_BITMAP_WORDS(nfds);
+    unsigned word = 0;
+    uint64_t pending_bits = 0;
+    while (word < words) {
+        struct kernel_open_file_description *overflow = NULL;
+        struct kernel_pollfd pending;
+        unsigned left = SELECT_BATCH, pins = PIN_BATCH, estimate = 0;
+        {
+            KERNEL_FILES_SCOPE(guard, files);
+            do {
+                uint64_t reads = readfds[word], writes = writefds[word];
+                uint64_t exceptions = exceptfds[word], rd = 0, wr = 0;
+                if (!pending_bits) {
+                    pending_bits = reads | writes | exceptions;
+                    if (pending_bits) {
+                        struct kernel_files_record *record = files->record;
+                        if (word * 64U >= record->statistics.capacity) return -KERNEL_EBADF;
+                        uint64_t fixed = record->bits[word].ready;
+                        if (fixed) {
+                            rd = reads & fixed;
+                            wr = writes & fixed;
+                            ready += select_count(rd) + select_count(wr);
+                            pending_bits &= ~fixed;
+                        }
                     }
                 }
-            }
-            fd = select_next_fd(&iterator);
+                unsigned next = 0;
+                while (pending_bits && left && pins) {
+                    unsigned pos = next;
+                    if (!(pending_bits & (UINT64_C(1) << pos)))
+                        pos = kernel_first_set_u64(pending_bits);
+                    uint64_t bit = UINT64_C(1) << pos;
+                    pending_bits ^= bit;
+                    next = pos + 1;
+                    left--;
+                    unsigned fd = word * 64U + pos;
+                    struct kernel_open_file_description *file = lookup_locked(files, fd);
+                    if (!file) return -KERNEL_EBADF;
+                    bool read = reads & bit, write = writes & bit;
+                    /* The table pins the read endpoint. A nonempty pipe can
+                     * satisfy select immediately. Empty anonymous pipes with
+                     * a writer cannot report hangup; if we may sleep, retain
+                     * the normal registration and recheck. Leave FIFO writer
+                     * generations and final writer close to kernel_pipe_poll. */
+                    if (file->kind == KERNEL_OPEN_FILE_KIND_PIPE && read &&
+                        file->pipe_endpoint == KERNEL_PIPE_ENDPOINT_READ &&
+                        file->pipe && !file->pipe->fifo_node) {
+                        if (__atomic_load_n(&file->pipe->bytes, __ATOMIC_RELAXED)) {
+                            rd |= bit;
+                            ready++;
+                            continue;
+                        }
+                        if ((immediate || ready) &&
+                            __atomic_load_n(&file->pipe->writers, __ATOMIC_RELAXED))
+                            continue;
+                    }
+                    int events = poll_slot_ready(file);
+                    if (events >= 0 && !(events & KERNEL_POLLNVAL)) {
+                        if (read && (events & (KERNEL_POLLIN | KERNEL_POLLERR))) {
+                            rd |= bit;
+                            ready++;
+                        }
+                        if (write && (events & (KERNEL_POLLOUT | KERNEL_POLLERR))) {
+                            wr |= bit;
+                            ready++;
+                        }
+                        /* Only an unready event counter can change while we sleep.
+                         * It needs a wait source unless the call must return now. */
+                        if (ready || immediate || file->kind != KERNEL_OPEN_FILE_KIND_EVENTFD)
+                            continue;
+                    }
+                    if (kernel_open_file_acquire(file) != KERNEL_OPEN_FILE_STATUS_OK)
+                        __builtin_trap();
+                    pins--;
+                    pending = (struct kernel_pollfd){
+                        .fd = fd,
+                        .events = (read ? KERNEL_POLLIN | KERNEL_POLLRDNORM : 0) |
+                                  (write ? KERNEL_POLLOUT | KERNEL_POLLWRNORM : 0) |
+                                  (exceptions & bit ? KERNEL_POLLPRI : 0)
+                    };
+                    if (snapshot->count == capacity) {
+                        overflow = file;
+                        const struct kernel_files_record *record = files->record;
+                        unsigned limit = KERNEL_FILES_BITMAP_WORDS(record->statistics.capacity);
+                        estimate = capacity + 1U + select_count(pending_bits);
+                        for (unsigned w = word + 1; w < words && w < limit; ++w)
+                            estimate += select_count((readfds[w] | writefds[w] | exceptfds[w]) &
+                                                     ~record->bits[w].ready);
+                        break;
+                    }
+                    unsigned i = snapshot->count++;
+                    snapshot->active[i] = (struct poll_active){pending, file};
+                }
+                out_read[word] |= rd;
+                out_write[word] |= wr;
+                if (!pending_bits) word++;
+            } while (word < words && left && pins && !overflow);
         }
-        /* Every small-set candidate was validated under this same guard,
-         * even if the selected descriptors occupy different bitmap words. */
-        if (fd < 0 && small_snapshot && (!direct || (!immediate && !ready_bits)) &&
-            descriptors <= KERNEL_POLL_STACK_CAPACITY) {
-            for (unsigned i = 0; i < descriptors; i++) {
-                if (kernel_open_file_acquire(candidates[i]) != KERNEL_OPEN_FILE_STATUS_OK)
-                    __builtin_trap();
-                small_snapshot[i] = candidates[i];
+        if (overflow) {
+            /* Keep the validated file across allocation, even if a concurrent
+             * close or dup2 reuses this fd before we resume the scan. */
+            int grown = select_grow(files, snapshot, estimate);
+            if (grown < 0) {
+                struct kernel_files_pin_guard pin = {files, overflow};
+                kernel_files_pin_guard_release(&pin);
+                return grown;
             }
+            capacity = (unsigned)grown;
+            unsigned i = snapshot->count++;
+            snapshot->active[i] = (struct poll_active){pending, overflow};
         }
     }
-    *count = descriptors;
-    if (!direct && ready_bits) {
-        memset(out_read,0,iterator.words*sizeof(*out_read));
-        memset(out_write,0,iterator.words*sizeof(*out_write));
-    }
-    *ready = direct ? (int)ready_bits : -1;
-    return 0;
+    return ready;
 }
 
 enum kernel_files_status kernel_files_pin_epoll_control(
@@ -1883,8 +1985,8 @@ enum kernel_files_status kernel_files_release_for_task(struct kernel_files *file
         kernel_heap_release(files->heap, pop_description(files->record));
     if (files->record->statistics.capacity != FORK_INLINE_SLOTS)
         kernel_heap_release(files->heap, files->record->slots);
-    if (files->record->occupied != files->record->inline_occupied)
-        kernel_heap_release(files->heap, files->record->occupied);
+    if (files->record->bits != files->record->inline_bits)
+        kernel_heap_release(files->heap, files->record->bits);
     kernel_heap_release(files->heap, files->record);
     finish_files(files, KERNEL_FILES_RELEASED);
     return KERNEL_FILES_STATUS_OK;

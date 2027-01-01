@@ -383,7 +383,10 @@ enum kernel_pipe_status kernel_pipe_acquire_endpoint(struct kernel_pipe *pipe,ui
             ((endpoint & 2) && (pipe->writers==UINT32_MAX || pipe->writer_generation==UINT64_MAX))) __builtin_trap();
         pipe->owners++;
         if (endpoint & 1) { pipe->readers++; pipe->reader_generation++; }
-        if (endpoint & 2) { pipe->writers++; pipe->writer_generation++; }
+        if (endpoint & 2) {
+            __atomic_store_n(&pipe->writers,pipe->writers+1,__ATOMIC_RELAXED);
+            pipe->writer_generation++;
+        }
     }
     /* 新取得的endpoint owner覆盖通知；不得在raw内执行回调。 */
     pipe_notify(pipe,1,1);
@@ -407,7 +410,7 @@ enum kernel_pipe_status kernel_pipe_release_endpoint(struct kernel_pipe *pipe,ui
         if (!pipe->owners || ((endpoint & 1) && !pipe->readers) ||
             ((endpoint & 2) && !pipe->writers)) __builtin_trap();
         if (endpoint & 1) pipe->readers--;
-        if (endpoint & 2) pipe->writers--;
+        if (endpoint & 2) __atomic_store_n(&pipe->writers,pipe->writers-1,__ATOMIC_RELAXED);
         readers=!pipe->writers; writers=!pipe->readers;
     }
     /* 本次关闭的owner仍在owners里；另一个关闭者不能提前释放通知目标。 */
@@ -464,7 +467,10 @@ int kernel_pipe_fifo_open(struct kernel_heap *heap,struct kernel_vfs_node *node,
             if (((direction & 1) && (pipe->readers==UINT32_MAX || pipe->reader_generation==UINT64_MAX)) ||
                 ((direction & 2) && (pipe->writers==UINT32_MAX || pipe->writer_generation==UINT64_MAX))) __builtin_trap();
             if (direction & 1) { pipe->readers++; pipe->reader_generation++; }
-            if (direction & 2) { pipe->writers++; pipe->writer_generation++; }
+            if (direction & 2) {
+                __atomic_store_n(&pipe->writers,pipe->writers+1,__ATOMIC_RELAXED);
+                pipe->writer_generation++;
+            }
             if (direction==KERNEL_PIPE_ENDPOINT_READ && !pipe->writers && (flags & KERNEL_PIPE_NONBLOCK))
                 *observed_writers=pipe->writer_generation;
         }

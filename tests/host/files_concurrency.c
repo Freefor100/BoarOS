@@ -301,7 +301,7 @@ enum kernel_heap_status __wrap_kernel_heap_allocate_zeroed(struct kernel_heap *h
     if (fail_growth && size==sizeof(struct kernel_file_slot) && count>32) {
         fail_growth=0; return KERNEL_HEAP_STATUS_EMPTY;
     }
-    if (fail_bitmap && size==sizeof(uint64_t) &&
+    if (fail_bitmap && size==sizeof(struct kernel_fd_bits) &&
         count==KERNEL_FILES_BITMAP_WORDS(KERNEL_FILES_MAX_CAPACITY)) {
         fail_bitmap=0; return KERNEL_HEAP_STATUS_EMPTY;
     }

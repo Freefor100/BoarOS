@@ -64,7 +64,10 @@ struct kernel_open_file_description {
     uint8_t kind;
     uint8_t vfs_closed;
     uint8_t notify_opened;
-    uint8_t pipe_endpoint;
+    union {
+        uint8_t pipe_endpoint;
+        uint8_t unix_socket; /* Immutable once the endpoint is attached. */
+    };
     uint8_t pipe_endpoint_closed;
     uint8_t device_opened;
     uint8_t generated_ready;

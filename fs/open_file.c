@@ -1206,6 +1206,7 @@ enum kernel_open_file_status kernel_open_file_create_socket(
     file->file.mode = KERNEL_VFS_S_IFSOCK | UINT32_C(0000777);
     file->open_flags = flags;
     file->socket = socket;
+    file->unix_socket = socket && kernel_socket_is_unix(socket);
     do {
         file->proc_identity = __atomic_fetch_add(&next_socket_proc_identity,1,__ATOMIC_RELAXED);
     } while (!file->proc_identity);
@@ -1222,6 +1223,7 @@ void kernel_open_file_take_socket(struct kernel_open_file_description *file,
         file->socket || file->references != 1U || !owner || !*owner)
         __builtin_trap();
     file->socket = *owner;
+    file->unix_socket = kernel_socket_is_unix(*owner);
     kernel_socket_attach_file(*owner, file);
     *owner = 0;
 }
@@ -1616,7 +1618,7 @@ enum kernel_open_file_status kernel_open_file_release_recycle(
     struct kernel_open_file_description *file=*owner;
     if (!file->heap) return KERNEL_OPEN_FILE_STATUS_STATE;
     uint32_t references=__atomic_load_n(&file->references,__ATOMIC_ACQUIRE);
-    int unix_file=file->kind==KERNEL_OPEN_FILE_KIND_SOCKET && kernel_socket_is_unix(file->socket);
+    int unix_file=file->kind==KERNEL_OPEN_FILE_KIND_SOCKET && file->unix_socket;
     int local=1;
     for (;;) {
         if (references==UINT32_MAX) return KERNEL_OPEN_FILE_STATUS_STATE;

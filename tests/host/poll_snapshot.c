@@ -11,10 +11,13 @@ static void arch_interrupt_restore(uintptr_t saved) { (void)saved; }
 #define POLL_SOURCE "../../fs/files/poll.c"
 #endif
 #include POLL_SOURCE
+#include "../../fs/files/table.c"
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"poll line %d: %s\n",__LINE__,#x); exit(1); } } while (0)
 #include "../../fs/open_file_internal.h"
 #include "../../kernel/sched/private.h"
 static struct kernel_open_file_description target;
+static struct kernel_open_file_description regular = {.kind = KERNEL_OPEN_FILE_KIND_REGULAR};
+static struct kernel_event_fd counter = {.file.kind = KERNEL_OPEN_FILE_KIND_EVENTFD};
 static struct kernel_wait_queue queue;
 static unsigned polls, binds, parks, finishes, refs, live, initialized, allocs;
 static size_t allocated_bytes;
@@ -22,17 +25,24 @@ static int readable, at_bind, at_park, signalled, stale_hint, spurious;
 static unsigned hints;
 static unsigned service_entries, service_exits;
 static int target_cpu0;
-static int fd_closed, close_after_scan, sparse_fd;
-static unsigned repins;
+static int close_after_scan, replace_after_scan, fail_alloc;
+static unsigned table_locked, scans, pins, allocations;
+static struct kernel_file_slot slots[1024];
+static struct kernel_fd_bits indexed[16];
+static struct kernel_files_record record = {.bits = indexed, .slots = slots, .statistics.capacity = 1024};
+static struct kernel_heap heap;
+static struct kernel_files live_files = {
+    .state = KERNEL_FILES_LIVE, .heap = &heap, .record = &record
+};
 int kernel_open_file_poll_requires_cpu0(const struct kernel_open_file_description *f)
-{ CHECK(f==&target);return target_cpu0; }
-static enum kernel_open_file_kind target_kind;
+{ CHECK(f==&target || f==&counter.file);return target_cpu0; }
+
 const uint64_t *kernel_signal_fd_mask(struct kernel_open_file_description *f)
-{ CHECK(f==&target && target_kind!=KERNEL_OPEN_FILE_KIND_SIGNALFD);return 0; }
+{ CHECK(f==&target && target.kind!=KERNEL_OPEN_FILE_KIND_SIGNALFD);return 0; }
 enum kernel_open_file_kind kernel_open_file_kind(const struct kernel_open_file_description *f)
-{ CHECK(f==&target);return target_kind; }
+{ CHECK(f==&target || f==&counter.file);return f->kind; }
 struct kernel_socket *kernel_open_file_socket(struct kernel_open_file_description *f)
-{ CHECK(f==&target && refs && target_kind==KERNEL_OPEN_FILE_KIND_SOCKET);return (void *)&target; }
+{ CHECK(f==&target && refs && target.kind==KERNEL_OPEN_FILE_KIND_SOCKET);return (void *)&target; }
 struct kernel_wait_queue *kernel_socket_wait_queue(struct kernel_socket *socket)
 { CHECK(socket==(void *)&target);return &queue; }
 static uint64_t now_ns = 1000, wait_deadline;
@@ -40,30 +50,43 @@ void kernel_service_scope_begin(struct kernel_service_scope *scope)
 { CHECK(!scope->entered);scope->entered=1;service_entries++; }
 void kernel_service_scope_end(struct kernel_service_scope *scope)
 { if(scope->entered){service_exits++;scope->entered=0;} }
-int kernel_files_is_live(const struct kernel_files *f) { return f != NULL; }
-static int fd_is_open(int fd)
-{ return !fd_closed && (fd == 7 || fd == sparse_fd); }
-void kernel_files_pin_poll(struct kernel_files *files, struct poll_active *active, uint32_t count)
+void kernel_raw_lock_acquire(struct kernel_raw_lock *lock, struct kernel_raw_guard *guard)
 {
-    (void)files;
-    repins++;
-    for (uint32_t i = 0; i < count; i++) {
-        if (!fd_is_open(active[i].pfd->fd)) continue;
-        active[i].file = &target;
-        refs++;
-    }
+    CHECK(lock == &record.metadata_lock && !table_locked && !guard->lock);
+    guard->lock = lock;
+    table_locked = 1;
+    scans++;
 }
+void kernel_raw_lock_release(struct kernel_raw_guard *guard)
+{
+    CHECK(guard->lock == &record.metadata_lock && table_locked);
+    table_locked = 0;
+    guard->lock = NULL;
+    if (close_after_scan) memset(slots, 0, sizeof(slots));
+    if (replace_after_scan) slots[replace_after_scan].description = &regular;
+}
+enum kernel_open_file_status kernel_open_file_acquire(struct kernel_open_file_description *f)
+{ CHECK((f==&target || f==&counter.file) && table_locked);refs++;pins++;return KERNEL_OPEN_FILE_STATUS_OK; }
 enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_description **out)
-{ CHECK(*out==&target && refs);refs--;*out=NULL;return KERNEL_OPEN_FILE_STATUS_OK; }
+{ CHECK((*out==&target || *out==&counter.file) && refs && !table_locked);refs--;*out=NULL;return KERNEL_OPEN_FILE_STATUS_OK; }
 uint32_t kernel_open_file_poll(struct kernel_open_file_description *f,uint32_t requested,struct kernel_wait_queue **out)
-{ CHECK(f==&target);CHECK(target_kind!=KERNEL_OPEN_FILE_KIND_EPOLL || !live);polls++;if(out)*out=&queue;
-  if (target_kind==KERNEL_OPEN_FILE_KIND_REGULAR)
+{ CHECK(refs && !table_locked);polls++;if(out)*out=&queue;
+  if (f==&counter.file) return kernel_event_counter_snapshot(f);
+  CHECK(f==&target && (target.kind!=KERNEL_OPEN_FILE_KIND_EPOLL || !live));
+  if (target.kind==KERNEL_OPEN_FILE_KIND_PATH) return KERNEL_POLLNVAL;
+  if (target.kind==KERNEL_OPEN_FILE_KIND_REGULAR)
       return KERNEL_POLLIN|KERNEL_POLLRDNORM|KERNEL_POLLOUT|KERNEL_POLLWRNORM;
   return readable?(requested&(KERNEL_POLLIN|KERNEL_POLLRDNORM)):0; }
 uint32_t kernel_socket_poll_mask(struct kernel_socket *socket,uint32_t mask,struct kernel_wait_queue **out)
 { CHECK(socket==(void *)&target);return kernel_open_file_poll(&target,mask,out); }
+void kernel_socket_poll_batch(struct kernel_socket_poll_entry *entries,unsigned count)
+{
+    CHECK(count && count <= KERNEL_SOCKET_POLL_BATCH && !table_locked);
+    for(unsigned i=0;i<count;++i)
+        entries[i].ready=kernel_socket_poll_mask(entries[i].socket,entries[i].mask,NULL);
+}
 int kernel_epoll_wait_pending(struct kernel_open_file_description *f,struct kernel_wait_queue **out)
-{ CHECK(f==&target && target_kind==KERNEL_OPEN_FILE_KIND_EPOLL && live);if(out)*out=&queue;hints++;if(!out && stale_hint){stale_hint--;return 1;}return readable; }
+{ CHECK(f==&target && target.kind==KERNEL_OPEN_FILE_KIND_EPOLL && live);if(out)*out=&queue;hints++;if(!out && stale_hint){stale_hint--;return 1;}return readable; }
 void kernel_wait_node_init(struct kernel_wait_node *n,struct kernel_task *t)
 { initialized++;*n=(struct kernel_wait_node){.task=t}; }
 enum kernel_scheduler_status kernel_wait_prepare(struct kernel_wait_queue *q,uint64_t d,int i,struct kernel_wait_token *t)
@@ -88,8 +111,8 @@ enum kernel_scheduler_status kernel_wait_park(const struct kernel_wait_token *t,
     (void)t;
     CHECK(live==1);
     parks++;
-    if (at_park) readable=1;
-    int notified=at_park || (at_bind && target_kind==KERNEL_OPEN_FILE_KIND_SOCKET) || spurious;
+    if (at_park) readable=counter.count=1;
+    int notified=at_park || (at_bind && target.kind==KERNEL_OPEN_FILE_KIND_SOCKET) || spurious;
     *r=signalled?KERNEL_WAIT_SIGNALLED:(notified?KERNEL_WAIT_WOKEN:KERNEL_WAIT_TIMEOUT);
     if (spurious) spurious--;
     if (*r==KERNEL_WAIT_TIMEOUT && wait_deadline>now_ns) now_ns=wait_deadline;
@@ -110,49 +133,33 @@ enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *mm,void *to,u
 { (void)mm;*copied=0;if(from<4096)return KERNEL_UACCESS_STATUS_FAULT;memcpy(to,(void *)(uintptr_t)from,n);*copied=n;return KERNEL_UACCESS_STATUS_OK; }
 enum kernel_uaccess_status kernel_copy_to_user(struct kernel_mm *mm,uint64_t to,const void *from,size_t n,size_t *copied)
 { (void)mm;*copied=0;if(to<4096)return KERNEL_UACCESS_STATUS_FAULT;memcpy((void *)(uintptr_t)to,from,n);*copied=n;return KERNEL_UACCESS_STATUS_OK; }
-int kernel_files_poll_immediate(struct kernel_files *files,struct kernel_pollfd *fds,uint32_t count)
-{ (void)files;(void)fds;return count ? -1 : 0; }
-int kernel_files_scan_select(struct kernel_files *files,unsigned nfds,const uint64_t *readfds,
-    const uint64_t *writefds,const uint64_t *exceptfds,unsigned *count,int *ready,
-    uint64_t *out_read,uint64_t *out_write,bool immediate,
-    struct kernel_open_file_description **small_snapshot)
-{
-    (void)files;
-    *count = 0;
-    *ready = 0;
-    for (unsigned fd = 0; fd < nfds; fd++) {
-        unsigned word = fd / 64U;
-        uint64_t bit = UINT64_C(1) << (fd % 64U);
-        if (!((readfds[word] | writefds[word] | exceptfds[word]) & bit)) continue;
-        if (!fd_is_open((int)fd)) return -KERNEL_EBADF;
-        (*count)++;
-        *ready += !!(readfds[word] & bit) + !!(writefds[word] & bit);
-    }
-    if (*count && target_kind != KERNEL_OPEN_FILE_KIND_REGULAR) *ready = -1;
-    if (*ready>0) {
-        memcpy(out_read,readfds,8*KERNEL_FILES_BITMAP_WORDS(nfds));
-        memcpy(out_write,writefds,8*KERNEL_FILES_BITMAP_WORDS(nfds));
-    }
-    if (small_snapshot && (*ready<0 || (!immediate && !*ready)) && *count <= KERNEL_POLL_STACK_CAPACITY) {
-        for (unsigned i = 0; i < *count; i++) {
-            small_snapshot[i] = &target;
-            refs++;
-        }
-    }
-    if (close_after_scan) fd_closed=1;
-    return 0;
-}
 enum kernel_heap_status kernel_heap_allocate(struct kernel_heap *h,size_t n,void **out)
-{ (void)h;*out=malloc(n);CHECK(*out);allocs++;allocated_bytes=n;return KERNEL_HEAP_STATUS_OK; }
+{ (void)h;CHECK(!table_locked);if(fail_alloc)return KERNEL_HEAP_STATUS_EMPTY;*out=malloc(n);CHECK(*out);allocs++;allocations++;allocated_bytes=n;return KERNEL_HEAP_STATUS_OK; }
 void kernel_heap_release(struct kernel_heap *h,void *p)
-{ (void)h;CHECK(allocs==1);allocs--;free(p); }
+{ (void)h;CHECK(allocs && !table_locked);allocs--;free(p); }
 static int run(struct kernel_pollfd *p,unsigned n,int immediate)
-{ struct kernel_files f={0};int ret=core_poll_run(&f,NULL,p,n,123,immediate,0,0,NULL);CHECK(!refs&&!live&&!allocs);return ret; }
+{ struct kernel_files f=live_files;int ret=core_poll_run(&f,NULL,p,n,123,immediate,0,0,NULL);CHECK(!refs&&!live&&!allocs);return ret; }
 static void reset(void)
-{ polls=binds=parks=finishes=initialized=0;allocated_bytes=0;readable=at_bind=at_park=signalled=stale_hint=spurious=0;hints=0;service_entries=service_exits=0;target_cpu0=0;target_kind=KERNEL_OPEN_FILE_KIND_PIPE;fd_closed=close_after_scan=0;sparse_fd=-1;repins=0;now_ns=1000; }
+{
+    CHECK(!refs && !allocs && !live && !table_locked);
+    polls=binds=parks=finishes=initialized=0;
+    allocated_bytes=counter.count=0;
+    readable=at_bind=at_park=signalled=stale_hint=spurious=0;
+    hints=service_entries=service_exits=target_cpu0=0;
+    target.kind=KERNEL_OPEN_FILE_KIND_PIPE;
+    target.socket=(void *)&target;
+    target.pipe = NULL;
+    target.pipe_endpoint = 0;
+    close_after_scan=replace_after_scan=fail_alloc=0;
+    scans=pins=allocations=0;
+    now_ns=1000;
+    memset(indexed, 0, sizeof(indexed));
+    memset(slots, 0, sizeof(slots));
+    slots[7].description=&target;
+}
 static void empty_waits(void)
 {
-    struct kernel_files files={0};struct kernel_mm mm={0};struct kernel_task task={0};
+    struct kernel_files files=live_files;struct kernel_mm mm={0};struct kernel_task task={0};
     struct kernel_timespec ts={0};int64_t result;
     reset();
     CHECK(!kernel_files_ppoll(&files,&mm,&task,0,0,(uintptr_t)&ts,0,0,&result) && !result);
@@ -179,11 +186,11 @@ static void empty_waits(void)
     reset();uint64_t readfds=UINT64_C(1)<<7;ts=(struct kernel_timespec){0};readable=1;
     CHECK(!kernel_files_pselect6(&files,&mm,&task,8,(uintptr_t)&readfds,0,0,(uintptr_t)&ts,0,&result) && result==1);
     CHECK(!service_entries && !service_exits && readfds==(UINT64_C(1)<<7) && !refs && !live && !allocs);
-    reset();target_kind=KERNEL_OPEN_FILE_KIND_SOCKET;readable=close_after_scan=1;
+    reset();target.kind=KERNEL_OPEN_FILE_KIND_SOCKET;readable=close_after_scan=1;
     CHECK(!kernel_files_pselect6(&files,&mm,&task,8,(uintptr_t)&readfds,0,0,0,0,&result) && result==1);
-    CHECK(fd_closed && polls==1 && !initialized && !refs && readfds==(UINT64_C(1)<<7));
+    CHECK(!slots[7].description && polls==1 && !initialized && !refs && readfds==(UINT64_C(1)<<7));
     CHECK(!kernel_files_pselect6(&files,&mm,&task,8,(uintptr_t)&readfds,0,0,0,0,&result) && result==-KERNEL_EBADF);
-    reset();target_kind=KERNEL_OPEN_FILE_KIND_REGULAR;
+    reset();target.kind=KERNEL_OPEN_FILE_KIND_REGULAR;
     readfds=UINT64_C(1)<<7;
     uint64_t writefds=readfds,exceptfds=readfds;
     CHECK(!kernel_files_pselect6(&files,&mm,&task,8,(uintptr_t)&readfds,(uintptr_t)&writefds,
@@ -226,7 +233,7 @@ static void ppoll_limit_order(void)
 
 static void select_bitmap_boundaries(void)
 {
-    struct kernel_files files = {0};
+    struct kernel_files files = live_files;
     struct kernel_mm mm = {0};
     struct kernel_task task = {0};
     const unsigned widths[] = {64, 65, 100, 128, 129};
@@ -240,8 +247,8 @@ static void select_bitmap_boundaries(void)
         int64_t result;
 
         reset();
-        sparse_fd = (int)nfds - 1;
-        target_kind = KERNEL_OPEN_FILE_KIND_REGULAR;
+        slots[nfds - 1].description = &target;
+        target.kind = KERNEL_OPEN_FILE_KIND_REGULAR;
         /* Include padding above nfds when the final word is partial. */
         readfds[last] |= high | (high << 1);
         writefds[last] = exceptfds[last] = high;
@@ -252,7 +259,7 @@ static void select_bitmap_boundaries(void)
         CHECK(writefds[last] == high && !exceptfds[last]);
         CHECK(!allocs && allocated_bytes == (nfds > 128 ? 6 * sizeof(readfds) : 0));
 
-        fd_closed = 1;
+        slots[nfds - 1].description = NULL;
         CHECK(!kernel_files_pselect6(&files, &mm, &task, nfds, 0, (uintptr_t)writefds,
               0, (uintptr_t)&zero, 0, &result) && result == -KERNEL_EBADF);
         CHECK(!allocs && !refs && !parks);
@@ -262,7 +269,7 @@ static void select_bitmap_boundaries(void)
 
 static void sparse_select_snapshot(void)
 {
-    struct kernel_files files = {0};
+    struct kernel_files files = live_files;
     struct kernel_mm mm = {0};
     struct kernel_task task = {0};
     uint64_t readfds[16] = {[0] = UINT64_C(1) << 7, [15] = UINT64_C(1) << 10};
@@ -270,11 +277,11 @@ static void sparse_select_snapshot(void)
     int64_t result;
 
     reset();
-    sparse_fd = 970;
+    slots[970].description = &target;
     readable = close_after_scan = 1;
     CHECK(!kernel_files_pselect6(&files, &mm, &task, 971, (uintptr_t)readfds, 0,
         (uintptr_t)exceptfds, 0, 0, &result) && result == 2);
-    CHECK(fd_closed && !repins && polls == 2 && !refs && !allocs);
+    CHECK(!slots[970].description && scans == 1 && polls == 2 && !refs && !allocs);
     CHECK(readfds[0] == (UINT64_C(1) << 7) && readfds[15] == (UINT64_C(1) << 10));
     CHECK(!exceptfds[15]);
 
@@ -284,12 +291,170 @@ static void sparse_select_snapshot(void)
     puts("pselect: sparse descriptors across words retain their validated snapshot");
 }
 
+static void select_pipe_read_end(void)
+{
+    struct kernel_mm mm = {0};
+    struct kernel_task task = {0};
+    struct kernel_pipe pipe = {.writers = 1};
+    struct kernel_timespec zero = {0};
+    int64_t result;
+    const uint64_t bit = 1U << 7;
+    uint64_t reads = bit;
+    reset();
+    target.pipe = &pipe;
+    target.pipe_endpoint = KERNEL_PIPE_ENDPOINT_READ;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 8, (uintptr_t)&reads,
+        0, 0, (uintptr_t)&zero, 0, &result));
+    CHECK(!result && !reads && !pins && !polls);
+
+    pipe.bytes = 1;
+    reads = bit;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 8, (uintptr_t)&reads,
+        0, 0, 0, 0, &result));
+    CHECK(result == 1 && reads == bit && !pins && !polls);
+
+    /* An empty read end must still register and recheck before sleep. */
+    pipe.bytes = 0;
+    at_bind = 1;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 8, (uintptr_t)&reads,
+        0, 0, 0, 0, &result));
+    CHECK(result == 1 && reads == bit && pins == 1 && binds == 1 && !parks && !refs);
+
+    /* The backend decides whether a closed writer produces a hangup. */
+    pipe.writers = 0;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 8, (uintptr_t)&reads,
+        0, 0, (uintptr_t)&zero, 0, &result));
+    CHECK(result == 1 && pins == 2 && !refs);
+}
+
+static void mixed_select(void)
+{
+    struct kernel_mm mm = {0};
+    struct kernel_task task = {.signal_blocked = 2};
+    uint64_t mask = 4;
+    struct kernel_sigset_argpack pack = {(uintptr_t)&mask, sizeof(mask)};
+    int64_t result;
+    const unsigned positions[] = {0, 63, 64, 99};
+    const uint64_t high = (UINT64_C(1) << 36) - 1;
+
+    for (unsigned i = 0; i < sizeof(positions) / sizeof(*positions); i++) {
+        reset();
+        unsigned fd = positions[i];
+        slots[7].description = NULL;
+        record.statistics.current_open_fds = record.next_fd = 0;
+        for (unsigned j = 0; j < 100; j++) {
+            struct kernel_open_file_description *file = &regular;
+            CHECK(!kernel_files_install_owned_locked(&live_files, j, 0, &file));
+        }
+        CHECK(indexed[0].ready == UINT64_MAX && indexed[1].ready == high);
+        CHECK(detach_fd_locked(&live_files, fd) == &regular);
+        struct kernel_open_file_description *file = &target;
+        CHECK(!kernel_files_install_owned_locked(&live_files, fd, 0, &file));
+        CHECK(!(indexed[fd / 64].ready & (UINT64_C(1) << (fd % 64))));
+        uint64_t reads[2] = {UINT64_MAX, high}, writes[2] = {UINT64_MAX, high};
+        uint64_t except[2] = {UINT64_MAX, high};
+        struct kernel_timespec ts = {0, 100};
+        readable = i & 1;
+        CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 100, (uintptr_t)reads,
+            (uintptr_t)writes, (uintptr_t)except, (uintptr_t)&ts, (uintptr_t)&pack, &result));
+        CHECK(result == 198 + readable && !except[0] && !except[1]);
+        uint64_t bit = UINT64_C(1) << (fd % 64);
+        CHECK(writes[fd / 64] == ((fd >= 64 ? high : UINT64_MAX) & ~bit));
+        CHECK(reads[fd / 64] == (writes[fd / 64] | (readable ? bit : 0)));
+        CHECK(reads[1 - fd / 64] == (fd >= 64 ? UINT64_MAX : high));
+        CHECK(writes[1 - fd / 64] == reads[1 - fd / 64]);
+        CHECK(pins == 1 && polls == 1 && !initialized && !parks && !allocated_bytes);
+        CHECK(!refs && ts.tv_nsec == 100 && task.signal_blocked == 2);
+    }
+
+    /* Reusing the slot that triggered growth cannot replace its pinned file. */
+    reset();
+    uint64_t reads[2] = {UINT64_MAX, high};
+    for (unsigned i = 0; i < 100; i++) slots[i].description = &target;
+    replace_after_scan = KERNEL_POLL_STACK_CAPACITY;
+    struct kernel_timespec zero = {0};
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 100, (uintptr_t)reads,
+        0, 0, (uintptr_t)&zero, 0, &result));
+    CHECK(!result && !reads[0] && !reads[1] && !refs && !allocs && !parks);
+    CHECK(pins == 100 && polls == 100 && slots[replace_after_scan].description == &regular);
+    CHECK(allocations == 1); /* The bitsets fit on the stack. */
+
+    reset();
+    target.kind = KERNEL_OPEN_FILE_KIND_SOCKET;
+    readable = 1;
+    reads[0] = UINT64_MAX;
+    reads[1] = high;
+    for (unsigned i = 0; i < 100; i++) slots[i].description = &target;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 100, (uintptr_t)reads,
+        0, 0, (uintptr_t)&zero, 0, &result));
+    CHECK(result == 100 && reads[0] == UINT64_MAX && reads[1] == high);
+    CHECK(pins == 100 && polls == 100 && allocations == 1 && !refs && !allocs);
+
+    /* A late bad slot suppresses all output, including directly ready bits. */
+    reset();
+    reads[0] = UINT64_MAX;
+    for (unsigned i = 0; i < 63; i++) slots[i].description = i ? &target : &regular;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 64, (uintptr_t)reads,
+        0, 0, 0, (uintptr_t)&pack, &result));
+    CHECK(result == -KERNEL_EBADF && reads[0] == UINT64_MAX && task.signal_blocked == 2);
+    CHECK(!polls && !refs && !allocs && pins == 62);
+
+    fail_alloc = 1;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 63, (uintptr_t)reads,
+        0, 0, 0, (uintptr_t)&pack, &result));
+    CHECK(result == -KERNEL_ENOMEM && !polls && !refs && !allocs && task.signal_blocked == 2);
+
+    /* A path-only description still goes through the invalid-event mapping. */
+    reset();
+    slots[0].description = &regular;
+    target.kind = KERNEL_OPEN_FILE_KIND_PATH;
+    reads[0] = (1U << 7) | 1;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 8, (uintptr_t)reads,
+        0, 0, 0, 0, &result));
+    CHECK(result == 2 && reads[0] == ((1U << 7) | 1));
+    CHECK(pins == 1 && polls == 1 && !refs && !parks);
+
+    reset();
+    slots[0].description = &regular;
+    reads[0] = 1U << 7;
+    uint64_t except = 1;
+    struct kernel_timespec timeout = {0, 100};
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 8, (uintptr_t)reads,
+        0, (uintptr_t)&except, (uintptr_t)&timeout, (uintptr_t)&pack, &result));
+    CHECK(!result && !reads[0] && !except && !timeout.tv_nsec && task.signal_blocked == 2);
+    CHECK(pins == 1 && binds == 1 && parks == 1 && finishes == 1 && !refs);
+
+    reset();
+    slots[0].description = &regular;
+    slots[7].description = &counter.file;
+    reads[0] = 1U << 7;
+    except = 1;
+    at_park = 1;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 8, (uintptr_t)reads,
+        0, (uintptr_t)&except, 0, (uintptr_t)&pack, &result));
+    CHECK(result == 1 && reads[0] == (1U << 7) && !except && task.signal_blocked == 2);
+    CHECK(pins == 1 && binds == 1 && parks == 1 && finishes == 1 && !refs);
+
+    reset();
+    slots[0].description = &regular;
+    except = 1;
+    signalled = 1;
+    CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 8, (uintptr_t)reads,
+        0, (uintptr_t)&except, 0, (uintptr_t)&pack, &result));
+    CHECK(result == -KERNEL_EINTR && reads[0] == (1U << 7) && except == 1);
+    CHECK(pins == 1 && binds == 1 && parks == 1 && finishes == 1 && !refs);
+    CHECK(task.signal_blocked == mask); /* restoration deferred to signal delivery */
+    puts("pselect: mixed masks, pinned growth, error unwind, counter wake and signal passed");
+}
+
 int main(void)
 {
     empty_waits();
     ppoll_limit_order();
     select_bitmap_boundaries();
     sparse_select_snapshot();
+    mixed_select();
+    select_pipe_read_end();
     struct kernel_pollfd p[5];
     reset();p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};readable=1;
     CHECK(run(p,1,0)==1 && p[0].revents==KERNEL_POLLIN);
@@ -310,28 +475,28 @@ int main(void)
     reset();p[0]=(struct kernel_pollfd){-1,KERNEL_POLLIN,123};p[1]=(struct kernel_pollfd){8,KERNEL_POLLIN,123};
     CHECK(run(p,2,0)==1 && p[0].revents==0 && p[1].revents==KERNEL_POLLNVAL && !polls&&!parks);
     for (unsigned i=0;i<2;i++) {
-        reset();target_kind=i?KERNEL_OPEN_FILE_KIND_EPOLL:KERNEL_OPEN_FILE_KIND_SOCKET;
+        reset();target.kind=i?KERNEL_OPEN_FILE_KIND_EPOLL:KERNEL_OPEN_FILE_KIND_SOCKET;
         p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};at_park=1;
         CHECK(run(p,1,0)==1 && finishes==1);
         if (!i) CHECK(polls==2);
-        reset();target_kind=i?KERNEL_OPEN_FILE_KIND_EPOLL:KERNEL_OPEN_FILE_KIND_SOCKET;
+        reset();target.kind=i?KERNEL_OPEN_FILE_KIND_EPOLL:KERNEL_OPEN_FILE_KIND_SOCKET;
         p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};at_bind=1;
         CHECK(run(p,1,0)==1 && finishes==1 && parks==!i);
         if (!i) CHECK(polls==2 && binds==1);
     }
     CHECK(hints==2 && polls==2);
-    reset();target_kind=KERNEL_OPEN_FILE_KIND_SOCKET;spurious=1;
+    reset();target.kind=KERNEL_OPEN_FILE_KIND_SOCKET;spurious=1;
     p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};
     CHECK(run(p,1,0)==0 && !p[0].revents);
     CHECK(polls==3 && binds==2 && parks==2 && finishes==2);
-    reset();target_kind=KERNEL_OPEN_FILE_KIND_SOCKET;signalled=1;
+    reset();target.kind=KERNEL_OPEN_FILE_KIND_SOCKET;signalled=1;
     p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};
     CHECK(run(p,1,0)==-KERNEL_EINTR && polls==1 && finishes==1);
-    reset();target_kind=KERNEL_OPEN_FILE_KIND_EPOLL;stale_hint=1;
+    reset();target.kind=KERNEL_OPEN_FILE_KIND_EPOLL;stale_hint=1;
     p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};
     CHECK(run(p,1,0)==0 && !p[0].revents && parks==1 && finishes==2 && polls==3);
     CHECK(hints==4);
-    reset();target_kind=KERNEL_OPEN_FILE_KIND_EPOLL;at_bind=1;
+    reset();target.kind=KERNEL_OPEN_FILE_KIND_EPOLL;at_bind=1;
     p[0]=(struct kernel_pollfd){7,KERNEL_POLLRDNORM,0};
     CHECK(run(p,1,0)==1 && p[0].revents==KERNEL_POLLRDNORM && !parks && finishes==1);
     puts("poll snapshots: ready, immediate, register/recheck, wake, timeout, signal, invalid passed");

@@ -5236,6 +5236,20 @@ static void tcp_readiness_direction(void)
     CHECK(write_buffer(client,"ab",2,0)==2);
     CHECK(server->rx_bytes==2 && reads==1 && !writes);
     CHECK(kernel_socket_poll_mask(server,KERNEL_POLLIN,NULL)==KERNEL_POLLIN);
+    struct kernel_socket *a=NULL,*b=NULL;
+    CHECK(!kernel_socket_pair(&test_heap,SOCKET_STREAM,&a,&b));
+    struct kernel_socket_poll_entry batch[] = {
+        {a,KERNEL_POLLIN,0}, {b,KERNEL_POLLOUT,0},
+        {server,KERNEL_POLLIN,0}, {client,KERNEL_POLLIN,0},
+        {a,KERNEL_POLLOUT,0}, {a,KERNEL_POLLIN,0}
+    };
+    unsigned before_batch=state_acquires;
+    kernel_socket_poll_batch(batch,sizeof(batch)/sizeof(batch[0]));
+    CHECK(state_acquires==before_batch+2);
+    for (unsigned i=0;i<sizeof(batch)/sizeof(batch[0]);++i)
+        CHECK(batch[i].ready==kernel_socket_poll_mask(batch[i].socket,batch[i].mask,NULL));
+    kernel_socket_destroy(a);
+    kernel_socket_destroy(b);
 
     struct kernel_socket_protocol_scope scope;
     kernel_socket_protocol_enter(&scope);
