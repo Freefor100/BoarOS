@@ -869,7 +869,7 @@ static int check_tlbi_range(struct physical_page_allocator *allocator)
 static int check_native_user_copy(struct physical_page_allocator *allocator)
 {
     const uint64_t address = 0x40000, end = address + BOAROS_PAGE_SIZE;
-    const unsigned prefixes[] = {1, 7, 8, 16, 24, 25, 32};
+    const unsigned prefixes[] = {1, 7, 8, 16, 24, 25, 32, 40, 48, 56, 63, 64, 72};
     struct arch_mmu_user_space space = {0};
     uint64_t pages = physical_page_available(allocator);
     uint64_t previous = arch_mmu_current_context();
@@ -877,26 +877,36 @@ static int check_native_user_copy(struct physical_page_allocator *allocator)
     unsigned char *page = map_zeroed_page(&space, address, ARCH_MMU_READ | ARCH_MMU_WRITE);
     if (!page || arch_mmu_switch_context(test_context(&space))) return 0;
     unsigned char *limit = page + BOAROS_PAGE_SIZE;
-    _Alignas(8) unsigned char storage[48];
+    enum { span = 80 };
+    _Alignas(8) unsigned char storage[span + 8];
     unsigned char *buffer = storage + 1; /* Unaligned kernel operand. */
 
     for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
         unsigned prefix = prefixes[i];
         void *user = (void *)(uintptr_t)(end - prefix);
-        memset(limit - 40, 0x12, 40);
-        memset(buffer, 0x34, 40);
-        struct aarch64_uaccess_result result = aarch64_copy_from_user(buffer, user, 40);
-        if (!aarch64_uaccess_fault_retryable(result.cause) || result.remaining != 40 - prefix)
+        memset(limit - span, 0x12, span);
+        memset(buffer, 0x34, span);
+        struct aarch64_uaccess_result result = aarch64_copy_from_user(buffer, user, span);
+        if (!aarch64_uaccess_fault_retryable(result.cause) || result.remaining != span - prefix)
             return 0;
-        for (unsigned j = 0; j < 40; ++j)
+        for (unsigned j = 0; j < span; ++j)
             if (buffer[j] != (j < prefix ? 0x12 : 0x34)) return 0;
 
-        memset(buffer, 0x56, 40);
-        result = aarch64_copy_to_user(user, buffer, 40);
-        if (!aarch64_uaccess_fault_retryable(result.cause) || result.remaining != 40 - prefix)
+        memset(buffer, 0x56, span);
+        result = aarch64_copy_to_user(user, buffer, span);
+        if (!aarch64_uaccess_fault_retryable(result.cause) || result.remaining != span - prefix)
             return 0;
-        for (unsigned j = 0; j < 40; ++j)
-            if ((limit - 40)[j] != (j < 40 - prefix ? 0x12 : 0x56)) return 0;
+        for (unsigned j = 0; j < span; ++j)
+            if ((limit - span)[j] != (j < span - prefix ? 0x12 : 0x56)) return 0;
+    }
+    for (unsigned n = 0; n < 8; ++n) {
+        memset(limit - 8, 1, 8);
+        (limit - 8)[n] = 0;
+        memset(buffer, 0x34, span);
+        struct aarch64_uaccess_result r = aarch64_copy_string_from_user(
+            (char *)buffer, (const char *)(uintptr_t)(end - 8), span);
+        if (r.cause || r.remaining != span - n || memcmp(buffer, limit - 8, n + 1) ||
+            buffer[n + 1] != 0x34) return 0;
     }
 
     memset(limit - 24, 'x', 24);

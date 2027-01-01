@@ -612,17 +612,6 @@ static inline __attribute__((always_inline)) enum kernel_syscall_status scalar_i
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
-#if defined(__aarch64__)
-int64_t kernel_syscall_direct_io(struct kernel_task *caller, uint64_t number, const uint64_t args[4])
-{
-    struct kernel_syscall_result result;
-    bool writing = number == LINUX_SYSCALL_WRITE || number == LINUX_SYSCALL_PWRITE64;
-    if (scalar_io(caller, args, &result, writing, number >= LINUX_SYSCALL_PREAD64))
-        __builtin_trap();
-    return result.value;
-}
-#endif
-
 enum kernel_syscall_status syscall_handle_read(struct kernel_task *caller,
     const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
 { return scalar_io(caller,request->arguments,decoded,false,false); }
@@ -785,67 +774,33 @@ enum kernel_syscall_status syscall_handle_lseek(
     return KERNEL_SYSCALL_STATUS_OK;
 }
 
-enum kernel_syscall_status syscall_handle_fstat(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded)
-{
-    struct kernel_files *files;
-    struct kernel_mm *mm;
-    int64_t linux_result;
-    enum kernel_task_status task_status;
-
-    task_status = borrow_io_resources(caller, &files, &mm, NULL);
-    if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
-        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-        decoded->value = -KERNEL_EBADF;
-        return KERNEL_SYSCALL_STATUS_OK;
-    }
-    if (task_status != KERNEL_TASK_STATUS_OK ||
-        kernel_files_fstat(files,
-                           mm,
-                           (int64_t)request->arguments[0],
-                           request->arguments[1],
-                           &linux_result) != KERNEL_FILES_STATUS_OK) {
-        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    }
-    decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    decoded->value = linux_result;
-    return KERNEL_SYSCALL_STATUS_OK;
-}
-
-enum kernel_syscall_status syscall_handle_newfstatat(
-    struct kernel_task *caller,
-    const struct kernel_syscall_request *request,
-    struct kernel_syscall_result *decoded)
+static inline enum kernel_syscall_status stat_args(struct kernel_task *caller,
+    const uint64_t *args, struct kernel_syscall_result *decoded, bool named)
 {
     struct kernel_files *files;
     const struct kernel_fs_context *fs;
     struct kernel_mm *mm;
-    int64_t linux_result;
-    enum kernel_task_status task_status;
-
-    task_status = borrow_io_resources(caller, &files, &mm, &fs);
-    if (task_status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
-        decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+    enum kernel_task_status status = borrow_io_resources(caller, &files, &mm, named ? &fs : NULL);
+    decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
+    if (status == KERNEL_TASK_STATUS_RESOURCE_UNAVAILABLE) {
         decoded->value = -KERNEL_EBADF;
         return KERNEL_SYSCALL_STATUS_OK;
     }
-    if (task_status != KERNEL_TASK_STATUS_OK ||
-        kernel_files_fstatat(files,
-                             fs,
-                             mm,
-                             (int32_t)request->arguments[0],
-                             request->arguments[1],
-                             request->arguments[2],
-                             (uint32_t)request->arguments[3],
-                             &linux_result) != KERNEL_FILES_STATUS_OK) {
-        return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
-    }
-    decoded->action = KERNEL_SYSCALL_ACTION_RETURN;
-    decoded->value = linux_result;
-    return KERNEL_SYSCALL_STATUS_OK;
+    if (status) return KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT;
+    enum kernel_files_status result = named ?
+        kernel_files_fstatat(files, fs, mm, (int32_t)args[0], args[1], args[2],
+                             (uint32_t)args[3], &decoded->value) :
+        kernel_files_fstat(files, mm, (int64_t)args[0], args[1], &decoded->value);
+    return result ? KERNEL_SYSCALL_STATUS_INVALID_ARGUMENT : KERNEL_SYSCALL_STATUS_OK;
 }
+
+enum kernel_syscall_status syscall_handle_fstat(struct kernel_task *caller,
+    const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
+{ return stat_args(caller, request->arguments, decoded, false); }
+
+enum kernel_syscall_status syscall_handle_newfstatat(struct kernel_task *caller,
+    const struct kernel_syscall_request *request, struct kernel_syscall_result *decoded)
+{ return stat_args(caller, request->arguments, decoded, true); }
 
 enum kernel_syscall_status syscall_handle_statx(struct kernel_task *caller,
     const struct kernel_syscall_request *request,struct kernel_syscall_result *decoded)
@@ -1425,22 +1380,26 @@ enum kernel_syscall_status syscall_handle_close(
     return close_fd_arg(caller,(int64_t)request->arguments[0],decoded);
 }
 
-#if (defined(__loongarch__) || defined(__riscv)) && !BOAROS_COST_DIAGNOSTICS
+#if (defined(__loongarch__) || defined(__riscv) || defined(__aarch64__)) && !BOAROS_COST_DIAGNOSTICS
 int64_t kernel_syscall_direct_file(struct kernel_task *caller, uint64_t number, const uint64_t args[4])
 {
     struct kernel_syscall_result result;
     enum kernel_syscall_status status;
     if (number==LINUX_SYSCALL_FCNTL) {
         uint32_t cmd=(uint32_t)args[1];
-        if (cmd==KERNEL_FILES_F_GETFL || cmd==KERNEL_FILES_F_GETFD || cmd==KERNEL_FILES_F_CREATED_QUERY)
+        if (kernel_syscall_query_flags(cmd))
             return kernel_files_current_flags(&caller->files,args[0],cmd);
         status=fcntl_args(caller,args,&result);
     } else if (number==LINUX_SYSCALL_OPENAT)
         status=openat_args(caller,args,&result,false);
     else if (number==LINUX_SYSCALL_CLOSE)
         status=close_fd_arg(caller,(int64_t)args[0],&result);
+    else if (number == LINUX_SYSCALL_NEWFSTATAT || number == LINUX_SYSCALL_FSTAT)
+        status = stat_args(caller, args, &result, number == LINUX_SYSCALL_NEWFSTATAT);
     else
-        status=scalar_io(caller,args,&result,number==LINUX_SYSCALL_WRITE,false);
+        status = scalar_io(caller, args, &result,
+            number == LINUX_SYSCALL_WRITE || number == LINUX_SYSCALL_PWRITE64,
+            number >= LINUX_SYSCALL_PREAD64);
     if (status) __builtin_trap();
     return result.value;
 }

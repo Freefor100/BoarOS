@@ -24,7 +24,6 @@
     /* No single user access crosses a 4 KiB page boundary. */
     tst     \user, #7
     b.ne    .Lbyte\@
-#if BOAROS_MAX_CPUS > 1
     .if \to_user
     cmp     x2, #64
     b.lo    .Lgroup32\@
@@ -57,7 +56,6 @@
     add     x2, x2, #64
 .Lgroup32\@:
     .endif
-#endif
     cmp     x2, #32
     b.lo    .Lwords\@
     /* Bias the count by one group so the loop can subtract and test
@@ -158,7 +156,6 @@
     mov     x0, x2
     mov     x1, x9
     ret
-#if BOAROS_MAX_CPUS > 1
     .if \to_user
     /* x2 excludes the current group. Add the stores from the fault onward. */
     .irp n,0,8,16,24,32,40,48,56
@@ -170,7 +167,6 @@
 .Lwide_fault_done:
     b .Lfault\@
     .endif
-#endif
     .size   \name, . - \name
     recover .Lbulk0\@, .Lbulk_fault\@
     recover .Lbulk8\@, .Lpartial8\@
@@ -198,12 +194,30 @@ aarch64_copy_string_from_user:
     ldtr    x3, [x1]
     sub     x4, x3, x5
     bic     x4, x4, x3
-    tst     x4, x6
-    b.ne    .Lstring_byte
+    ands    x4, x4, x6
+    b.ne    .Lstring_last
     str     x3, [x0], #8
     add     x1, x1, #8
     sub     x2, x2, #8
     b       .Lstring_next
+.Lstring_last:
+    /* A borrow can mark a byte after the first zero. Only the lowest
+     * marked lane matters on little-endian AArch64. Use the word already
+     * read and store exactly the prefix plus NUL, even at the page end. */
+    rbit    x4, x4
+    clz     x4, x4
+    lsr     x4, x4, #3
+    sub     x2, x2, x4
+    tbz     x4, #2, 1f
+    str     w3, [x0], #4
+    lsr     x3, x3, #32
+1:  tbz     x4, #1, 2f
+    strh    w3, [x0], #2
+    lsr     x3, x3, #16
+2:  tbz     x4, #0, 3f
+    strb    w3, [x0], #1
+3:  strb    wzr, [x0]
+    b       .Lstring_done
 .Lstring_byte:
     ldtrb   w3, [x1]
     strb    w3, [x0], #1

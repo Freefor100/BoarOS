@@ -12,19 +12,15 @@
 #define LINUX_SYSCALL_WRITE 64U
 #define LINUX_SYSCALL_PREAD64 67U
 #define LINUX_SYSCALL_PWRITE64 68U
+#define LINUX_SYSCALL_NEWFSTATAT 79U
+#define LINUX_SYSCALL_FSTAT 80U
 #define LINUX_SYSCALL_CLOCK_GETTIME 113U
 #define LINUX_SYSCALL_CLOCK_GETRES 114U
 
-/* Scalar queries read an installed slot. Other commands can sleep, copy
- * user memory or allocate descriptors and must retain the full request. */
-static inline bool kernel_syscall_can_query_flags(const struct kernel_task *task,
-    bool traced, uint64_t number, uint32_t command)
+static inline bool kernel_syscall_query_flags(uint32_t command)
 {
-    return number == LINUX_SYSCALL_FCNTL &&
-        (command == KERNEL_FILES_F_GETFD || command == KERNEL_FILES_F_GETFL ||
-         command == KERNEL_FILES_F_CREATED_QUERY) &&
-        !traced && !__atomic_load_n(&task->seccomp_mode,__ATOMIC_RELAXED) &&
-        !kernel_bpf_trace_active();
+    return command == KERNEL_FILES_F_GETFD || command == KERNEL_FILES_F_GETFL ||
+        command == KERNEL_FILES_F_CREATED_QUERY;
 }
 
 /* Both queries return a scalar status and only consume two arguments.
@@ -40,30 +36,26 @@ enum kernel_syscall_status kernel_syscall_read_clock(struct kernel_task *caller,
     uint64_t number, int32_t clock, uint64_t address, struct kernel_syscall_result *result);
 
 
-/* These four calls only consume the first three or four argument registers.
- * A filter or trace hook may need the complete request or replace it. */
-static inline bool kernel_syscall_can_direct_io(struct kernel_task *task,
+/* All architectures can use the four saved argument registers directly.
+ * Filtering and tracing still receive the complete entry snapshot. */
+static inline bool kernel_syscall_can_direct_file(const struct kernel_task *task,
     bool traced, uint64_t number)
 {
-    bool scalar = (number - LINUX_SYSCALL_READ <= LINUX_SYSCALL_WRITE - LINUX_SYSCALL_READ) |
-        (number - LINUX_SYSCALL_PREAD64 <= LINUX_SYSCALL_PWRITE64 - LINUX_SYSCALL_PREAD64);
-    return scalar && !traced && !__atomic_load_n(&task->seccomp_mode, __ATOMIC_RELAXED) &&
-        !kernel_bpf_trace_active();
-}
-
-int64_t kernel_syscall_direct_io(struct kernel_task *, uint64_t number, const uint64_t args[4]);
-
-/* The user trap has already identified its executing thread. The five
- * file calls below need only the first four arguments. Preserve the full
- * entry snapshot for filters, observers, and diagnostic builds. */
-static inline bool kernel_syscall_can_direct_file(struct kernel_task *task,
-    bool traced, uint64_t number)
-{
-    bool file = (number == LINUX_SYSCALL_FCNTL) |
-                (number - LINUX_SYSCALL_OPENAT <= LINUX_SYSCALL_CLOSE - LINUX_SYSCALL_OPENAT) |
-                (number - LINUX_SYSCALL_READ <= LINUX_SYSCALL_WRITE - LINUX_SYSCALL_READ);
-    return file && !traced && !__atomic_load_n(&task->seccomp_mode,__ATOMIC_RELAXED) &&
-        !kernel_bpf_trace_active();
+    switch (number) {
+    case LINUX_SYSCALL_READ:
+    case LINUX_SYSCALL_WRITE:
+    case LINUX_SYSCALL_PREAD64:
+    case LINUX_SYSCALL_PWRITE64:
+    case LINUX_SYSCALL_NEWFSTATAT:
+    case LINUX_SYSCALL_FSTAT:
+    case LINUX_SYSCALL_FCNTL:
+    case LINUX_SYSCALL_OPENAT:
+    case LINUX_SYSCALL_CLOSE:
+        return !traced && !__atomic_load_n(&task->seccomp_mode, __ATOMIC_RELAXED) &&
+               !kernel_bpf_trace_active();
+    default:
+        return false;
+    }
 }
 
 int64_t kernel_syscall_direct_file(struct kernel_task *, uint64_t number, const uint64_t args[4]);

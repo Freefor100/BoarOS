@@ -1573,11 +1573,18 @@ void arch_mmu_user_thp_install_split(struct arch_mmu_user_space *space,
     }
 }
 
-static int user_table_empty(const uint64_t *entries)
+/* Protected and software-owned pages can have a clear valid bit. Only
+ * all-zero entries are holes. The caller bounds the scan to this table. */
+static inline unsigned empty_prefix(const uint64_t *entries, unsigned count)
 {
-    for (unsigned i = 0; i < TABLE_ENTRIES; ++i)
-        if (entries[i]) return 0;
-    return 1;
+    unsigned i = 0;
+    if (!count || entries[0]) return 0;
+    for (; count - i >= 8; i += 8) {
+        const uint64_t *p = entries + i;
+        if (p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]) break;
+    }
+    while (i < count && !entries[i]) ++i;
+    return i;
 }
 
 static uint64_t table_limit(uint64_t address, unsigned shift, uint64_t end)
@@ -1613,11 +1620,12 @@ static enum arch_mmu_status next_owned_leaf(const struct arch_mmu_user_space *sp
             return ARCH_MMU_STATUS_OK;
         }
         uint64_t *entry = &table_address(leaf)[(at >> BOAROS_PAGE_SHIFT) & (TABLE_ENTRIES - 1U)];
-        for (; at < next; at += BOAROS_PAGE_SIZE, ++entry) {
-            if (!*entry) continue;
+        unsigned holes = empty_prefix(entry, (unsigned)((next - at) >> BOAROS_PAGE_SHIFT));
+        at += holes * BOAROS_PAGE_SIZE;
+        if (at < next) {
             *address = at;
             *cursor = at + BOAROS_PAGE_SIZE;
-            if (slot) *slot = entry;
+            if (slot) *slot = entry + holes;
             if (order) *order = 0;
             return ARCH_MMU_STATUS_OK;
         }
@@ -1910,7 +1918,15 @@ enum arch_mmu_status arch_mmu_user_detach_range(struct arch_mmu_user_space *spac
             uint64_t *slot = &leaves[(address >> BOAROS_PAGE_SHIFT) & (TABLE_ENTRIES - 1U)];
             while (address < leaf_end && visits && retired->count <= KERNEL_MM_RETIRE_CAPACITY - 3) {
                 uint64_t entry = *slot;
-                if (entry && (!cursor->file_only || (entry & PTE_FILE))) {
+                if (!entry) {
+                    unsigned left = (unsigned)((leaf_end - address) >> BOAROS_PAGE_SHIFT);
+                    unsigned holes = 1 + empty_prefix(slot + 1, (left < visits ? left : visits) - 1);
+                    address += holes * BOAROS_PAGE_SIZE;
+                    slot += holes;
+                    visits -= holes;
+                    continue;
+                }
+                if (!cursor->file_only || (entry & PTE_FILE)) {
                     uint64_t physical = entry & PTE_ADDRESS_MASK;
                     if (before_detach) before_detach(owner, address, physical);
                     account_leaf_change(space, entry, 0, 0);
@@ -1921,13 +1937,14 @@ enum arch_mmu_status arch_mmu_user_detach_range(struct arch_mmu_user_space *spac
                 ++slot;
                 --visits;
             }
-            if (address == leaf_end && user_table_empty(leaves)) {
-                kernel_mm_retirement_add(retired, *middle_slot & PTE_ADDRESS_MASK, 1);
-                space->table_pages--;
-                *middle_slot = 0;
-            }
+            /* A surviving leaf table proves its parent is still needed. */
+            if (address != leaf_end || empty_prefix(leaves, TABLE_ENTRIES) != TABLE_ENTRIES)
+                continue;
+            kernel_mm_retirement_add(retired, *middle_slot & PTE_ADDRESS_MASK, 1);
+            space->table_pages--;
+            *middle_slot = 0;
         }
-        if (address == middle_end && user_table_empty(middle)) {
+        if (address == middle_end && empty_prefix(middle, TABLE_ENTRIES) == TABLE_ENTRIES) {
             kernel_mm_retirement_add(retired, *root_slot & PTE_ADDRESS_MASK, 1);
             space->table_pages--;
             *root_slot = 0;
