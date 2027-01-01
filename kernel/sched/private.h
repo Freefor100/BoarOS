@@ -272,6 +272,18 @@ enum kernel_scheduler_status map_task_stack(struct kernel_task *task);
 enum kernel_scheduler_status allocate_task_storage(struct kernel_task **task);
 enum kernel_scheduler_status release_task_stack(struct kernel_task *task);
 void kernel_task_release_io_scratch(struct kernel_task *task);
+/* These exit handles can refer to live objects on the old kernel stack.
+ * Keep this predicate paired with cleanup_task_io_requests(). In particular
+ * an I/O buffer may still require erasure before its registration is gone. */
+static inline int task_has_stack_requests(const struct kernel_task *task)
+{
+    return task->remote_memory_request || task->flock_file || task->pi_request ||
+        task->futex_request || task->cpu_sleep || task->mqueue_request ||
+        task->msg_request || task->sem_request || task->epoll_wait_request ||
+        task->socket_write_request || task->socket_read_request || task->socket_call ||
+        task->tty_request || task->fanotify_read || task->io_buffer ||
+        task->io_uring_call || task->seccomp_call;
+}
 enum kernel_scheduler_status release_task_storage(struct kernel_task *task,
     enum kernel_scheduler_status original_status);
 void ready_remove(struct kernel_task *task);

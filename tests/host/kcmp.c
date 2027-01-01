@@ -180,25 +180,64 @@ static void sighand(void)
     assert(!kernel_signal_release_table(&tasks[1])&&!kernel_signal_release_table(&tasks[0])&&!pages);
     tasks[1].proc_exiting=0;
 }
+static const struct kernel_thread_completion completion={
+    .kind=KERNEL_THREAD_KIND_USER,.reason=KERNEL_THREAD_EXIT_SYSCALL,.tid=11,.tgid=10,.status=7,
+};
+static void check_deferred_exit(void)
+{
+    assert(!process_try_begin_exit(&tasks[1],&completion,1));
+    assert(!tasks[1].proc_exiting && tasks[1].rseq.address==1234 && !tasks[1].completion.status);
+    assert(!cpu.raw_locks && !cpu.preempt_depth);
+}
 static void *reader(void *unused)
-{(void)unused;running=&tasks[0];cpu.current=running;cpu.logical_id=1;reading_result=kernel_kcmp(running,10,11,KCMP_FILE,0,0);return 0;}
+{(void)unused;running=&tasks[0];cpu.current=running;cpu.logical_id=0;reading_result=kernel_kcmp(running,10,11,KCMP_FILE,0,0);return 0;}
 static void *exiter(void *unused)
 {
-    (void)unused;running=&tasks[1];cpu.current=running;
-    process_begin_exit(running,&(const struct kernel_thread_completion){0});
+    (void)unused;running=&tasks[1];cpu.current=running;cpu.logical_id=1;
+    assert(process_try_begin_exit(running,&completion,1));
+    assert(cpu.logical_id==1 && !cpu.raw_locks && !cpu.preempt_depth);
     assert(!pthread_mutex_lock(&gate));exit_done=1;assert(!pthread_cond_broadcast(&changed));assert(!pthread_mutex_unlock(&gate));return 0;
 }
 static void departure(void)
 {
+    struct kernel_task *leader=&tasks[0],*member=&tasks[1];
+    leader->group_leader=member->group_leader=leader;
+    leader->group_next=leader->group_previous=member;
+    member->group_next=member->group_previous=leader;
+    leader->group_members=2;
+    member->rseq.address=1234;
+    leader->core_session=(void *)(uintptr_t)1;
+    check_deferred_exit();
+    leader->core_session=NULL;
+    leader->group_execing=1;
+    check_deferred_exit();
+    leader->group_execing=0;
+    leader->group_exiting=1;
+    check_deferred_exit();
+    leader->group_exiting=0;
+    member->terminate_requested=1;
+    check_deferred_exit();
+    member->terminate_requested=0;
+    member->ptrace=(void *)(uintptr_t)1;
+    check_deferred_exit();
+    member->ptrace=NULL;
+    member->uring_sockets=(void *)(uintptr_t)1;
+    check_deferred_exit();
+    member->uring_sockets=NULL;
     scenario=3;pthread_t reading,exiting;assert(!pthread_create(&reading,0,reader,0));
     assert(!pthread_mutex_lock(&gate));while(!at_fd)assert(!pthread_cond_wait(&changed,&gate));assert(!pthread_mutex_unlock(&gate));
     assert(!pthread_create(&exiting,0,exiter,0));
     assert(!pthread_mutex_lock(&gate));while(!exit_at_barrier)assert(!pthread_cond_wait(&changed,&gate));
+    /* The old reader still owns files_access. A later dump or attach under
+     * the wait domain must already see the member's committed departure. */
+    { KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+      assert(member->proc_exiting && !member->rseq.address && member->completion.status==7); }
     assert(!exit_done&&tasks[1].files.record==&records[1]);resume_fd=1;assert(!pthread_cond_broadcast(&changed));assert(!pthread_mutex_unlock(&gate));
     assert(!pthread_join(reading,0)&&!pthread_join(exiting,0));assert(reading_result==-KERNEL_EBADF&&!borrows);
     scenario=0;tasks[0].proc_exiting=1;
     for(unsigned type=KCMP_VM;type<=KCMP_SYSVSEM;type++)if(type!=KCMP_IO&&type!=KCMP_SIGHAND)assert(query(10,11,type,0,0)==0);
     retired=1;assert(query(10,11,KCMP_VM,0,0)==-KERNEL_ESRCH);
+    puts("member exit: dump, tracing, termination and pending work defer before publication; local exit drains existing file readers");
 }
 static void namespace_views(void)
 {

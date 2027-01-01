@@ -492,6 +492,10 @@ enum kernel_scheduler_status validate_queues(void)
     return validate_queues_locked();
 }
 
+#if BOAROS_USER_SMP
+static uintptr_t prepare_stack_handoff(const struct kernel_cpu *cpu);
+static void finish_stack_handoff_locked(struct kernel_task *task, uintptr_t dirty);
+#endif
 static __attribute__((noinline)) void finish_switch_shared(struct kernel_cpu *cpu)
 {
     struct kernel_wait_cursor joined;
@@ -499,6 +503,11 @@ static __attribute__((noinline)) void finish_switch_shared(struct kernel_cpu *cp
     int notify = 0,trace_notify=0;
 #if BOAROS_MAX_CPUS > 1
     int remote_cleanup = 0;
+#endif
+#if BOAROS_USER_SMP
+    /* Already executing on the successor's stack. The old on_cpu owner
+     * excludes the reaper throughout the fill scan, outside both locks. */
+    uintptr_t dirty = prepare_stack_handoff(cpu);
 #endif
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
@@ -527,6 +536,9 @@ static __attribute__((noinline)) void finish_switch_shared(struct kernel_cpu *cp
         trace_notify=kernel_ptrace_switch_finish_locked(previous,&traced);
         if (previous->state == KERNEL_THREAD_STATE_EXITED && previous->join)
             notify = kernel_wait_cursor_prepare(&previous->join->waiters, &joined);
+#if BOAROS_USER_SMP
+        if (dirty) finish_stack_handoff_locked(previous, dirty);
+#endif
     }
     if (notify) kernel_wait_cursor_wake(&joined, 1);
     if (trace_notify) kernel_ptrace_switch_notify(&traced);
@@ -912,35 +924,8 @@ static void clear_task_stack(struct kernel_task *thread)
     thread->arch.kernel_sp = thread->context.sp = 0;
 }
 
-/* This runs only on another trusted stack, including construction rollback.
- * EXITED can be visited repeatedly while a real I/O owner is still retained,
- * and a GROUP_DEAD leader can later re-enter the exited queue. */
-enum kernel_scheduler_status release_task_stack(struct kernel_task *thread)
+static uintptr_t stack_dirty_start(const struct kernel_task *thread)
 {
-    kernel_assert_service_context();
-    if (thread && (thread->wait.on_cpu || kernel_wait_record_borrows(&thread->wait) || thread->wait.nodes ||
-        kernel_wait_record_phase(&thread->wait) != KERNEL_WAIT_FINISHED)) __builtin_trap();
-    if (thread && thread->io_context.user_pins) __builtin_trap();
-#if BOAROS_MAX_CPUS > 1
-    /* join、自动reaper及构造回滚共用可信清理点；不能只在join归还MM。 */
-    if (thread && thread->bound_mm_context && thread->mm.state == KERNEL_MM_LIVE) {
-        if (thread->files.state==KERNEL_FILES_LIVE &&
-            kernel_files_release_for_task(&thread->files,thread)!=KERNEL_FILES_STATUS_OK) __builtin_trap();
-        if (kernel_mm_release(&thread->mm) != KERNEL_MM_STATUS_OK) __builtin_trap();
-        thread->bound_mm_context = 0;
-    }
-#endif
-    const unsigned char *cursor;
-    uint64_t free_bytes;
-    uint64_t used_bytes;
-
-    if (thread == kernel_cpu_current()->current || thread->idle != 0U)
-        return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
-    if (thread->stack_physical_address == KERNEL_THREAD_NO_PAGE)
-        return thread->stack_low == 0U && thread->stack_high == 0U &&
-                       thread->arch.kernel_sp == 0U && thread->context.sp == 0U
-                   ? KERNEL_SCHEDULER_STATUS_OK
-                   : KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     if ((thread->stack_physical_address & (KERNEL_STACK_BYTES - 1U)) != 0U ||
         thread->stack_physical_address == thread->physical_address ||
         thread->stack_high < KERNEL_STACK_BYTES ||
@@ -949,11 +934,12 @@ enum kernel_scheduler_status release_task_stack(struct kernel_task *thread)
                                  KERNEL_STACK_GUARD_BYTES ||
         *(const uint64_t *)(thread->stack_low - sizeof(uint64_t)) !=
             KERNEL_STACK_CANARY)
-        return KERNEL_SCHEDULER_STATUS_STACK_CORRUPT;
-    cursor = (const unsigned char *)thread->stack_low;
+        return 0;
+    const unsigned char *cursor = (const unsigned char *)thread->stack_low;
     /* Only a change below the recorded minimum can lower it. The rest of the
      * stack is conservatively repainted if this mapping is reused. */
-    uintptr_t scan_end = thread->stack_low + scheduler.stack_statistics.minimum_free_bytes;
+    uintptr_t scan_end = thread->stack_low +
+        __atomic_load_n(&scheduler.stack_statistics.minimum_free_bytes, __ATOMIC_RELAXED);
     if (scan_end > thread->stack_high) scan_end = thread->stack_high;
     _Static_assert(KERNEL_STACK_GUARD_BYTES % sizeof(uint64_t) == 0,
                    "stack fill scan must remain naturally aligned");
@@ -976,40 +962,110 @@ enum kernel_scheduler_status release_task_stack(struct kernel_task *thread)
     while ((uintptr_t)cursor < scan_end &&
            *cursor == KERNEL_STACK_FILL)
         cursor++;
-    free_bytes = (uintptr_t)cursor - thread->stack_low;
-    used_bytes = thread->stack_high - (uintptr_t)cursor;
+    return (uintptr_t)cursor;
+}
+
+/* Publish only a completed transfer. An occupied cache leaves the physical
+ * allocation and its mapping with the ordinary reaper. */
+static int retire_stack_locked(struct kernel_task *thread, uintptr_t dirty, int mapped, int cache_only)
+{
+    struct cached_kernel_stack **slot = NULL;
+    if (mapped && thread->arch.user_mode && scheduler.cleanup_task && !scheduler.shutdown_waiting) {
+        unsigned cpu = stack_cache_cpu(thread->cpu);
+#if BOAROS_USER_SMP
+        const unsigned slots = kernel_cpu_get_boot_count();
+#else
+        const unsigned slots = 1;
+#endif
+        /* All producers hold the wait domain. Other CPUs can only remove
+         * the owner of an occupied slot until we publish the new one. */
+        for (unsigned i = 0; i < slots; ++i) {
+            if (!__atomic_load_n(&kernel_stack_cache[cpu], __ATOMIC_RELAXED)) {
+                slot = &kernel_stack_cache[cpu];
+                break;
+            }
+            if (++cpu == slots) cpu = 0;
+        }
+    }
+    if (cache_only && !slot) return 0;
+    uint64_t free_bytes = dirty - thread->stack_low;
+    uint64_t used_bytes = thread->stack_high - dirty;
+    scheduler.stack_statistics.stacks_released++;
+    if (free_bytes < scheduler.stack_statistics.minimum_free_bytes)
+        __atomic_store_n(&scheduler.stack_statistics.minimum_free_bytes, free_bytes, __ATOMIC_RELAXED);
+    if (used_bytes > scheduler.stack_statistics.maximum_used_bytes)
+        scheduler.stack_statistics.maximum_used_bytes = used_bytes;
+    if (!slot) return 0;
+    struct cached_kernel_stack *stack = (struct cached_kernel_stack *)thread->stack_high - 1;
+    *stack = (struct cached_kernel_stack){thread->stack_physical_address, dirty};
+    clear_task_stack(thread);
+    __atomic_store_n(slot, stack, __ATOMIC_RELEASE);
+    return 1;
+}
+
+#if BOAROS_USER_SMP
+static uintptr_t prepare_stack_handoff(const struct kernel_cpu *cpu)
+{
+    const struct kernel_task *task = cpu->switch_previous;
+    if (!cpu->logical_id || task == cpu->current || !task->wait.on_cpu ||
+        task->state != KERNEL_THREAD_STATE_EXITED || !task->arch.user_mode ||
+        !task->group_leader || task == task->group_leader || !task->proc_exiting ||
+        task->completion.reason != KERNEL_THREAD_EXIT_SYSCALL || task->exec_transaction ||
+        task->bound_mm_context || task->io_scratch_data || task_has_stack_requests(task) ||
+        task->io_context.locks || task->io_context.backend_depth || task->io_context.file_actor ||
+        task->io_context.user_pins || task->io_context.cache_writes ||
+        __atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE) ||
+        kernel_wait_record_borrows(&task->wait) || task->wait.nodes ||
+        kernel_wait_record_phase(&task->wait) != KERNEL_WAIT_FINISHED ||
+        __atomic_load_n(&kernel_stack_cache[cpu->logical_id], __ATOMIC_RELAXED) ||
+        !arch_mmu_kernel_window_active()) return 0;
+    return stack_dirty_start(task);
+}
+
+static void finish_stack_handoff_locked(struct kernel_task *task, uintptr_t dirty)
+{
+    if (task->wait.on_cpu || !task->exit_queued || task->reaping || task->storage_borrows ||
+        __atomic_load_n(&task->ptrace, __ATOMIC_ACQUIRE) ||
+        kernel_wait_record_borrows(&task->wait) || task->wait.nodes ||
+        kernel_wait_record_phase(&task->wait) != KERNEL_WAIT_FINISHED) return;
+    (void)retire_stack_locked(task, dirty, 1, 1);
+}
+#endif
+
+/* This runs only on another trusted stack, including construction rollback.
+ * EXITED can be visited repeatedly while a real I/O owner is still retained,
+ * and a GROUP_DEAD leader can later re-enter the exited queue. */
+enum kernel_scheduler_status release_task_stack(struct kernel_task *thread)
+{
+    kernel_assert_service_context();
+    if (thread && (thread->wait.on_cpu || kernel_wait_record_borrows(&thread->wait) || thread->wait.nodes ||
+        kernel_wait_record_phase(&thread->wait) != KERNEL_WAIT_FINISHED)) __builtin_trap();
+    if (thread && thread->io_context.user_pins) __builtin_trap();
+#if BOAROS_MAX_CPUS > 1
+    /* join、自动reaper及构造回滚共用可信清理点；不能只在join归还MM。 */
+    if (thread && thread->bound_mm_context && thread->mm.state == KERNEL_MM_LIVE) {
+        if (thread->files.state==KERNEL_FILES_LIVE &&
+            kernel_files_release_for_task(&thread->files,thread)!=KERNEL_FILES_STATUS_OK) __builtin_trap();
+        if (kernel_mm_release(&thread->mm) != KERNEL_MM_STATUS_OK) __builtin_trap();
+        thread->bound_mm_context = 0;
+    }
+#endif
+    if (thread == kernel_cpu_current()->current || thread->idle != 0U)
+        return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+    if (thread->stack_physical_address == KERNEL_THREAD_NO_PAGE)
+        return thread->stack_low == 0U && thread->stack_high == 0U &&
+                       thread->arch.kernel_sp == 0U && thread->context.sp == 0U
+                   ? KERNEL_SCHEDULER_STATUS_OK
+                   : KERNEL_SCHEDULER_STATUS_INVALID_STATE;
+    uintptr_t dirty = stack_dirty_start(thread);
+    if (!dirty) return KERNEL_SCHEDULER_STATUS_STACK_CORRUPT;
     uintptr_t top = thread->stack_high;
     uint64_t physical = thread->stack_physical_address;
     int mapped = arch_mmu_kernel_window_active();
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-        scheduler.stack_statistics.stacks_released++;
-        if (free_bytes < scheduler.stack_statistics.minimum_free_bytes)
-            scheduler.stack_statistics.minimum_free_bytes = free_bytes;
-        if (used_bytes > scheduler.stack_statistics.maximum_used_bytes)
-            scheduler.stack_statistics.maximum_used_bytes = used_bytes;
-        if (mapped && thread->arch.user_mode && scheduler.cleanup_task && !scheduler.shutdown_waiting) {
-            unsigned cpu = stack_cache_cpu(thread->cpu);
-            /* Retirement is serialized here. A single reaper can retire
-             * stacks for several CPUs, so use a free slot before unmapping.
-             * Allocators and reclaimers can only empty a slot. */
-#if BOAROS_USER_SMP
-            const unsigned slots = kernel_cpu_get_boot_count();
-#else
-            const unsigned slots = 1;
-#endif
-            for (unsigned i = 0; i < slots; ++i) {
-                if (__atomic_load_n(&kernel_stack_cache[cpu], __ATOMIC_RELAXED)) {
-                    if (++cpu == slots) cpu = 0;
-                    continue;
-                }
-                struct cached_kernel_stack *stack = (struct cached_kernel_stack *)top - 1;
-                *stack = (struct cached_kernel_stack){physical, (uintptr_t)cursor};
-                clear_task_stack(thread);
-                __atomic_store_n(&kernel_stack_cache[cpu], stack, __ATOMIC_RELEASE);
-                return KERNEL_SCHEDULER_STATUS_OK;
-            }
-        }
+        if (retire_stack_locked(thread, dirty, mapped, 0))
+            return KERNEL_SCHEDULER_STATUS_OK;
     }
     if (mapped)
         release_mapped_stack(top, physical);

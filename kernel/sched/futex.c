@@ -362,6 +362,20 @@ static __attribute__((noinline)) int64_t fault_private_wait_word(struct kernel_t
     return result;
 }
 
+/* Only a successful comparison needs a queue node. Finish constructing
+ * both records before exposing either to wake, requeue or exit cleanup. */
+static inline void prepare_single_wait(struct kernel_task *task,
+    struct kernel_futex_entry *entry, struct kernel_futex_request *request,
+    const struct kernel_futex_key *key, uint32_t bitset, unsigned priority)
+{
+    if (task->futex_request) __builtin_trap();
+    *entry = (struct kernel_futex_entry){
+        .node = {.task = task}, .key = *key, .bitset = bitset, .priority = priority
+    };
+    *request = (struct kernel_futex_request){.task = task, .entries = entry, .count = 1};
+    task->futex_request = request;
+}
+
 static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     uint32_t operation, uint32_t value, int legacy, int has_timeout, uint64_t deadline_ns,
     uint32_t bitset, enum kernel_scheduler_status *status)
@@ -374,16 +388,15 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
     unsigned slot = 0;
     uint32_t actual;
     int shared_ready = 0;
-    struct kernel_futex_entry entry = {.node = {.task = task}, .bitset = bitset};
-    struct kernel_futex_request request = {.task = task, .entries = &entry, .count = 1};
+    struct kernel_futex_entry entry;
+    struct kernel_futex_request request;
 #ifdef KERNEL_MM_LOCAL_FUTEX_LOAD
     if (private && !has_timeout && !(operation & FUTEX_NUMA_KEY)) {
         int64_t result = futex_prepare(task, &address, 1, operation, 0, 0, &key, NULL, status);
         if (*status != KERNEL_SCHEDULER_STATUS_OK || result) return result;
         slot = futex_slot(&key);
         struct futex_bucket *bucket = futex_slot_bucket(slot);
-        entry.key = key;
-        entry.priority = futex_wait_priority(task);
+        unsigned priority = futex_wait_priority(task);
         int matched = 0, fast = 0;
         {
             KERNEL_RAW_SCOPE(meta, &bucket->operation.lock.metadata);
@@ -392,8 +405,7 @@ static int64_t futex_wait_until(struct kernel_task *task, uint64_t address,
                 fast = 1;
                 if (actual == value) {
                     matched = 1;
-                    if (task->futex_request) __builtin_trap();
-                    task->futex_request = &request;
+                    prepare_single_wait(task, &entry, &request, &key, bitset, priority);
                     struct kernel_wait_queue *queue = futex_slot_queue(slot);
                     KERNEL_IRQ_LOCK_SCOPE(queue_guard, &queue->lock);
                     *status = kernel_wait_prepare_node_locked(queue, &entry.node, 1, &request.token);
@@ -466,9 +478,7 @@ slow_lock: ;
     }
     /* On UP, no scheduling point separates a read at an idle bucket from
      * node publication. Other callers still hold the operation guard. */
-    entry.key = key;
-    if(task->futex_request)__builtin_trap();
-    task->futex_request=&request;
+    prepare_single_wait(task, &entry, &request, &key, bitset, 0);
     uint64_t effective = has_timeout && legacy ?
         kernel_time_slack_deadline(realtime ? KERNEL_TIME_REALTIME : KERNEL_TIME_MONOTONIC,
                                    deadline_ns, kernel_task_timerslack_get(task)) : deadline_ns;

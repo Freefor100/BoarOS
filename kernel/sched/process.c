@@ -2264,6 +2264,23 @@ static enum kernel_scheduler_status reap_one(
     if (!sibling && cpu->current != (scheduler.cleanup_task ? scheduler.cleanup_task : cpu->idle)) {
         return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     }
+#if BOAROS_USER_SMP
+    /* The cleanup worker drains consecutive exits with interrupts masked.
+     * Honor pending preemption between claims. After a wake interval with
+     * local competition, offer another runnable task a turn. */
+    int recheck = kernel_cpu_schedule_requested(cpu) & KERNEL_CPU_RESCHED_SCHEDULE;
+    int offer = 0;
+    if (__atomic_load_n(&cpu->runqueue.count, __ATOMIC_RELAXED)) {
+        /* Remote runtime accounting can advance this hint. The decision
+         * itself uses the runqueue lock and a fresh accounting sample. */
+        uint64_t last = __atomic_load_n(&cpu->rt_bandwidth.last_account_ns, __ATOMIC_RELAXED);
+        offer = kernel_time_raw_ns() - last >= KERNEL_SCHED_WAKE_NS;
+    }
+    if (scheduler.cleanup_task && (recheck || offer)) {
+        status = scheduler_reschedule(0, offer, 0);
+        if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
+    }
+#endif
 #if BOAROS_MAX_CPUS == 1
     /* A switch returns into an interrupted kernel call. Only take over
      * after that call has finished its wait and released its I/O borrows. */
@@ -3157,14 +3174,41 @@ void scheduler_wake_local_cleanup_locked(void)
 }
 
 static void kernel_thread_finish(
-    const struct kernel_thread_completion *completion)
+    const struct kernel_thread_completion *completion, int local_member)
     __attribute__((noreturn));
 
-static void process_begin_exit(struct kernel_task *current,
-    const struct kernel_thread_completion *completion)
+#if BOAROS_USER_SMP
+/* core_freeze and ptrace attach both reject proc_exiting under this domain.
+ * Commit the departure before unlocking, or leave all state intact for the
+ * service CPU's rendezvous, tracer stop and request cancellation. */
+static int local_member_exit_locked(struct kernel_task *current)
+{
+    struct kernel_task *leader = current->group_leader;
+    if (!leader || leader == current || leader->core_session ||
+        leader->group_exiting || leader->group_execing || current->terminate_requested ||
+        current->vfork_child || current->exec_transaction || current->oom_reaping ||
+        current->io_uring_call || __atomic_load_n(&current->uring_sockets, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&current->ptrace, __ATOMIC_ACQUIRE)) return 0;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (current->arch.gcs.base) return 0;
+#endif
+    return 1;
+}
+#endif
+
+static int process_try_begin_exit(struct kernel_task *current,
+    const struct kernel_thread_completion *completion, int local_member)
 {
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+#if BOAROS_USER_SMP
+        if (local_member) {
+            if (!local_member_exit_locked(current)) return 0;
+            current->rseq = (struct kernel_rseq){0};
+        }
+#else
+        (void)local_member;
+#endif
         if (current->cgroup) kernel_cgroup_task_depart_locked(current->cgroup);
         if (kernel_wait_record_phase(&current->wait) != KERNEL_WAIT_FINISHED || current->wait.nodes || kernel_wait_record_borrows(&current->wait))
             __builtin_trap();
@@ -3188,6 +3232,13 @@ static void process_begin_exit(struct kernel_task *current,
     /* 退出状态先于资源释放发布；kcmp把已离开的资源视为NULL，getfd
      * 拒绝新访问。存量读者结束后原owner才释放句柄，后端清理在锁外。 */
     KERNEL_RAW_SCOPE(files, &current->files_access);
+    return 1;
+}
+
+static void process_begin_exit(struct kernel_task *current,
+    const struct kernel_thread_completion *completion)
+{
+    (void)process_try_begin_exit(current, completion, 0);
 }
 
 static struct kernel_task *select_exit_successor(struct kernel_cpu *cpu,
@@ -3241,7 +3292,7 @@ static struct kernel_task *select_exit_successor(struct kernel_cpu *cpu,
 }
 
 static void kernel_thread_finish(
-    const struct kernel_thread_completion *completion)
+    const struct kernel_thread_completion *completion, int local_member)
 {
     kernel_assert_can_block();
     struct kernel_task *current;
@@ -3269,12 +3320,17 @@ static void kernel_thread_finish(
     }
 #endif
 
-    if (current->arch.user_mode) process_core_rendezvous(current);
-    if (current->arch.user_mode) ptrace_begin_exit(current,user_wait_status(completion));
-    current->rseq = (struct kernel_rseq){0};
-    if (__atomic_load_n(&current->uring_sockets, __ATOMIC_ACQUIRE))
-        kernel_io_uring_cancel_sockets(current);
-    process_begin_exit(current, completion);
+    if (!local_member || !process_try_begin_exit(current, completion, 1)) {
+#if BOAROS_USER_SMP
+        if (local_member) enter_exit_service(completion->reason);
+#endif
+        if (current->arch.user_mode) process_core_rendezvous(current);
+        if (current->arch.user_mode) ptrace_begin_exit(current,user_wait_status(completion));
+        current->rseq = (struct kernel_rseq){0};
+        if (__atomic_load_n(&current->uring_sockets, __ATOMIC_ACQUIRE))
+            kernel_io_uring_cancel_sockets(current);
+        process_begin_exit(current, completion);
+    }
     uint32_t perf=kernel_bpf_events_active(KERNEL_PERF_TASK|KERNEL_PERF_TRACKED_TASK);
     if (__builtin_expect(perf,0) && current->arch.user_mode) {
         if (perf&KERNEL_PERF_TASK)kernel_perf_task_event(0,current,NULL);
@@ -3358,14 +3414,21 @@ void kernel_thread_exit(void)
         .detail = 0U,
     };
 
-    kernel_thread_finish(&completion);
+    kernel_thread_finish(&completion, 0);
 }
 
 static __attribute__((noreturn)) void finish_user_exit(
     enum kernel_thread_exit_reason reason, uint64_t status, uint64_t detail, int group)
 {
+    int local_member = 0;
 #if BOAROS_USER_SMP
-    enter_exit_service(reason);
+    /* A running member pins its group until the reaper can claim its stack.
+     * Recheck all mutable exit obligations at proc_exiting publication. */
+    struct kernel_task *task = kernel_task_current();
+    local_member = !group && reason == KERNEL_THREAD_EXIT_SYSCALL &&
+        scheduler.cleanup_task && task && task != task->group_leader &&
+        !kernel_scheduler_user_service_active();
+    if (!local_member) enter_exit_service(reason);
 #endif
     struct kernel_thread_completion completion = {
         .kind = KERNEL_THREAD_KIND_USER,
@@ -3407,7 +3470,7 @@ static __attribute__((noreturn)) void finish_user_exit(
     completion.tgid = kernel_cpu_current()->current->group_leader->tid;
     if (group || reason != KERNEL_THREAD_EXIT_SYSCALL)
         process_group_request_exit(kernel_cpu_current()->current, reason, status, detail);
-    kernel_thread_finish(&completion);
+    kernel_thread_finish(&completion, local_member);
 }
 
 void kernel_user_group_exit(enum kernel_thread_exit_reason reason, uint64_t status, uint64_t detail)
@@ -4181,5 +4244,5 @@ void kernel_seccomp_terminate(unsigned signal,int group)
     {KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);single=task->group_leader->group_members==1;}
     if (signal==31 && (group || single)) completion.detail=process_core_dump(task,signal);
     if (group) process_group_request_exit(task,completion.reason,signal,completion.detail);
-    kernel_thread_finish(&completion);
+    kernel_thread_finish(&completion, 0);
 }

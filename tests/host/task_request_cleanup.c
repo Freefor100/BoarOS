@@ -85,11 +85,13 @@ int main(void)
                 .physical_address = 4096, .data = owner.io_scratch_data, .wipe_bytes = 32};
             owner.io_buffer = &scratch;
         }
+        assert(!!task_has_stack_requests(&owner) == !!expected);
         if (expected & 512) {
             assert(cleanup_task_io_requests(&owner) == -KERNEL_EIO);
-            assert(owner.io_uring_call && retries == 1 && !scratch.allocator);
+            assert(task_has_stack_requests(&owner) && owner.io_uring_call && retries == 1 && !scratch.allocator);
         }
         assert(!cleanup_task_io_requests(&owner));
+        assert(!task_has_stack_requests(&owner));
         assert(seen == expected && !owner.io_uring_call);
         assert(!owner.epoll_wait_request && !owner.socket_write_request &&
                !owner.socket_read_request && !owner.tty_request && !owner.io_buffer &&

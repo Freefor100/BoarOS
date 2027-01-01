@@ -14,6 +14,7 @@ static uint64_t now=100;
 static unsigned clock_samples;
 extern void scheduler_pi_priority_locked(struct kernel_task *,unsigned,unsigned) __attribute__((weak));
 void *sync_test_cpu(void){return &cpus[0];}
+struct kernel_cpu *riscv_smp_cpu(unsigned id){assert(id<4);return &cpus[id];}
 void *sync_test_current_task(void){return cpus[0].current;}
 void sync_test_current_task_set(void *task){cpus[0].current=task;}
 uint64_t kernel_time_monotonic_ns(void){clock_samples++;return now;}

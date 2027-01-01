@@ -155,6 +155,52 @@ static void cache_reuse_and_pressure(void)
     assert(*(uint64_t *)(low - sizeof(uint64_t)) == KERNEL_STACK_CANARY);
     assert(!kernel_stack_cache_reclaim(&allocator));
 
+#if BOAROS_USER_SMP
+    /* The successor has switched stacks, but the retiring CPU still owns
+     * the old execution record until it publishes the switch completion. */
+    test_cpu.switch_previous = task;
+    task->arch.user_mode = task->proc_exiting = task->exit_queued = 1;
+    task->state = KERNEL_THREAD_STATE_EXITED;
+    task->group_leader = &cleanup;
+    task->completion.reason = KERNEL_THREAD_EXIT_SYSCALL;
+    task->wait.on_cpu = 1;
+    task->io_buffer = (void *)(uintptr_t)1;
+    assert(!prepare_stack_handoff(&test_cpu));
+    task->io_buffer = NULL;
+    task->wait.borrows = 1;
+    assert(!prepare_stack_handoff(&test_cpu));
+    task->wait.borrows = 0;
+    *(uint64_t *)(low - sizeof(uint64_t)) ^= 1;
+    assert(!prepare_stack_handoff(&test_cpu));
+    *(uint64_t *)(low - sizeof(uint64_t)) ^= 1;
+    uintptr_t dirty = prepare_stack_handoff(&test_cpu);
+    assert(dirty == low + 127 && !test_cpu.raw_locks);
+    uint64_t before = scheduler.stack_statistics.stacks_released;
+    {
+        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        finish_stack_handoff_locked(task, dirty);
+        assert(!kernel_stack_cache[1] && task->stack_high == high);
+        task->wait.on_cpu = 0;
+        task->storage_borrows = 1;
+        finish_stack_handoff_locked(task, dirty);
+        assert(!kernel_stack_cache[1] && task->stack_high == high);
+        task->storage_borrows = 0;
+        scheduler.shutdown_waiting = 1;
+        finish_stack_handoff_locked(task, dirty);
+        assert(!kernel_stack_cache[1] && scheduler.stack_statistics.stacks_released == before);
+        scheduler.shutdown_waiting = 0;
+        finish_stack_handoff_locked(task, dirty);
+        assert(kernel_stack_cache[1] && !task->stack_high && !task->arch.kernel_sp);
+    }
+    test_cpu.switch_previous = NULL;
+    test_cpu.logical_id = 0;
+    assert(!release_task_stack(task) && scheduler.stack_statistics.stacks_released == before + 1);
+    assert(!physical_page_release(&allocator, task->physical_address));
+    assert(!allocate_task_pages(&task) && !map_task_stack(task));
+    assert(task->stack_high == high && map_calls == maps_before + 1);
+    puts("PASS remote stack handoff: request, old owner, borrow, canary, shutdown and sole cache transfer");
+#endif
+
     /* A later, shallower stack leaves the historical minimum unchanged. */
 #if BOAROS_USER_SMP
     test_cpu.logical_id = 0;

@@ -1,5 +1,6 @@
 #include "../../kernel/sched/private.h"
 #include <kernel/errno.h>
+#include <kernel/io_uring.h>
 #include <kernel/namespace.h>
 #include <assert.h>
 #include <stdio.h>
@@ -26,6 +27,11 @@ void kernel_heap_release(struct kernel_heap *heap, void *owner)
 { (void)heap; assert(!cpu.raw_locks); assert(__atomic_fetch_sub(&allocations,1,__ATOMIC_RELAXED)); free(owner); }
 void kernel_task_tty_clear(struct kernel_task *task)
 { assert(!cpu.raw_locks && !task->controlling_tty); }
+/* Namespace changes here never have asynchronous socket submissions. */
+void kernel_io_uring_pause_accepts(struct kernel_task *task, bool pause)
+{ (void)task; (void)pause; abort(); }
+void kernel_io_uring_cancel_sockets(struct kernel_task *task)
+{ (void)task; abort(); }
 static void publish(struct kernel_task *task, struct kernel_task *parent)
 {
     task->group_leader = task; task->parent = parent;

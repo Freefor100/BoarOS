@@ -36,6 +36,16 @@ struct futex_bucket futex_buckets[FUTEX_BUCKETS];
 struct kernel_wait_queue futex_wait_queues[FUTEX_WAIT_QUEUES];
 static uint32_t shared_word;
 static unsigned pins,operations;
+/* The shared test word has no explicit NUMA node. */
+int64_t futex_prepare_numa(struct kernel_task *task, const uint64_t *addresses,
+    unsigned count, uint32_t operation, unsigned index, uint32_t access,
+    struct kernel_futex_key *keys, struct kernel_mm_user_pin *pin,
+    enum kernel_scheduler_status *status)
+{
+    (void)task; (void)addresses; (void)count; (void)operation; (void)index;
+    (void)access; (void)keys; (void)pin; (void)status;
+    abort();
+}
 enum kernel_mm_status kernel_mm_prepare_futex(struct kernel_mm *mm,const uint64_t *addresses,
     unsigned count,int shared,unsigned pin_index,uint32_t access,struct kernel_futex_key *keys,
     struct kernel_mm_user_pin *pin)
