@@ -373,6 +373,11 @@ struct kernel_socket_poll_entry {
     uint32_t mask, ready;
 };
 void kernel_socket_poll_batch(struct kernel_socket_poll_entry *, unsigned count);
+/* The caller protects the lifetime of each UNIX endpoint. On SMP this
+ * lazily takes the common state lock for at most KERNEL_SOCKET_POLL_BATCH
+ * consecutive queries. On UP the caller already has interrupts disabled. */
+uint32_t kernel_socket_unix_poll_snapshot(struct kernel_socket *, uint32_t mask,
+    struct kernel_raw_guard *);
 #if BOAROS_MAX_CPUS == 1
 /* Interrupts disabled and the caller protects the socket lifetime.
  * Stream readiness is a bounded snapshot of endpoint state. */

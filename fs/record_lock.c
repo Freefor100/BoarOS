@@ -218,7 +218,7 @@ static struct kernel_record_lock *conflict(struct kernel_record_lock *root,
 #define RECORD_TREE_SCOPE(state) KERNEL_RAW_SCOPE(tree_guard, &(state)->lock)
 #define RECORD_OWNER_SCOPE(lock_) \
     struct kernel_raw_guard owner_guard __attribute__((cleanup(kernel_raw_scope_release))) = {0}; \
-    if (lock_) kernel_raw_lock_acquire((lock_), &owner_guard)
+    if (lock_) kernel_raw_rwlock_write_acquire((lock_), &owner_guard)
 #else
 #define RECORD_TREE_SCOPE(state) KERNEL_IRQ_SCOPE(tree_irq)
 #define RECORD_OWNER_SCOPE(lock_) ((void)(lock_))
@@ -414,7 +414,7 @@ int kernel_record_lock_set(struct kernel_record_lock_state *state,
                            const void *owner, uint8_t kind, int32_t pid,
                            int64_t start, int64_t end, int16_t type,
                            struct kernel_heap *heap,
-                           struct kernel_raw_lock *owner_lock)
+                           struct kernel_raw_rwlock *owner_lock)
 {
     /* One new range plus at most one split. Reserve outside both locks.
      * A competing owner can change the conflict or either adjacent range
@@ -461,7 +461,7 @@ int kernel_record_lock_set(struct kernel_record_lock_state *state,
 void kernel_record_lock_release(struct kernel_record_lock_state *state,
                                 struct kernel_record_lock **owner_head,
                                 struct kernel_heap *heap,
-                                struct kernel_raw_lock *owner_lock)
+                                struct kernel_raw_rwlock *owner_lock)
 {
     struct kernel_record_lock *removed = 0;
     {

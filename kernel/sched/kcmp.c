@@ -145,11 +145,11 @@ int64_t kernel_kcmp(struct kernel_task *caller, int32_t pid1, int32_t pid2,
         int error=access_locked(caller,a,b,pid1,pid2);
         return error?error:compare(object_locked(a,type),object_locked(b,type),type);
     }
-    struct kernel_raw_lock *l1=&files1->metadata_lock,*l2=&files2->metadata_lock;
-    if ((uintptr_t)l1>(uintptr_t)l2) { struct kernel_raw_lock *swap=l1;l1=l2;l2=swap; }
-    KERNEL_RAW_SCOPE(fd1,l1);
-    struct kernel_raw_guard fd2 __attribute__((cleanup(kernel_raw_scope_release)))={0};
-    if (l1!=l2) kernel_raw_lock_acquire(l2,&fd2);
+    struct kernel_raw_rwlock *l1=&files1->metadata_lock,*l2=&files2->metadata_lock;
+    if ((uintptr_t)l1>(uintptr_t)l2) { struct kernel_raw_rwlock *swap=l1;l1=l2;l2=swap; }
+    KERNEL_RAW_READ_SCOPE(fd1,l1);
+    struct kernel_raw_read_guard fd2 __attribute__((cleanup(kernel_raw_read_scope_release)))={0};
+    if (l1!=l2) kernel_raw_rwlock_read_acquire(l2,&fd2);
     KERNEL_RAW_SCOPE(domain,&kernel_wait_domain);
     int error=access_locked(caller,a,b,pid1,pid2);
     if (error) return error;

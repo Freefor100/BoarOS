@@ -103,7 +103,7 @@ uint32_t kernel_open_file_flags(const struct kernel_open_file_description *file)
 struct kernel_vfs_node *kernel_open_file_node(const struct kernel_open_file_description *file)
 {(void)file;return 0;}
 void kernel_record_lock_release(struct kernel_record_lock_state *domain,
-    struct kernel_record_lock **head,struct kernel_heap *h,struct kernel_raw_lock *guard)
+    struct kernel_record_lock **head,struct kernel_heap *h,struct kernel_raw_rwlock *guard)
 {(void)guard;(void)domain;(void)head;(void)h;assert(!"unexpected record locks");}
 struct kernel_record_lock_state *kernel_vfs_node_record_locks(struct kernel_vfs_node *node)
 {(void)node;assert(!"unexpected VFS node");return 0;}

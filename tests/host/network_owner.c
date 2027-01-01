@@ -5248,6 +5248,13 @@ static void tcp_readiness_direction(void)
     CHECK(state_acquires==before_batch+2);
     for (unsigned i=0;i<sizeof(batch)/sizeof(batch[0]);++i)
         CHECK(batch[i].ready==kernel_socket_poll_mask(batch[i].socket,batch[i].mask,NULL));
+    struct kernel_raw_guard state = {0};
+    before_batch = state_acquires;
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(kernel_socket_unix_poll_snapshot(batch[i].socket, batch[i].mask, &state) ==
+              batch[i].ready);
+    CHECK(state_acquires == before_batch + 1);
+    kernel_raw_lock_release(&state);
     kernel_socket_destroy(a);
     kernel_socket_destroy(b);
 

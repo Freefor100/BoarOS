@@ -4,7 +4,8 @@
 #include <stdint.h>
 #define BOAROS_ARCH_CONTEXT_H
 static void *arch_current_cpu_get(void) { return NULL; }
-static inline void *arch_current_thread_get(void) { return NULL; }
+static void *current_user;
+static inline void *arch_current_thread_get(void) { return current_user; }
 static uintptr_t arch_interrupt_save(void) { return 0; }
 static void arch_interrupt_restore(uintptr_t saved) { (void)saved; }
 #ifndef POLL_SOURCE
@@ -27,6 +28,12 @@ static unsigned service_entries, service_exits;
 static int target_cpu0;
 static int close_after_scan, replace_after_scan, fail_alloc;
 static unsigned table_locked, scans, pins, allocations;
+static struct kernel_raw_lock unix_state;
+static unsigned unix_locked, unix_polls, unix_batches, unix_batch_size;
+static uint32_t unix_events;
+static unsigned rights_changes;
+void kernel_socket_rights_changed(void)
+{ CHECK(!table_locked && !unix_locked); rights_changes++; }
 static struct kernel_file_slot slots[1024];
 static struct kernel_fd_bits indexed[16];
 static struct kernel_files_record record = {.bits = indexed, .slots = slots, .statistics.capacity = 1024};
@@ -52,21 +59,41 @@ void kernel_service_scope_end(struct kernel_service_scope *scope)
 { if(scope->entered){service_exits++;scope->entered=0;} }
 void kernel_raw_lock_acquire(struct kernel_raw_lock *lock, struct kernel_raw_guard *guard)
 {
-    CHECK(lock == &record.metadata_lock && !table_locked && !guard->lock);
+    CHECK(!unix_locked);
+    CHECK(lock == &record.metadata_lock.writer && !table_locked && !guard->lock);
     guard->lock = lock;
     table_locked = 1;
     scans++;
 }
 void kernel_raw_lock_release(struct kernel_raw_guard *guard)
 {
-    CHECK(guard->lock == &record.metadata_lock && table_locked);
+    if (guard->lock == &unix_state) {
+        CHECK(!table_locked && unix_locked);
+        unix_locked = 0;
+        guard->lock = NULL;
+        return;
+    }
+    CHECK(guard->lock == &record.metadata_lock.writer && table_locked && !unix_locked);
     table_locked = 0;
     guard->lock = NULL;
     if (close_after_scan) memset(slots, 0, sizeof(slots));
-    if (replace_after_scan) slots[replace_after_scan].description = &regular;
+    if (replace_after_scan && pins == (unsigned)replace_after_scan + 1)
+        slots[replace_after_scan].description = &regular;
 }
+void kernel_raw_rwlock_write_acquire(struct kernel_raw_rwlock *lock, struct kernel_raw_guard *guard)
+{ kernel_raw_lock_acquire(&lock->writer, guard); }
+void kernel_raw_rwlock_read_acquire(struct kernel_raw_rwlock *lock, struct kernel_raw_read_guard *guard)
+{ kernel_raw_lock_acquire(&lock->writer, &guard->raw); }
+void kernel_raw_rwlock_read_release(struct kernel_raw_read_guard *guard)
+{ kernel_raw_lock_release(&guard->raw); }
 enum kernel_open_file_status kernel_open_file_acquire(struct kernel_open_file_description *f)
-{ CHECK((f==&target || f==&counter.file) && table_locked);refs++;pins++;return KERNEL_OPEN_FILE_STATUS_OK; }
+{
+    CHECK((f==&target || f==&counter.file) && !unix_locked);
+    CHECK(table_locked || (current_user && record.references == 1));
+    refs++;
+    pins++;
+    return KERNEL_OPEN_FILE_STATUS_OK;
+}
 enum kernel_open_file_status kernel_open_file_release(struct kernel_open_file_description **out)
 { CHECK((*out==&target || *out==&counter.file) && refs && !table_locked);refs--;*out=NULL;return KERNEL_OPEN_FILE_STATUS_OK; }
 uint32_t kernel_open_file_poll(struct kernel_open_file_description *f,uint32_t requested,struct kernel_wait_queue **out)
@@ -79,6 +106,22 @@ uint32_t kernel_open_file_poll(struct kernel_open_file_description *f,uint32_t r
   return readable?(requested&(KERNEL_POLLIN|KERNEL_POLLRDNORM)):0; }
 uint32_t kernel_socket_poll_mask(struct kernel_socket *socket,uint32_t mask,struct kernel_wait_queue **out)
 { CHECK(socket==(void *)&target);return kernel_open_file_poll(&target,mask,out); }
+uint32_t kernel_socket_unix_poll_snapshot(struct kernel_socket *socket, uint32_t mask,
+    struct kernel_raw_guard *state)
+{
+    CHECK(!table_locked && current_user && record.references == 1);
+    CHECK(socket == (void *)&target && target.unix_socket);
+    if (!state->lock) {
+        CHECK(!unix_locked);
+        state->lock = &unix_state;
+        unix_locked = 1;
+        unix_batches++;
+        unix_batch_size = 0;
+    }
+    CHECK(++unix_batch_size <= KERNEL_SOCKET_POLL_BATCH);
+    unix_polls++;
+    return unix_events & mask;
+}
 void kernel_socket_poll_batch(struct kernel_socket_poll_entry *entries,unsigned count)
 {
     CHECK(count && count <= KERNEL_SOCKET_POLL_BATCH && !table_locked);
@@ -141,7 +184,10 @@ static int run(struct kernel_pollfd *p,unsigned n,int immediate)
 { struct kernel_files f=live_files;int ret=core_poll_run(&f,NULL,p,n,123,immediate,0,0,NULL);CHECK(!refs&&!live&&!allocs);return ret; }
 static void reset(void)
 {
-    CHECK(!refs && !allocs && !live && !table_locked);
+    CHECK(!refs && !allocs && !live && !table_locked && !unix_locked);
+    current_user = NULL;
+    record.references = 2;
+    unix_polls = unix_batches = unix_events = 0;
     polls=binds=parks=finishes=initialized=0;
     allocated_bytes=counter.count=0;
     readable=at_bind=at_park=signalled=stale_hint=spurious=0;
@@ -236,13 +282,13 @@ static void select_bitmap_boundaries(void)
     struct kernel_files files = live_files;
     struct kernel_mm mm = {0};
     struct kernel_task task = {0};
-    const unsigned widths[] = {64, 65, 100, 128, 129};
+    const unsigned widths[] = {64, 65, 100, 128, 129, 511, 512, 513};
     const uint64_t low = UINT64_C(1) << 7;
 
     for (unsigned i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
         unsigned nfds = widths[i], last = (nfds - 1) / 64;
         uint64_t high = UINT64_C(1) << ((nfds - 1) % 64);
-        uint64_t readfds[3] = {low}, writefds[3] = {0}, exceptfds[3] = {0};
+        uint64_t readfds[9] = {low}, writefds[9] = {0}, exceptfds[9] = {0};
         struct kernel_timespec zero = {0};
         int64_t result;
 
@@ -257,7 +303,7 @@ static void select_bitmap_boundaries(void)
         CHECK(result == 3 && (readfds[0] & low));
         CHECK(readfds[last] == (last ? high : low | high));
         CHECK(writefds[last] == high && !exceptfds[last]);
-        CHECK(!allocs && allocated_bytes == (nfds > 128 ? 6 * sizeof(readfds) : 0));
+        CHECK(!allocs && allocated_bytes == (nfds > 512 ? 6 * sizeof(readfds) : 0));
 
         slots[nfds - 1].description = NULL;
         CHECK(!kernel_files_pselect6(&files, &mm, &task, nfds, 0, (uintptr_t)writefds,
@@ -367,11 +413,23 @@ static void mixed_select(void)
         CHECK(!refs && ts.tv_nsec == 100 && task.signal_blocked == 2);
     }
 
+    /* Bitmap width and number of pinned objects grow independently. */
+    for (unsigned n = KERNEL_SELECT_INLINE; n <= KERNEL_SELECT_INLINE + 1; ++n) {
+        reset();
+        uint64_t set = (UINT64_C(1) << n) - 1;
+        struct kernel_timespec immediate = {0};
+        for (unsigned i = 0; i < n; ++i) slots[i].description = &target;
+        CHECK(!kernel_files_pselect6(&live_files, &mm, &task, n, (uintptr_t)&set,
+            0, 0, (uintptr_t)&immediate, 0, &result));
+        CHECK(!result && !set && !refs && !allocs && pins == n && polls == n);
+        CHECK(allocations == (n > KERNEL_SELECT_INLINE));
+    }
+
     /* Reusing the slot that triggered growth cannot replace its pinned file. */
     reset();
     uint64_t reads[2] = {UINT64_MAX, high};
     for (unsigned i = 0; i < 100; i++) slots[i].description = &target;
-    replace_after_scan = KERNEL_POLL_STACK_CAPACITY;
+    replace_after_scan = KERNEL_SELECT_INLINE;
     struct kernel_timespec zero = {0};
     CHECK(!kernel_files_pselect6(&live_files, &mm, &task, 100, (uintptr_t)reads,
         0, 0, (uintptr_t)&zero, 0, &result));
@@ -447,6 +505,90 @@ static void mixed_select(void)
     puts("pselect: mixed masks, pinned growth, error unwind, counter wake and signal passed");
 }
 
+static void unix_select(void)
+{
+    struct kernel_mm mm = {0};
+    struct kernel_task task = {.files = live_files};
+    struct kernel_timespec zero = {0};
+    int64_t result;
+    reset();
+    current_user = &task;
+    task.arch.user_mode = 1;
+    record.references = 1;
+    target.kind = KERNEL_OPEN_FILE_KIND_SOCKET;
+    target.unix_socket = 1;
+    for (unsigned i = 0; i < 100; i++) slots[i].description = &target;
+    uint64_t reads[] = {UINT64_MAX, (UINT64_C(1) << 36) - 1};
+    CHECK(!kernel_files_pselect6(&task.files, &mm, &task, 100, (uintptr_t)reads,
+        0, 0, (uintptr_t)&zero, 0, &result));
+    CHECK(!result && !reads[0] && !reads[1] && !scans && !pins && !allocations);
+    CHECK(unix_polls == 100 && unix_batches == 13 && !unix_locked);
+
+    const uint32_t events[] = {KERNEL_POLLIN, KERNEL_POLLOUT, KERNEL_POLLHUP, KERNEL_POLLERR};
+    for (unsigned i = 0; i < sizeof(events) / sizeof(events[0]); ++i) {
+        uint64_t r = 1, w = 1, e = 1;
+        unix_events = events[i];
+        CHECK(!kernel_files_pselect6(&task.files, &mm, &task, 1,
+            (uintptr_t)&r, (uintptr_t)&w, (uintptr_t)&e, 0, 0, &result));
+        CHECK(result == 1 + (i == 3) && r == (i != 1) && w == (i == 1 || i == 3) && !e);
+        CHECK(!pins && !allocations && !parks && !unix_locked);
+    }
+    struct kernel_pollfd pfds[] = {
+        {-1, KERNEL_POLLIN, 11}, {7, KERNEL_POLLIN, 0},
+        {7, KERNEL_POLLOUT, 12}, {101, KERNEL_POLLIN, 0}
+    };
+    unix_events = KERNEL_POLLIN;
+    CHECK(!kernel_files_ppoll(&task.files, &mm, &task, (uintptr_t)pfds, 4,
+        (uintptr_t)&zero, 0, 0, &result));
+    CHECK(result == 2 && !pfds[0].revents && pfds[1].revents == KERNEL_POLLIN &&
+          !pfds[2].revents && pfds[3].revents == KERNEL_POLLNVAL && !unix_locked && !pins);
+
+    /* The dynamic suffix cannot cause an already sampled socket to be
+     * pinned or polled again. */
+    unsigned prefix_polls = unix_polls;
+    counter.file.kind = KERNEL_OPEN_FILE_KIND_TIMERFD;
+    counter.count = 1;
+    slots[101].description = &counter.file;
+    CHECK(!kernel_files_ppoll(&task.files, &mm, &task, (uintptr_t)pfds, 4,
+        (uintptr_t)&zero, 0, 0, &result));
+    CHECK(result == 2 && !pfds[0].revents && pfds[1].revents == KERNEL_POLLIN &&
+          !pfds[2].revents && pfds[3].revents == KERNEL_POLLIN && pins == 1);
+    CHECK(unix_polls == prefix_polls + 2 && !refs && !unix_locked);
+    counter.file.kind = KERNEL_OPEN_FILE_KIND_EVENTFD;
+    pins = 0;
+
+    /* Unready sources keep their ordinary registration and wait path. */
+    unix_events = 0;
+    at_park = 1;
+    reads[0] = 1;
+    CHECK(!kernel_files_pselect6(&task.files, &mm, &task, 1, (uintptr_t)reads,
+        0, 0, 0, 0, &result));
+    CHECK(result == 1 && reads[0] == 1 && pins == 1 && parks == 1 && !refs && !unix_locked);
+
+    /* Once shared, every socket must be pinned before releasing its slot. */
+    record.references = 2;
+    close_after_scan = 1;
+    scans = 0;
+    unsigned before = unix_polls;
+    CHECK(!kernel_files_pselect6(&task.files, &mm, &task, 1, (uintptr_t)reads,
+        0, 0, (uintptr_t)&zero, 0, &result));
+    CHECK(result == 1 && reads[0] == 1 && pins == 2 && !refs && unix_polls == before);
+    CHECK(!slots[0].description && !unix_locked && scans == 1);
+
+    struct poll_active aliases[KERNEL_SOCKET_POLL_BATCH + 2];
+    const unsigned n = sizeof(aliases) / sizeof(*aliases);
+    for (unsigned i = 0; i < n; i++) aliases[i].file = &target;
+    target.references = n;
+    refs = 1; /* Only the last reference should go through the full release. */
+    rights_changes = 0;
+    poll_release(&task.files, aliases, n);
+    CHECK(!refs && target.references == 1 && rights_changes == 2);
+    for (unsigned i = 0; i < n; i++) CHECK(!aliases[i].file);
+    target.references = 0;
+    reset();
+    puts("UNIX sockets: bounded borrowed snapshots, masks, waits and shared close passed");
+}
+
 int main(void)
 {
     empty_waits();
@@ -455,6 +597,7 @@ int main(void)
     sparse_select_snapshot();
     mixed_select();
     select_pipe_read_end();
+    unix_select();
     struct kernel_pollfd p[5];
     reset();p[0]=(struct kernel_pollfd){7,KERNEL_POLLIN,0};readable=1;
     CHECK(run(p,1,0)==1 && p[0].revents==KERNEL_POLLIN);

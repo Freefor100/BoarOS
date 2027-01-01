@@ -96,7 +96,9 @@ struct kernel_files_record {
     uint32_t references;
     /* Lowest free slot, or capacity when full. */
     uint32_t next_fd;
-    struct kernel_raw_lock metadata_lock;
+    /* A reader can inspect slots and take references, but only a writer
+     * can replace a slot, move the table or change the record-lock index. */
+    struct kernel_raw_rwlock metadata_lock;
     uint8_t retired;
     uint8_t cached_count;
     struct kernel_fd_bits *bits;
@@ -104,30 +106,41 @@ struct kernel_files_record {
 };
 #if BOAROS_COST_DIAGNOSTICS
 /* 同级对象锁很多；单列实际 FD 表争用，复用 raw guard 的计时。 */
-static inline void kernel_files_scope_release(struct kernel_raw_guard *guard)
+static inline void kernel_files_end_scope(struct kernel_raw_guard *guard,
+    struct kernel_raw_read_guard *reader)
 {
     if (!guard->lock) return;
     struct kernel_cost_tag tag=guard->cost;
-    uint64_t wait=guard->wait_ticks;
+    uint64_t wait=tag.epoch ? guard->wait_ticks : 0;
     uint64_t hold=tag.epoch ? kernel_cost_clock()-guard->hold_start : 0;
-    kernel_raw_lock_release(guard);
+    if (reader) kernel_raw_rwlock_read_release(reader);
+    else kernel_raw_lock_release(guard);
     if (tag.epoch) {
         kernel_cost_add_tag(tag,COST_FD_TABLE_WAIT,wait);
         kernel_cost_add_tag(tag,COST_FD_TABLE_HOLD,hold);
     }
 }
+static inline void kernel_files_scope_release(struct kernel_raw_guard *guard)
+{ kernel_files_end_scope(guard,NULL); }
+static inline void kernel_files_read_scope_release(struct kernel_raw_read_guard *reader)
+{ kernel_files_end_scope(&reader->raw,reader); }
+#define KERNEL_FILES_READ_SCOPE(name, files) \
+    struct kernel_raw_read_guard name __attribute__((cleanup(kernel_files_read_scope_release))) = {0}; \
+    kernel_raw_rwlock_read_acquire(&(files)->record->metadata_lock,&name)
 #define KERNEL_FILES_SCOPE(name, files) \
     struct kernel_raw_guard name __attribute__((cleanup(kernel_files_scope_release))) = {0}; \
-    kernel_raw_lock_acquire(&(files)->record->metadata_lock,&name)
+    kernel_raw_rwlock_write_acquire(&(files)->record->metadata_lock,&name)
 #else
+#define KERNEL_FILES_READ_SCOPE(name, files) \
+    KERNEL_RAW_READ_SCOPE(name, &(files)->record->metadata_lock)
 #define KERNEL_FILES_SCOPE(name, files) \
-    KERNEL_RAW_SCOPE(name, &(files)->record->metadata_lock)
+    KERNEL_RAW_WRITE_SCOPE(name, &(files)->record->metadata_lock)
 #endif
 /* Slot operations never sleep or call a backend. On one CPU, mask local
  * interrupts through the bitmap and slot transition. Shared tables and
  * remote /proc lookups still observe a single publication. */
 #if BOAROS_MAX_CPUS == 1 && !BOAROS_LOCK_DEBUG && !BOAROS_COST_DIAGNOSTICS
-#define FILE_SLOT_SCOPE(name, files) KERNEL_IRQ_LOCK_SCOPE(name, &(files)->record->metadata_lock)
+#define FILE_SLOT_SCOPE(name, files) KERNEL_IRQ_LOCK_SCOPE(name, &(files)->record->metadata_lock.writer)
 #else
 #define FILE_SLOT_SCOPE KERNEL_FILES_SCOPE
 #endif
@@ -159,6 +172,10 @@ struct poll_active {
     struct kernel_open_file_description *file;
 };
 
+/* select stores only descriptors that still need a backend query. Bound
+ * the snapshot in bytes, independently of the much larger wait nodes. */
+#define KERNEL_SELECT_INLINE (512U / sizeof(struct poll_active))
+
 /* Keep the validated descriptor and its owner together across growth. */
 struct select_snapshot {
     struct poll_active *active;
@@ -166,7 +183,9 @@ struct select_snapshot {
 };
 
 void kernel_files_pin_poll(struct kernel_files *, struct poll_active *, uint32_t count);
-int kernel_files_poll_immediate(struct kernel_files *, struct kernel_pollfd *, uint32_t);
+/* Return ready count in the completed prefix, and its length for fallback. */
+int kernel_files_poll_immediate(struct kernel_files *, struct kernel_pollfd *, uint32_t,
+    uint32_t *completed);
 /* Returns the number of directly ready bits or a negative error. The caller
  * owns the snapshot and all its pins, including on a late validation error. */
 int kernel_files_scan_select(struct kernel_files *, unsigned nfds, const uint64_t *readfds,

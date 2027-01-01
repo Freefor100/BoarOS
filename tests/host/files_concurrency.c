@@ -293,6 +293,20 @@ void __wrap_kernel_raw_lock_acquire(struct kernel_raw_lock *lock,struct kernel_r
 #endif
     __real_kernel_raw_lock_acquire(lock,guard);
 }
+void __real_kernel_raw_rwlock_write_acquire(struct kernel_raw_rwlock *,struct kernel_raw_guard *);
+void __wrap_kernel_raw_rwlock_write_acquire(struct kernel_raw_rwlock *lock,struct kernel_raw_guard *guard)
+{
+    if (lock->writer.rank==KERNEL_RAW_RANK_OBJECT)
+        __atomic_fetch_add(&metadata_acquisitions,1,__ATOMIC_RELAXED);
+    __real_kernel_raw_rwlock_write_acquire(lock,guard);
+}
+void __real_kernel_raw_rwlock_read_acquire(struct kernel_raw_rwlock *,struct kernel_raw_read_guard *);
+void __wrap_kernel_raw_rwlock_read_acquire(struct kernel_raw_rwlock *lock,struct kernel_raw_read_guard *guard)
+{
+    if (lock->writer.rank==KERNEL_RAW_RANK_OBJECT)
+        __atomic_fetch_add(&metadata_acquisitions,1,__ATOMIC_RELAXED);
+    __real_kernel_raw_rwlock_read_acquire(lock,guard);
+}
 enum kernel_heap_status __real_kernel_heap_allocate_zeroed(struct kernel_heap *,size_t,size_t,void **);
 enum kernel_heap_status __wrap_kernel_heap_allocate_zeroed(struct kernel_heap *heap,size_t count,size_t size,void **owner)
 {
@@ -607,6 +621,12 @@ int main(void)
     pthread_t pin, close;
     assert(!pthread_create(&pin, 0, pin_thread, 0));
     while (!__atomic_load_n(&pin_entered, __ATOMIC_ACQUIRE)) sched_yield();
+    /* The first lookup is still between finding the slot and taking its
+     * reference. A second reader may finish, but close must wait for both. */
+    struct kernel_open_file_description *second = NULL;
+    int64_t read_status;
+    assert(!kernel_files_pin(&files,0,&second,&read_status) && !read_status && second);
+    assert(!kernel_open_file_release(&second));
     assert(!pthread_create(&close, 0, close_thread, 0));
     while (!__atomic_load_n(&close_started, __ATOMIC_ACQUIRE)) sched_yield();
     __atomic_store_n(&release_pin, 1, __ATOMIC_RELEASE);

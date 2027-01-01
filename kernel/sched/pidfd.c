@@ -183,7 +183,7 @@ static void pidfd_install_prepared(struct kernel_pidfd_prepared *prepared)
         __builtin_trap();
     prepared->files=0;
 }
-struct kernel_raw_lock *kernel_pidfd_clone_files_lock(struct kernel_pidfd_prepared *prepared)
+struct kernel_raw_rwlock *kernel_pidfd_clone_files_lock(struct kernel_pidfd_prepared *prepared)
 { return &prepared->files->record->metadata_lock; }
 void kernel_pidfd_install_prepared_locked(struct kernel_pidfd_prepared *prepared)
 {

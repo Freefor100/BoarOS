@@ -453,10 +453,10 @@ static void futex_robust_cases(void)
 static unsigned lock_set_entered,lock_close_done;
 static _Thread_local int pause_lock_set;
 int __real_kernel_record_lock_set(struct kernel_record_lock_state *,struct kernel_record_lock **,
-    const void *,uint8_t,int32_t,int64_t,int64_t,int16_t,struct kernel_heap *,struct kernel_raw_lock *);
+    const void *,uint8_t,int32_t,int64_t,int64_t,int16_t,struct kernel_heap *,struct kernel_raw_rwlock *);
 int __wrap_kernel_record_lock_set(struct kernel_record_lock_state *state,struct kernel_record_lock **head,
     const void *owner,uint8_t kind,int32_t pid,int64_t first,int64_t last,int16_t type,struct kernel_heap *heap,
-    struct kernel_raw_lock *owner_lock)
+    struct kernel_raw_rwlock *owner_lock)
 {
     if (pause_lock_set) {
         pause_lock_set=0;

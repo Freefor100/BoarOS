@@ -71,7 +71,7 @@ enum kernel_uaccess_status kernel_copy_from_user(struct kernel_mm *mm,void *to,
 struct kernel_open_file_description *kernel_files_hold_fd(struct kernel_files *files,
     int64_t fd, struct kernel_files_pin_guard *guard)
 {
-    KERNEL_FILES_SCOPE(scope,files);
+    KERNEL_RAW_READ_SCOPE(scope,&files->record->metadata_lock);
     if(fd<0 || fd>=4 || !files->record->slots[fd].description)return NULL;
     guard->files=files;guard->description=files->record->slots[fd].description;
     pins++;return guard->description;
@@ -110,6 +110,11 @@ void __wrap_kernel_raw_lock_acquire(struct kernel_raw_lock *lock,struct kernel_r
     if(running==&tasks[1]&&scenario==3&&lock==&tasks[1].files_access){
         assert(!pthread_mutex_lock(&gate));exit_at_barrier=1;assert(!pthread_cond_broadcast(&changed));assert(!pthread_mutex_unlock(&gate));
     }
+    __real_kernel_raw_lock_acquire(lock,guard);
+}
+void __real_kernel_raw_rwlock_read_acquire(struct kernel_raw_rwlock *,struct kernel_raw_read_guard *);
+void __wrap_kernel_raw_rwlock_read_acquire(struct kernel_raw_rwlock *lock,struct kernel_raw_read_guard *guard)
+{
     if(running==&tasks[0]&&lock==&records[0].metadata_lock){
         if(detach_on_fd) {
             KERNEL_RAW_SCOPE(domain,&kernel_wait_domain);
@@ -120,7 +125,7 @@ void __wrap_kernel_raw_lock_acquire(struct kernel_raw_lock *lock,struct kernel_r
             while(!resume_fd)assert(!pthread_cond_wait(&changed,&gate));
             assert(!pthread_mutex_unlock(&gate));}
     }
-    __real_kernel_raw_lock_acquire(lock,guard);
+    __real_kernel_raw_rwlock_read_acquire(lock,guard);
 }
 void process_pid_reaper_disable_locked(struct kernel_task *task)
 {assert(process_pid_active(task)==&scheduler.identities);}
@@ -136,7 +141,7 @@ static void setup(void)
         kernel_wait_record_store(&tasks[i].wait,0,KERNEL_WAIT_FINISHED,KERNEL_WAIT_WOKEN);ids[i].generation=i+1;
         tasks[i].identities[KERNEL_PID_TID].identity=&ids[i];
         kernel_raw_lock_init(&tasks[i].files_access,KERNEL_RAW_RANK_TASK_FILES);
-        kernel_raw_lock_init(&records[i].metadata_lock,KERNEL_RAW_RANK_OBJECT);
+        kernel_raw_rwlock_init(&records[i].metadata_lock,KERNEL_RAW_RANK_OBJECT);
         records[i].statistics.capacity=4;records[i].references=1;records[i].slots=slots[i];
         tasks[i].files.record=&records[i];tasks[i].files.state=KERNEL_FILES_LIVE;
         tasks[i].mm.record=(void *)(uintptr_t)(100+i);tasks[i].fs.record=(void *)(uintptr_t)(200+i);

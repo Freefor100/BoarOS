@@ -1285,7 +1285,7 @@ enum kernel_scheduler_status arch_process_clone_current(
         /* A CLONE_FILES child can inspect the descriptor as soon as queued.
          * File-table rank precedes the scheduler rank. */
         struct kernel_raw_guard files_guard __attribute__((cleanup(kernel_raw_scope_release)))={0};
-        if(pidfd.files) kernel_raw_lock_acquire(kernel_pidfd_clone_files_lock(&pidfd),&files_guard);
+        if(pidfd.files) kernel_raw_rwlock_write_acquire(kernel_pidfd_clone_files_lock(&pidfd),&files_guard);
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
         struct kernel_task *leader = parent->group_leader;
         rejected = kernel_reboot_requested_locked() || parent->retirement || parent->terminate_requested ||

@@ -39,12 +39,12 @@ int kernel_record_lock_set(struct kernel_record_lock_state *state,
                            const void *owner, uint8_t kind, int32_t pid,
                            int64_t start, int64_t end, int16_t type,
                            struct kernel_heap *heap,
-                           struct kernel_raw_lock *owner_lock);
+                           struct kernel_raw_rwlock *owner_lock);
 
 /* Removes only this owner's locks on state; never allocates or does I/O. */
 void kernel_record_lock_release(struct kernel_record_lock_state *state,
                                 struct kernel_record_lock **owner_head,
                                 struct kernel_heap *heap,
-                                struct kernel_raw_lock *owner_lock);
+                                struct kernel_raw_rwlock *owner_lock);
 
 #endif

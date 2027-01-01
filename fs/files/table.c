@@ -337,7 +337,7 @@ static enum kernel_files_status create_files(
                    : KERNEL_FILES_STATUS_STATE;
     }
     __atomic_store_n(&record->references, 1U, __ATOMIC_RELAXED);
-    kernel_raw_lock_init(&record->metadata_lock, KERNEL_RAW_RANK_OBJECT);
+    kernel_raw_rwlock_init(&record->metadata_lock, KERNEL_RAW_RANK_OBJECT);
     if (capacity == FORK_INLINE_SLOTS) {
         slots = ((struct small_files_record *)record)->slots;
     } else {
@@ -493,7 +493,7 @@ Retry:
     destination->nofile_limit = source->nofile_limit;
     struct kernel_raw_guard source_guard = {.lock = NULL};
     if (!sole) {
-        kernel_raw_lock_acquire(&src->metadata_lock, &source_guard);
+        kernel_raw_rwlock_write_acquire(&src->metadata_lock, &source_guard);
         if (src->statistics.capacity != capacity) {
             kernel_raw_lock_release(&source_guard);
             if (kernel_files_release(destination)) __builtin_trap();
@@ -934,7 +934,7 @@ struct kernel_open_file_description *kernel_files_hold_fd(
     struct kernel_files *files, int64_t fd, struct kernel_files_pin_guard *guard)
 {
     if (guard->description) __builtin_trap();
-    KERNEL_FILES_SCOPE(guard_lock, files);
+    KERNEL_FILES_READ_SCOPE(guard_lock, files);
     struct kernel_open_file_description *description = lookup_locked(files, fd);
     if (description && kernel_open_file_acquire(description) != KERNEL_OPEN_FILE_STATUS_OK) __builtin_trap();
     *guard = (struct kernel_files_pin_guard){files, description};
@@ -959,7 +959,7 @@ void kernel_files_pin_poll(struct kernel_files *files, struct poll_active *activ
     if (!kernel_files_is_live(files)) return;
     for (uint32_t first = 0; first < count; first += FD_BATCH) {
         uint32_t end = first + FD_BATCH < count ? first + FD_BATCH : count;
-        KERNEL_FILES_SCOPE(guard, files);
+        KERNEL_FILES_READ_SCOPE(guard, files);
         for (uint32_t i = first; i < end; ++i) {
             struct kernel_open_file_description *file = lookup_locked(files, active[i].pfd.fd);
             if (file && kernel_open_file_acquire(file) == KERNEL_OPEN_FILE_STATUS_OK)
@@ -987,20 +987,77 @@ static inline int poll_slot_ready(const struct kernel_open_file_description *fil
     }
 }
 
-int kernel_files_poll_immediate(struct kernel_files *files,struct kernel_pollfd *fds,uint32_t count)
+/* A sole user can borrow a slot until syscall return. On UP the table
+ * guard excludes endpoint updates too. Shared SMP tables must drop their
+ * lock before taking the same-rank socket lock and therefore need pins. */
+static inline bool poll_borrow_unix(const struct kernel_files *files)
 {
-    int ready=0;
-    for (uint32_t first=0;first<count;first+=64) {
-        uint32_t end=count-first>64 ? first+64 : count;
-        KERNEL_FILES_SCOPE(guard,files);
-        for (uint32_t i=first;i<end;i++) {
-            struct kernel_pollfd *p=&fds[i];
-            int mask=p->fd<0 ? 0 : poll_slot_ready(lookup_locked(files,p->fd));
-            if (mask<0) return -1;
-            p->revents=mask & (p->events|KERNEL_POLLERR|KERNEL_POLLHUP|KERNEL_POLLNVAL);
-            ready+=p->revents!=0;
+    return BOAROS_MAX_CPUS == 1 || files_sole_owner(files);
+}
+
+/* At most one of the two locks can be held. The borrowed SMP path
+ * takes the UNIX lock lazily, while UP only needs the table guard. */
+struct poll_guard {
+    struct kernel_raw_read_guard reader;
+    bool endpoint;
+};
+
+static inline void poll_guard_enter(struct poll_guard *guard, struct kernel_files *files, bool borrow)
+{
+    guard->reader.raw.lock = NULL;
+    guard->endpoint = BOAROS_MAX_CPUS > 1 && borrow;
+    if (!guard->endpoint)
+        kernel_raw_rwlock_read_acquire(&files->record->metadata_lock, &guard->reader);
+}
+
+static inline void poll_guard_leave(struct poll_guard *guard)
+{
+    struct kernel_raw_guard *raw = &guard->reader.raw;
+    if (!raw->lock) return;
+#if BOAROS_COST_DIAGNOSTICS
+    struct kernel_cost_tag tag = raw->cost;
+    uint64_t wait = tag.epoch ? raw->wait_ticks : 0;
+    uint64_t hold = tag.epoch ? kernel_cost_clock() - raw->hold_start : 0;
+#endif
+    if (guard->endpoint) kernel_raw_lock_release(raw);
+    else kernel_raw_rwlock_read_release(&guard->reader);
+#if BOAROS_COST_DIAGNOSTICS
+    if (tag.epoch) {
+        kernel_cost_add_tag(tag, guard->endpoint ? COST_NETWORK_STATE_WAIT_TICKS : COST_FD_TABLE_WAIT, wait);
+        kernel_cost_add_tag(tag, guard->endpoint ? COST_NETWORK_STATE_HOLD_TICKS : COST_FD_TABLE_HOLD, hold);
+    }
+#endif
+}
+
+int kernel_files_poll_immediate(struct kernel_files *files, struct kernel_pollfd *fds,
+    uint32_t count, uint32_t *completed)
+{
+    int ready = 0;
+    bool borrow = poll_borrow_unix(files);
+    for (uint32_t i = 0; i < count;) {
+        uint32_t end = count - i > 64 ? i + 64 : count;
+        struct poll_guard guard __attribute__((cleanup(poll_guard_leave)));
+        poll_guard_enter(&guard, files, borrow);
+        for (; i < end; i++) {
+            struct kernel_pollfd *p = &fds[i];
+            struct kernel_open_file_description *file = lookup_locked(files, p->fd);
+            int mask;
+            if (borrow && file && file->kind == KERNEL_OPEN_FILE_KIND_SOCKET && file->unix_socket) {
+                if (end - i > KERNEL_SOCKET_POLL_BATCH) end = i + KERNEL_SOCKET_POLL_BATCH;
+                mask = kernel_socket_unix_poll_snapshot(file->socket,
+                    (uint16_t)p->events | KERNEL_POLLERR | KERNEL_POLLHUP, &guard.reader.raw);
+            } else {
+                mask = p->fd < 0 ? 0 : poll_slot_ready(file);
+                if (mask < 0) {
+                    *completed = i;
+                    return ready;
+                }
+            }
+            p->revents = mask & (p->events | KERNEL_POLLERR | KERNEL_POLLHUP | KERNEL_POLLNVAL);
+            ready += p->revents != 0;
         }
     }
+    *completed = count;
     return ready;
 }
 
@@ -1020,7 +1077,7 @@ static int select_grow(struct kernel_files *files, struct select_snapshot *snaps
             return -KERNEL_ENOMEM;
     }
     memcpy(storage, snapshot->active, count * stride);
-    if (count > KERNEL_POLL_STACK_CAPACITY)
+    if (count > KERNEL_SELECT_INLINE)
         kernel_heap_release(files->heap, snapshot->active);
     snapshot->active = storage;
     return (int)capacity;
@@ -1037,12 +1094,15 @@ static inline unsigned select_count(uint64_t bits)
     return (unsigned)((bits * UINT64_C(0x0101010101010101)) >> 56);
 }
 
-int kernel_files_scan_select(struct kernel_files *files, unsigned nfds, const uint64_t *readfds,
+/* Keep the shared-table loop free of the borrowed endpoint guard: the
+ * table and UNIX locks have equal rank and must never nest here. */
+static inline __attribute__((always_inline)) int scan_select(
+    struct kernel_files *files, unsigned nfds, const uint64_t *readfds,
     const uint64_t *writefds, const uint64_t *exceptfds, uint64_t *out_read,
-    uint64_t *out_write, bool immediate, struct select_snapshot *snapshot)
+    uint64_t *out_write, bool immediate, struct select_snapshot *snapshot, bool borrow)
 {
     enum { SELECT_BATCH = 64, PIN_BATCH = 8 };
-    unsigned capacity = KERNEL_POLL_STACK_CAPACITY;
+    unsigned capacity = KERNEL_SELECT_INLINE;
     int ready = 0;
     const unsigned words = KERNEL_FILES_BITMAP_WORDS(nfds);
     unsigned word = 0;
@@ -1052,7 +1112,8 @@ int kernel_files_scan_select(struct kernel_files *files, unsigned nfds, const ui
         struct kernel_pollfd pending;
         unsigned left = SELECT_BATCH, pins = PIN_BATCH, estimate = 0;
         {
-            KERNEL_FILES_SCOPE(guard, files);
+            struct poll_guard guard __attribute__((cleanup(poll_guard_leave)));
+            poll_guard_enter(&guard, files, borrow);
             do {
                 uint64_t reads = readfds[word], writes = writefds[word];
                 uint64_t exceptions = exceptfds[word], rd = 0, wr = 0;
@@ -1100,9 +1161,17 @@ int kernel_files_scan_select(struct kernel_files *files, unsigned nfds, const ui
                             __atomic_load_n(&file->pipe->writers, __ATOMIC_RELAXED))
                             continue;
                     }
-                    int events = poll_slot_ready(file);
+                    int events;
+                    if (borrow && file->kind == KERNEL_OPEN_FILE_KIND_SOCKET && file->unix_socket) {
+                        if (left >= KERNEL_SOCKET_POLL_BATCH) left = KERNEL_SOCKET_POLL_BATCH - 1;
+                        events = kernel_socket_unix_poll_snapshot(file->socket,
+                            KERNEL_POLLIN | KERNEL_POLLERR | KERNEL_POLLHUP |
+                            (write ? KERNEL_POLLOUT : 0), &guard.reader.raw);
+                    } else {
+                        events = poll_slot_ready(file);
+                    }
                     if (events >= 0 && !(events & KERNEL_POLLNVAL)) {
-                        if (read && (events & (KERNEL_POLLIN | KERNEL_POLLERR))) {
+                        if (read && (events & (KERNEL_POLLIN | KERNEL_POLLERR | KERNEL_POLLHUP))) {
                             rd |= bit;
                             ready++;
                         }
@@ -1110,11 +1179,13 @@ int kernel_files_scan_select(struct kernel_files *files, unsigned nfds, const ui
                             wr |= bit;
                             ready++;
                         }
-                        /* Only an unready event counter can change while we sleep.
-                         * It needs a wait source unless the call must return now. */
-                        if (ready || immediate || file->kind != KERNEL_OPEN_FILE_KIND_EVENTFD)
+                        /* A changing source must still register and recheck
+                         * if this call might have to sleep. */
+                        if (ready || immediate || (file->kind != KERNEL_OPEN_FILE_KIND_EVENTFD &&
+                                                   file->kind != KERNEL_OPEN_FILE_KIND_SOCKET))
                             continue;
                     }
+                    if (BOAROS_MAX_CPUS > 1 && borrow) poll_guard_leave(&guard);
                     if (kernel_open_file_acquire(file) != KERNEL_OPEN_FILE_STATUS_OK)
                         __builtin_trap();
                     pins--;
@@ -1140,6 +1211,7 @@ int kernel_files_scan_select(struct kernel_files *files, unsigned nfds, const ui
                 out_read[word] |= rd;
                 out_write[word] |= wr;
                 if (!pending_bits) word++;
+                if (BOAROS_MAX_CPUS > 1 && borrow && guard.reader.raw.lock) break;
             } while (word < words && left && pins && !overflow);
         }
         if (overflow) {
@@ -1157,6 +1229,29 @@ int kernel_files_scan_select(struct kernel_files *files, unsigned nfds, const ui
         }
     }
     return ready;
+}
+
+#if BOAROS_MAX_CPUS > 1
+static __attribute__((noinline)) int scan_shared_select(struct kernel_files *files, unsigned nfds, const uint64_t *readfds,
+    const uint64_t *writefds, const uint64_t *exceptfds, uint64_t *out_read,
+    uint64_t *out_write, bool immediate, struct select_snapshot *snapshot)
+{
+    return scan_select(files, nfds, readfds, writefds, exceptfds,
+                       out_read, out_write, immediate, snapshot, false);
+}
+#endif
+
+int kernel_files_scan_select(struct kernel_files *files, unsigned nfds, const uint64_t *readfds,
+    const uint64_t *writefds, const uint64_t *exceptfds, uint64_t *out_read,
+    uint64_t *out_write, bool immediate, struct select_snapshot *snapshot)
+{
+#if BOAROS_MAX_CPUS > 1
+    if (!poll_borrow_unix(files))
+        return scan_shared_select(files, nfds, readfds, writefds, exceptfds,
+                                  out_read, out_write, immediate, snapshot);
+#endif
+    return scan_select(files, nfds, readfds, writefds, exceptfds,
+                       out_read, out_write, immediate, snapshot, true);
 }
 
 enum kernel_files_status kernel_files_pin_epoll_control(
@@ -1232,7 +1327,7 @@ static enum kernel_files_status pin_file(
         linux_result == 0) {
         return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
     }
-    KERNEL_FILES_SCOPE(guard, files);
+    KERNEL_FILES_READ_SCOPE(guard, files);
     description = lookup_locked(files, fd);
     if (!description || (require_data && description->kind == KERNEL_OPEN_FILE_KIND_PATH)) {
         *linux_result = -KERNEL_EBADF;

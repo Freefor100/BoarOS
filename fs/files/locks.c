@@ -180,7 +180,7 @@ enum kernel_files_status kernel_files_fcntl_lock(
         goto out;
     }
     const void *owner = kind ? (const void *)file : (const void *)files->record;
-    struct kernel_raw_lock *owner_lock = kind ? NULL : &files->record->metadata_lock;
+    struct kernel_raw_rwlock *owner_lock = kind ? NULL : &files->record->metadata_lock;
     if (query) {
         result = kernel_record_lock_get(state, owner, kind, start, end, flock.type, &found);
     } else {

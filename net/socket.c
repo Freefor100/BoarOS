@@ -10680,6 +10680,21 @@ static uint32_t socket_poll_locked(struct kernel_socket *socket, uint32_t mask)
     return events & mask;
 }
 
+uint32_t kernel_socket_unix_poll_snapshot(struct kernel_socket *socket, uint32_t mask,
+    struct kernel_raw_guard *state)
+{
+    if (BOAROS_LOCK_DEBUG && !kernel_socket_is_unix(socket)) __builtin_trap();
+#if BOAROS_MAX_CPUS > 1
+    if (!state->lock) kernel_raw_lock_acquire(&socket_state_lock, state);
+#else
+    (void)state;
+    if (BOAROS_LOCK_DEBUG && arch_interrupt_is_enabled()) __builtin_trap();
+#endif
+    /* UNIX readiness only inspects endpoint and peer fields, and may set
+     * unix_space_wait. No notification, callback or allocation is needed. */
+    return socket_poll_locked(socket, mask);
+}
+
 uint32_t kernel_socket_poll_mask(struct kernel_socket *socket, uint32_t mask,
     struct kernel_wait_queue **queue)
 {

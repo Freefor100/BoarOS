@@ -12,6 +12,7 @@
 #include <kernel/signal.h>
 #include <kernel/signal_fd.h>
 #include <kernel/socket.h>
+#include <kernel/socket_control.h>
 #include <kernel/task.h>
 #include <kernel/task_state.h>
 #include <kernel/personality.h>
@@ -250,13 +251,37 @@ static int poll_run_socket(struct kernel_socket *socket, struct kernel_task *tas
     return events != 0;
 }
 
+/* A successful non-final UNIX put can only dirty the rights graph.
+ * Coalesce that notification across a bounded run. Never touch a file
+ * after giving up its pin. A racing or final put uses the full close path. */
 static void poll_release(struct kernel_files *files, struct poll_active *active, uint32_t count)
 {
+    unsigned changed = 0;
     for (uint32_t i = 0; i < count; i++) {
-        if (active[i].file && kernel_open_file_release(&active[i].file) ==
+        struct kernel_open_file_description *file = active[i].file;
+        if (!file) continue;
+        if (file->kind == KERNEL_OPEN_FILE_KIND_SOCKET && file->unix_socket) {
+            uint32_t refs = __atomic_load_n(&file->references, __ATOMIC_RELAXED);
+            if (refs > 1 && refs != UINT32_MAX &&
+                __atomic_compare_exchange_n(&file->references, &refs, refs - 1, 1,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                active[i].file = NULL;
+                if (++changed == KERNEL_SOCKET_POLL_BATCH) {
+                    kernel_socket_rights_changed();
+                    changed = 0;
+                }
+                continue;
+            }
+        }
+        if (changed) {
+            kernel_socket_rights_changed();
+            changed = 0;
+        }
+        if (kernel_open_file_release(&active[i].file) ==
             KERNEL_OPEN_FILE_STATUS_CLEANUP_REQUIRED && active[i].file)
             kernel_files_queue_description(files, active[i].file);
     }
+    if (changed) kernel_socket_rights_changed();
 }
 
 static int core_poll_run(
@@ -477,10 +502,12 @@ enum kernel_files_status kernel_files_ppoll(
         }
     }
 
-    ret = immediate ? kernel_files_poll_immediate(files, pfds, nfds) : -1;
-    if (ret < 0) {
-        ret = core_poll_run(files, task, pfds, nfds, target_monotonic_ns,
-                            immediate, mask_modified, saved_mask, NULL);
+    uint32_t completed = 0;
+    ret = immediate ? kernel_files_poll_immediate(files, pfds, nfds, &completed) : 0;
+    if (!immediate || completed < nfds) {
+        int pending = core_poll_run(files, task, pfds + completed, nfds - completed,
+                                    target_monotonic_ns, immediate, mask_modified, saved_mask, NULL);
+        ret = pending < 0 ? pending : ret + pending;
         mask_modified = 0; /* core_poll_run owns restoration, including EINTR. */
     }
 
@@ -526,7 +553,8 @@ enum kernel_files_status kernel_files_pselect6(
     uint64_t user_sigdata,
     int64_t *linux_result)
 {
-    uint64_t stack_fds[6 * 2];
+    enum { inline_words = 8 };
+    uint64_t stack_fds[6 * inline_words];
     uint64_t *in_rfds = &stack_fds[0];
     uint64_t *in_wfds = &stack_fds[1];
     uint64_t *in_efds = &stack_fds[2];
@@ -534,7 +562,7 @@ enum kernel_files_status kernel_files_pselect6(
     uint64_t *out_wfds = &stack_fds[4];
     uint64_t *out_efds = &stack_fds[5];
     void *heap_bitsets = 0;
-    struct poll_active stack_active[KERNEL_POLL_STACK_CAPACITY];
+    struct poll_active stack_active[KERNEL_SELECT_INLINE];
     struct select_snapshot snapshot = {.active = stack_active};
     uint64_t target_monotonic_ns = 0U;
     int has_timeout = 0;
@@ -604,10 +632,10 @@ enum kernel_files_status kernel_files_pselect6(
 
     /* Keep the common one-word sets packed and clear only their six words. */
     if (words <= 1U) {
-        __builtin_memset(stack_fds, 0, 6U * sizeof(*stack_fds));
+        for (unsigned i = 0; i < 6; ++i) stack_fds[i] = 0;
     } else {
-        if (words == 2U) {
-            __builtin_memset(stack_fds, 0, sizeof(stack_fds));
+        if (words <= inline_words) {
+            __builtin_memset(stack_fds, 0, 6U * bytes);
         } else {
             enum kernel_heap_status hs = kernel_heap_allocate(
                 files->heap, 6U * bytes, &heap_bitsets);

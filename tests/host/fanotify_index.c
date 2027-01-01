@@ -174,7 +174,7 @@ void kernel_pidfd_cancel_prepared(struct kernel_pidfd_prepared *prepared)
 }
 void kernel_pidfd_install_prepared_locked(struct kernel_pidfd_prepared *prepared)
 {
-    assert(kernel_raw_lock_owned(&prepared->files->record->metadata_lock) &&
+    assert(kernel_raw_lock_owned(&prepared->files->record->metadata_lock.writer) &&
            prepared->fd == 10 && prepared->file == &pidfd_file && pidfd_reserved == 1);
     pidfd_installed++;
     pidfd_reserved--;
@@ -195,7 +195,7 @@ int kernel_files_open_fanotify_event(struct kernel_files *files, struct kernel_v
 enum kernel_files_status kernel_files_install_owned_locked(struct kernel_files *files, uint32_t fd,
     uint32_t flags, struct kernel_open_file_description **file)
 {
-    assert(kernel_raw_lock_owned(&files->record->metadata_lock) &&
+    assert(kernel_raw_lock_owned(&files->record->metadata_lock.writer) &&
            fd == 9 && flags == KERNEL_FILES_FD_CLOEXEC &&
            reserved == 1 && *file == &legacy_file);
     reserved--;
@@ -475,7 +475,7 @@ static void read_legacy(void)
     struct kernel_vfs_path path = {.dentry = &watched};
     struct fan_event event = {.sender = &sender_a, .path = &path, .mask = VFS_NOTIFY_OPEN | FAN_ONDIR};
     struct kernel_files_record file_table = {0};
-    kernel_raw_lock_init(&file_table.metadata_lock, KERNEL_RAW_RANK_TASK_FILES);
+    kernel_raw_rwlock_init(&file_table.metadata_lock, KERNEL_RAW_RANK_TASK_FILES);
     struct kernel_files files = {.record = &file_table, .heap = &heap};
     struct kernel_fanotify_read read = {.group = group, .files = &files};
     struct fan_metadata output;
@@ -582,7 +582,7 @@ static void read_pidfd(void)
         .sender = &sender_a, .handle_type = 1, .fsid = 42, .mask = VFS_NOTIFY_OPEN,
     };
     struct kernel_files_record file_table = {0};
-    kernel_raw_lock_init(&file_table.metadata_lock, KERNEL_RAW_RANK_TASK_FILES);
+    kernel_raw_rwlock_init(&file_table.metadata_lock, KERNEL_RAW_RANK_TASK_FILES);
     struct kernel_files files = {.record = &file_table, .heap = &heap};
     struct kernel_fanotify_read read = {.group = group, .files = &files};
     struct {

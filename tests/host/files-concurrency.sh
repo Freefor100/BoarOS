@@ -23,6 +23,6 @@ for shift in ${FILES_HOST_SHIFTS:-12 14}; do
         "$build_dir/table-$shift.o" fs/files/path.c fs/files/metadata.c fs/fs_context.c kernel/namespace.c fs/open_file.c fs/async_io.c fs/block_file.c fs/loop.c fs/disk_mount.c fs/pipe.c fs/vfs.c fs/tmpfs.c fs/file_mapping.c \
         fs/record_lock.c fs/flock.c fs/page_cache.c fs/ext4_backend.c fs/fat32.c fs/lwext4_port.c \
         kernel/block.c third_party/lwext4/src/*.c \
-        ${FILES_HOST_LDFLAGS:-} -Wl,--gc-sections,--wrap=kernel_open_file_acquire,--wrap=kernel_open_file_release,--wrap=kernel_vfs_path_acquire,--wrap=kernel_heap_allocate_zeroed,--wrap=memcpy,--wrap=kernel_raw_lock_acquire -o "$build_dir/concurrency-$shift"
+        ${FILES_HOST_LDFLAGS:-} -Wl,--gc-sections,--wrap=kernel_open_file_acquire,--wrap=kernel_open_file_release,--wrap=kernel_vfs_path_acquire,--wrap=kernel_heap_allocate_zeroed,--wrap=memcpy,--wrap=kernel_raw_lock_acquire,--wrap=kernel_raw_rwlock_write_acquire,--wrap=kernel_raw_rwlock_read_acquire -o "$build_dir/concurrency-$shift"
     timeout 30s "$build_dir/concurrency-$shift"
 done
