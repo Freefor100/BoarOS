@@ -27,6 +27,13 @@ void *sync_test_cpu(void) { return &test_cpu; }
 void *sync_test_current_task(void) { return NULL; }
 void sync_test_current_task_set(void *task) { (void)task; __builtin_trap(); }
 uintptr_t sync_test_stack(void) { return 0; }
+#if BOAROS_USER_SMP
+enum kernel_mm_status kernel_mm_release(struct kernel_mm *mm)
+{ (void)mm; __builtin_trap(); }
+enum kernel_files_status kernel_files_release_for_task(struct kernel_files *files,
+    struct kernel_task *task)
+{ (void)files; (void)task; __builtin_trap(); }
+#endif
 enum physical_page_status physical_page_allocate(struct physical_page_allocator *owner, uint64_t *address)
 {
     assert(owner == &allocator && !metadata_owned);
@@ -137,6 +144,9 @@ static void cache_reuse_and_pressure(void)
     assert(!physical_page_release(&allocator, task->physical_address));
     assert(stack_owned && map_calls == maps_before + 1);
     assert(scheduler.stack_statistics.minimum_free_bytes == 127);
+#if BOAROS_USER_SMP
+    test_cpu.logical_id = 1;
+#endif
     assert(!allocate_task_pages(&task) && !map_task_stack(task));
     assert(task->stack_low == low && task->stack_high == high && map_calls == maps_before + 1);
     assert(((unsigned char *)low)[126] == KERNEL_STACK_FILL);
@@ -146,8 +156,16 @@ static void cache_reuse_and_pressure(void)
     assert(!kernel_stack_cache_reclaim(&allocator));
 
     /* A later, shallower stack leaves the historical minimum unchanged. */
+#if BOAROS_USER_SMP
+    test_cpu.logical_id = 0;
+    struct cached_kernel_stack occupied;
+    __atomic_store_n(&kernel_stack_cache[0], &occupied, __ATOMIC_RELEASE);
+#endif
     task->arch.user_mode = 1;
     assert(!release_task_stack(task));
+#if BOAROS_USER_SMP
+    assert(take_cached_stack(0) == &occupied && kernel_stack_cache[1]);
+#endif
     assert(scheduler.stack_statistics.minimum_free_bytes == 127);
     assert(!physical_page_release(&allocator, task->physical_address));
     assert(kernel_stack_cache_reclaim(&allocator) == KERNEL_STACK_PAGES && !stack_owned);
@@ -229,6 +247,7 @@ static void capacity_cases(void)
 int main(void)
 {
     kernel_cpu_initialize(&test_cpu, 0, &bootstrap_io);
+    kernel_cpu_set_boot_count(BOAROS_MAX_CPUS);
     kernel_raw_lock_init(&kernel_wait_domain, KERNEL_RAW_RANK_SCHEDULER);
     scheduler.allocator = &allocator;
     failed_mapping();

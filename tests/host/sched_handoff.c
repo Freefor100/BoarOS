@@ -33,6 +33,8 @@ void kernel_ptrace_switch_notify(struct kernel_ptrace_notice *notice)
 { assert(!notice->tracer && !notice->child && !notice->waiters.queue); }
 void kernel_ptrace_dispose(struct kernel_task *task)
 { assert(!task->ptrace); }
+void ptrace_terminate_locked(struct kernel_task *task)
+{ (void)task; __builtin_trap(); }
 void kernel_namespace_put(struct kernel_namespace *ns)
 { assert(!ns); }
 void seccomp_listener_drop_filter(struct seccomp_listener *listener)
@@ -117,6 +119,18 @@ uint32_t kernel_time_is_initialized(void) { return 1; }
 enum kernel_mm_status kernel_mm_resolve_owned_user_fault(struct kernel_mm *mm, struct kernel_task *task,
                                                    uint64_t address, uint32_t access)
 { (void)mm; (void)task; (void)address; (void)access; __builtin_trap(); /* Rejected kernel caller cannot enter MM. */ }
+/* A rejected kernel fault must not reach cgroup reclaim or victim selection. */
+void kernel_mm_pagemap_hold(const struct kernel_mm *mm, struct kernel_mm_pagemap *view)
+{ (void)mm; (void)view; __builtin_trap(); }
+void kernel_mm_pagemap_put(struct kernel_mm_pagemap *view)
+{ (void)view; __builtin_trap(); }
+uint64_t kernel_mm_oom_pages(const struct kernel_mm *mm)
+{ (void)mm; __builtin_trap(); }
+enum kernel_mm_status kernel_mm_lookup(const struct kernel_mm *mm, uint64_t address,
+    struct kernel_mm_mapping *mapping)
+{ (void)mm; (void)address; (void)mapping; __builtin_trap(); }
+struct kernel_io_context *kernel_io_context_current(void)
+{ return &cpu.current->io_context; }
 uint64_t riscv_time_read(void) { return now; }
 enum riscv_timer_status riscv_timer_set_scheduler_deadline(uint64_t deadline)
 { assert(!cpu.raw_locks);timer_request=deadline;return RISCV_TIMER_STATUS_NOT_STARTED; }
@@ -539,6 +553,37 @@ static void join_cursor_lifetime_case(void)
     assert(!kernel_wait_queue_close(&join.waiters) && !kernel_wait_queue_destroy(&join.waiters));
     puts("scheduler handoff: join waits for the detached remote cursor before returning its queue owner");
 }
+
+static void interrupted_reap_case(int blocked)
+{
+    setup(KERNEL_SCHED_OTHER, 0, 0);
+    kernel_sched_dequeue(&scheduler.runqueue, &peer.ready_node);
+    scheduler.cleanup_task = &peer;
+    kernel_wait_queue_init(&scheduler.cleanup_queue);
+    cpu.current = &peer;
+    peer.cpu = &cpu;
+    peer.state = KERNEL_THREAD_STATE_RUNNING;
+    peer.wait.on_cpu = 1;
+    peer.accounted = 1;
+    struct kernel_wait_token token;
+    assert(!kernel_wait_prepare(&scheduler.cleanup_queue, 0, 0, &token));
+    kernel_wait_record_transition(&peer.wait, token.generation, KERNEL_WAIT_COMMITTED, 0);
+    peer.wait.on_cpu = 0;
+    peer.state = KERNEL_THREAD_STATE_BLOCKED;
+    cpu.current = &running;
+    cpu.need_resched = SCHED_REAP_ON_RETURN;
+    if (blocked) {
+        KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        running.state = KERNEL_THREAD_STATE_BLOCKED;
+        assert(scheduler_select_next_locked(&cpu, &running, 1) == &peer);
+    } else {
+        assert(!scheduler_reschedule(0, 1, 0) && selected == &peer);
+    }
+    assert(!(cpu.need_resched & SCHED_REAP_ON_RETURN));
+    assert(kernel_wait_record_phase(&peer.wait) == KERNEL_WAIT_NOTIFIED);
+    assert(!kernel_wait_queue_registrations(&scheduler.cleanup_queue));
+    assert(!kernel_wait_finish(&token));
+}
 int main(int argc,char **argv)
 {
     deferred_slice_case();
@@ -585,6 +630,9 @@ int main(int argc,char **argv)
     assert(!scheduler_reschedule(0,0,1) && switches==1 && selected==&peer);
     puts("fair slice: short/long request rotation and overdue shortened deadline passed");
     if(argc==2&&!strcmp(argv[1],"--slice-only"))return 0;
+    interrupted_reap_case(0);
+    interrupted_reap_case(1);
+    puts("scheduler handoff: blocking or rescheduling before user return wakes the cleanup waiter");
     setup(KERNEL_SCHED_OTHER,0,0);
     struct kernel_wait_token token;
     enum kernel_wait_wake_reason reason;

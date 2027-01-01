@@ -834,13 +834,9 @@ enum kernel_signal_status kernel_signal_share(
         table->references++;
         child->signal_table_address = parent->signal_table_address;
     }
+    /* As in kernel_signal_fork, allocate_task_pages already cleared the
+     * unpublished child's private pending state. */
     child->signal_blocked = parent->signal_blocked;
-    child->signal_fault = (struct kernel_signal_fault){0};
-    child->signal_pending = 0U;
-    child->signal_child_info = (struct kernel_signal_child_info){0};
-    child->signal_wait_mask = 0U;
-    memset(child->signal_sender, 0, sizeof(child->signal_sender));
-    memset(child->signal_code, 0, sizeof(child->signal_code));
     return KERNEL_SIGNAL_STATUS_OK;
 }
 

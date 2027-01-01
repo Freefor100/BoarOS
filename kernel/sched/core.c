@@ -738,6 +738,19 @@ static struct cached_kernel_stack *take_cached_stack(unsigned cpu)
     return __atomic_exchange_n(&kernel_stack_cache[cpu], NULL, __ATOMIC_ACQUIRE);
 }
 
+/* Stack mappings are shared by all CPUs. A new thread can exit on a
+ * different CPU from its creator; the exchange transfers sole ownership
+ * of the mapping, as it does when reclaim races a local allocation. */
+static struct cached_kernel_stack *reuse_mapped_stack(unsigned cpu)
+{
+    struct cached_kernel_stack *stack = take_cached_stack(cpu);
+#if BOAROS_USER_SMP
+    for (unsigned i = 1; !stack && i < BOAROS_MAX_CPUS; ++i)
+        stack = take_cached_stack((cpu + i) % BOAROS_MAX_CPUS);
+#endif
+    return stack;
+}
+
 static void release_mapped_stack(uintptr_t top, uint64_t physical)
 {
     uint64_t base = top - KERNEL_STACK_BYTES;
@@ -794,7 +807,7 @@ enum kernel_scheduler_status allocate_task_pages(struct kernel_task **task)
     kernel_wait_node_init(&thread->default_wait_node, thread);
     thread->physical_address = metadata_address;
     thread->stack_physical_address = KERNEL_THREAD_NO_PAGE;
-    struct cached_kernel_stack *cached = take_cached_stack(stack_cache_cpu(thread->cpu));
+    struct cached_kernel_stack *cached = reuse_mapped_stack(stack_cache_cpu(thread->cpu));
     if (cached) {
         uintptr_t top = (uintptr_t)(cached + 1);
         uintptr_t dirty = cached->dirty_start;
@@ -977,9 +990,19 @@ enum kernel_scheduler_status release_task_stack(struct kernel_task *thread)
             scheduler.stack_statistics.maximum_used_bytes = used_bytes;
         if (mapped && thread->arch.user_mode && scheduler.cleanup_task && !scheduler.shutdown_waiting) {
             unsigned cpu = stack_cache_cpu(thread->cpu);
-            /* Only the retirement side can populate a slot. Claimants and
-             * memory pressure only take its owner with an atomic exchange. */
-            if (!__atomic_load_n(&kernel_stack_cache[cpu], __ATOMIC_RELAXED)) {
+            /* Retirement is serialized here. A single reaper can retire
+             * stacks for several CPUs, so use a free slot before unmapping.
+             * Allocators and reclaimers can only empty a slot. */
+#if BOAROS_USER_SMP
+            const unsigned slots = kernel_cpu_get_boot_count();
+#else
+            const unsigned slots = 1;
+#endif
+            for (unsigned i = 0; i < slots; ++i) {
+                if (__atomic_load_n(&kernel_stack_cache[cpu], __ATOMIC_RELAXED)) {
+                    if (++cpu == slots) cpu = 0;
+                    continue;
+                }
                 struct cached_kernel_stack *stack = (struct cached_kernel_stack *)top - 1;
                 *stack = (struct cached_kernel_stack){physical, (uintptr_t)cursor};
                 clear_task_stack(thread);

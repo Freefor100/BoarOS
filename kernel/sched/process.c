@@ -492,10 +492,9 @@ enum kernel_mm_status kernel_scheduler_resolve_current_user_fault(
     return result;
 }
 
-static enum kernel_scheduler_status validate_child_endpoints(
+static enum kernel_scheduler_status validate_child_endpoints_locked(
     const struct kernel_task *parent)
 {
-    KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
     if (parent == 0 || parent->magic != KERNEL_THREAD_MAGIC ||
         parent->arch.user_mode != 1U || parent->tid_owned != 1U ||
         parent->tid <= 0 ||
@@ -1206,9 +1205,10 @@ enum kernel_scheduler_status arch_process_clone_current(
                 ? KERNEL_SCHEDULER_STATUS_OK
                 : KERNEL_SCHEDULER_STATUS_INVALID_STATE);
     }
-    child->signal_stack = parent->signal_stack;
     if ((flags & LINUX_CLONE_VM) && !(flags & LINUX_CLONE_VFORK))
         kernel_signal_stack_reset(child);
+    else
+        child->signal_stack = parent->signal_stack;
     arch_thread_set_mm(&child->arch, child_context);
     if ((flags & LINUX_CLONE_CHILD_CLEARTID) != 0U)
         child->clear_tid_address = child_tid;
@@ -2178,8 +2178,65 @@ static int cleanup_task_io_requests(struct kernel_task *thread)
     return 0;
 }
 
-enum kernel_scheduler_status kernel_scheduler_reap_one(
-    struct kernel_thread_completion *completion)
+/* Publish usage, quota and membership together. A traced member can remain
+ * visible as a separate zombie, but never owns the original group timers. */
+static void detach_exited_member_locked(struct kernel_task *thread,
+    struct kernel_task *leader)
+{
+    struct kernel_task_usage departed;
+    scheduler_usage_thread_locked(thread, &departed);
+    scheduler_usage_add(&leader->limits->dead_usage, &departed);
+    kernel_nproc_release_locked(thread);
+    thread->group_previous->group_next = thread->group_next;
+    thread->group_next->group_previous = thread->group_previous;
+    if (leader->group_members <= 1U || ++leader->group_epoch == 0) __builtin_trap();
+    leader->group_members--;
+    if (leader->group_members == 1U && leader->state == KERNEL_THREAD_STATE_GROUP_DEAD) {
+        if (!leader->group_exiting) {
+            leader->completion.reason = thread->completion.reason;
+            leader->completion.status = thread->completion.status;
+            leader->completion.detail = thread->completion.detail;
+        }
+        leader->wait_status = user_wait_status(&leader->completion);
+        leader->state = KERNEL_THREAD_STATE_EXITED;
+        exited_append_locked(leader);
+    }
+    thread->group_leader = thread;
+    thread->group_members = 1U;
+    thread->group_next = thread->group_previous = thread;
+}
+
+#if BOAROS_MAX_CPUS == 1
+/* Only a peer that still owns these same live resources can release the
+ * departing handles without closing the process or its files. A sole TID
+ * reference also rules out child_creator links and pidfd observers. */
+static int can_reap_sibling_locked(struct kernel_task *thread, struct kernel_task *peer)
+{
+    if (!peer || !peer->arch.user_mode || peer->proc_exiting || peer->terminate_requested ||
+        !thread || thread == peer || thread->group_leader != peer->group_leader || thread == thread->group_leader ||
+        !thread->group_leader || thread->group_leader->group_exiting ||
+        thread->group_leader->group_execing || thread->completion.reason != KERNEL_THREAD_EXIT_SYSCALL ||
+        thread->publish_completion || thread->parent || thread->vfork_child || thread->ptrace ||
+        peer->ptrace || thread->exec_transaction || thread->files_change || thread->storage_borrows ||
+        thread->io_uring_call || thread->remote_memory_request || thread->oom_reaping ||
+        scheduler.shutdown_waiting || scheduler.retired_tasks || scheduler.exited_head != thread ||
+        scheduler.exited_tail != thread || kernel_reboot_requested_locked()) return 0;
+    struct kernel_pid *tid = process_identity(thread, KERNEL_PID_TID);
+    return tid && tid->references == 1 &&
+        thread->mm.state == KERNEL_MM_LIVE && thread->mm.record == peer->mm.record &&
+        thread->files.state == KERNEL_FILES_LIVE && thread->files.record == peer->files.record &&
+        thread->fs.state == KERNEL_FS_CONTEXT_LIVE && thread->fs.record == peer->fs.record &&
+        thread->fs.namespace == peer->fs.namespace && thread->credentials == peer->credentials &&
+        !thread->credentials_override && !peer->credentials_override &&
+        thread->signal_table_address == peer->signal_table_address &&
+        thread->seccomp_filter == peer->seccomp_filter && !thread->pid_for_children &&
+        thread->uts_namespace == peer->uts_namespace && thread->ipc_namespace == peer->ipc_namespace &&
+        thread->net_namespace == peer->net_namespace && thread->cgroup_namespace == peer->cgroup_namespace;
+}
+#endif
+
+static enum kernel_scheduler_status reap_one(
+    struct kernel_thread_completion *completion, int sibling)
 {
     kernel_assert_service_context();
     struct kernel_thread_completion result;
@@ -2203,24 +2260,45 @@ enum kernel_scheduler_status kernel_scheduler_reap_one(
     if (status != KERNEL_SCHEDULER_STATUS_OK) {
         return status;
     }
-    if (kernel_cpu_current()->current != (scheduler.cleanup_task ? scheduler.cleanup_task : kernel_cpu_current()->idle)) {
+    struct kernel_cpu *cpu = kernel_cpu_current();
+    if (!sibling && cpu->current != (scheduler.cleanup_task ? scheduler.cleanup_task : cpu->idle)) {
         return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     }
+#if BOAROS_MAX_CPUS == 1
+    /* A switch returns into an interrupted kernel call. Only take over
+     * after that call has finished its wait and released its I/O borrows. */
+    if (sibling) {
+        const struct kernel_io_context *io = &cpu->current->io_context;
+        if (cpu->preempt_depth || cpu->switch_previous || io->locks || io->user_pins ||
+            io->cache_writes || io->backend_depth ||
+            kernel_wait_record_phase(&cpu->current->wait) != KERNEL_WAIT_FINISHED)
+            return KERNEL_SCHEDULER_STATUS_BUSY;
+    }
+#endif
 #if BOAROS_LOCK_DEBUG
     status = validate_queues();
     if (status != KERNEL_SCHEDULER_STATUS_OK) {
         return status;
     }
 #endif
-    scheduler_task_collect();
     struct kernel_task *claim __attribute__((cleanup(reap_claim_end))) = 0;
-    {
+    for (;;) {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+#if BOAROS_MAX_CPUS == 1
+        if (sibling && !can_reap_sibling_locked(scheduler.exited_head, cpu->current))
+            return KERNEL_SCHEDULER_STATUS_BUSY;
+#endif
+        if (scheduler.retired_tasks) {
+            kernel_raw_lock_release(&guard);
+            scheduler_task_collect();
+            continue;
+        }
         thread = scheduler.exited_head;
         if (!thread) return KERNEL_SCHEDULER_STATUS_EMPTY;
         status = scheduler_task_claim_exit_locked(thread);
         if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
         claim = thread;
+        break;
     }
     if (thread->magic != KERNEL_THREAD_MAGIC ||
         thread->state != KERNEL_THREAD_STATE_EXITED ||
@@ -2229,8 +2307,7 @@ enum kernel_scheduler_status kernel_scheduler_reap_one(
         thread->publish_completion > 1U) {
         return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     }
-    struct kernel_pid *exit_identity __attribute__((cleanup(kernel_pidfd_notification_end))) =
-        kernel_pidfd_exit_identity(thread);
+    struct kernel_pid *exit_identity __attribute__((cleanup(kernel_pidfd_notification_end))) = NULL;
     /* Request handles may live on the old stack; release them before it. */
     if (thread->io_context.locks || thread->io_context.backend_depth) __builtin_trap();
     if (cleanup_task_io_requests(thread)) return KERNEL_SCHEDULER_STATUS_RESOURCE_CLEANUP;
@@ -2306,50 +2383,25 @@ enum kernel_scheduler_status kernel_scheduler_reap_one(
             (void)kernel_wait_queue_wake_all(&thread->group_wait_queue);
             return KERNEL_SCHEDULER_STATUS_EMPTY;
         }
-        if (thread->group_leader != 0 && thread->group_leader != thread) {
-            struct kernel_task *leader = thread->group_leader;
-            {
-            KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-            struct kernel_task_usage departed;
-            scheduler_usage_thread_locked(thread, &departed);
-            scheduler_usage_add(&leader->limits->dead_usage, &departed);
-            /* 与退出线程从组目录移除处在同一可观察边界。 */
-            kernel_nproc_release_locked(thread);
-            thread->group_previous->group_next = thread->group_next;
-            thread->group_next->group_previous = thread->group_previous;
-            if (!leader->group_members || ++leader->group_epoch == 0) __builtin_trap();
-            leader->group_members--;
-            if (leader->group_members == 1U &&
-                leader->state == KERNEL_THREAD_STATE_GROUP_DEAD) {
-                if (!leader->group_exiting) {
-                    leader->completion.reason = thread->completion.reason;
-                    leader->completion.status = thread->completion.status;
-                    leader->completion.detail = thread->completion.detail;
-                }
-                leader->wait_status = user_wait_status(&leader->completion);
-                leader->state = KERNEL_THREAD_STATE_EXITED;
-                exited_append_locked(leader);
-                    }
-            thread->group_leader = thread;
-            thread->group_members = 1U;
-            process_group_initialize(thread);
+        struct kernel_task *leader = thread->group_leader;
+        if (leader == thread) {
+            if (thread->controlling_tty) {
+                if (thread->session_leader) kernel_tty_disassociate(thread->controlling_tty, 1);
+                else kernel_task_tty_clear(thread);
             }
-            (void)kernel_wait_queue_wake_all(&leader->group_wait_queue);
+            /* GROUP_DEAD retains the process timers until its last member leaves. */
+            kernel_signal_timer_cancel(thread);
+            process_orphan_notify(thread, 0);
         }
-        if (thread->group_leader == thread && thread->controlling_tty) {
-            if (thread->session_leader) kernel_tty_disassociate(thread->controlling_tty, 1);
-            else kernel_task_tty_clear(thread);
-        }
-        /* GROUP_DEAD 的身份仍服务存活成员；最后成员退出才撤销 alarm。 */
-        if (thread->group_leader == thread) kernel_signal_timer_cancel(thread);
-        process_orphan_notify(thread, 0);
         /* Reparenting may append orphan zombies behind this tail. */
         struct kernel_ptrace_notice trace_notice;
         int traced;
         {
             KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
+            if (leader && leader != thread) detach_exited_member_locked(thread, leader);
             traced=ptrace_publish_final_locked(thread,&trace_notice);
             if (traced) {
+                exit_identity = kernel_pidfd_pin_observed_locked(thread);
                 exited_remove_locked(thread);
                 thread->state=KERNEL_THREAD_STATE_ZOMBIE;
                 thread->reaping=0;
@@ -2357,6 +2409,8 @@ enum kernel_scheduler_status kernel_scheduler_reap_one(
                 claim=0;
             }
         }
+        if (leader && leader != thread)
+            (void)kernel_wait_queue_wake_all(&leader->group_wait_queue);
         if (traced) {
             kernel_ptrace_switch_notify(&trace_notice);
             return KERNEL_SCHEDULER_STATUS_EMPTY;
@@ -2376,6 +2430,7 @@ enum kernel_scheduler_status kernel_scheduler_reap_one(
                 if (autoreap) {
                     child_remove_locked(parent, thread);
                 } else {
+                    exit_identity = kernel_pidfd_pin_observed_locked(thread);
                     exited_remove_locked(thread);
                     thread->state = KERNEL_THREAD_STATE_ZOMBIE;
                     thread->publish_completion = 0;
@@ -2389,36 +2444,44 @@ enum kernel_scheduler_status kernel_scheduler_reap_one(
             if (waiter) kernel_wait_cursor_wake(&cursor, 1);
             if (!autoreap) return KERNEL_SCHEDULER_STATUS_EMPTY;
         }
-        if (thread->tid_owned) {
-            KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
-            kernel_nproc_release_locked(thread);
-            process_identity_release_locked(thread);
-            if (scheduler.init_task == thread) scheduler.init_task = 0;
-            thread->group_leader = 0;
-            thread->group_members = 0;
-        }
     } else {
         return KERNEL_SCHEDULER_STATUS_INVALID_STATE;
     }
     struct kernel_wait_cursor join_cursor;
-    int notify_join;
+    int notify_join, collect;
+    struct kernel_pid *retired;
+    kernel_task_release_io_scratch(thread);
     {
         KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+        if (thread->tid_owned) {
+            exit_identity = kernel_pidfd_pin_observed_locked(thread);
+            thread->group_leader = 0;
+            thread->group_members = 0;
+        }
         exited_remove_locked(thread);
         thread->reaping = 0;
+        /* Forget drops the PID roles and any outstanding quota. Storage
+         * borrows still defer disposal after this final unpublication. */
         notify_join = scheduler_forget_task_locked(thread, &join_cursor);
+        scheduler_task_retire_locked(thread);
         claim = 0;
+        retired = scheduler.identities.retired ? kernel_pid_take_retired(&scheduler.identities) : NULL;
+        collect = process_identity_pending_locked();
     }
     if (notify_join) kernel_wait_cursor_wake(&join_cursor, 1);
-    process_identity_collect();
-    kernel_task_release_io_scratch(thread);
-    scheduler_task_retire(thread);
+    if (retired) kernel_heap_release(&scheduler.identity_heap, retired);
+    if (collect) process_identity_collect();
     scheduler_task_collect();
     if (publish != 0U) {
         *completion = result;
         return KERNEL_SCHEDULER_STATUS_OK;
     }
     return KERNEL_SCHEDULER_STATUS_EMPTY;
+}
+
+enum kernel_scheduler_status kernel_scheduler_reap_one(struct kernel_thread_completion *completion)
+{
+    return reap_one(completion, 0);
 }
 
 static void switch_to_fatal_idle(
@@ -2891,7 +2954,6 @@ static struct kernel_task *parent_death_notices_locked(struct kernel_task *child
 static void reparent_children(struct kernel_task *departing)
 {
     struct kernel_task *parent = departing->group_leader;
-    if (validate_child_endpoints(parent) != KERNEL_SCHEDULER_STATUS_OK) __builtin_trap();
     SCHEDULER_TASK_BORROW(cursor, 0);
     uint64_t epoch = 0;
     for (;;) {
@@ -2904,12 +2966,18 @@ static void reparent_children(struct kernel_task *departing)
         int moved = 0, zombie = 0;
         {
             KERNEL_RAW_SCOPE(guard, &kernel_wait_domain);
+            if (!cursor && validate_child_endpoints_locked(parent) != KERNEL_SCHEDULER_STATUS_OK)
+                __builtin_trap();
             struct kernel_task *item = cursor && epoch == parent->children_epoch
                 ? cursor : parent->first_child;
             if (!item) return;
+            /* Every child_creator holds its own reference. The TID role
+             * alone cannot be the creator of any sibling's child. */
+            struct kernel_pid *creator = process_identity(departing, KERNEL_PID_TID);
+            if (creator && creator->references == 1) return;
             next = item->next_sibling;
             if (next) scheduler_task_get_locked(next);
-            if (item->child_creator == process_identity(departing, KERNEL_PID_TID)) {
+            if (item->child_creator == creator) {
                 struct kernel_task *reaper = child_reaper_locked(departing);
                 child = item;
                 scheduler_task_get_locked(child);
@@ -3074,7 +3142,7 @@ static int process_pid_namespace_drain(struct kernel_task *leader)
     }
 }
 
-static void wake_local_cleanup_locked(void)
+void scheduler_wake_local_cleanup_locked(void)
 {
     struct kernel_wait_queue *queue = &scheduler.cleanup_queue;
     struct kernel_wait_token token = {0};
@@ -3155,9 +3223,19 @@ static struct kernel_task *select_exit_successor(struct kernel_cpu *cpu,
         exited_append_locked(current);
     }
     scheduler_account_runtime_locked();
-    if (local_cleanup) wake_local_cleanup_locked();
+#if BOAROS_MAX_CPUS == 1
+    /* The ordinary fair successor can finish one shared-resource exit
+     * from its own user return, after the stack handoff and wait finish. */
+    int defer = local_cleanup && scheduler.runqueue.count == 1 && scheduler.runqueue.fair_root &&
+        can_reap_sibling_locked(current, ready_best_locked());
+    if (defer) local_cleanup = 0;
+#endif
+    if (local_cleanup) scheduler_wake_local_cleanup_locked();
     (void)kernel_cpu_consume_schedule(cpu);
     struct kernel_task *next = scheduler_select_next_locked(cpu, current, cleanup != NULL);
+#if BOAROS_MAX_CPUS == 1
+    if (defer) __atomic_fetch_or(&cpu->need_resched, SCHED_REAP_ON_RETURN, __ATOMIC_RELEASE);
+#endif
     *deadline = scheduler_deadline_locked(cpu);
     return next;
 }
@@ -3990,6 +4068,18 @@ int kernel_task_prepare_user_return(void)
 {
     struct kernel_cpu *cpu = kernel_cpu_current();
     unsigned resched = kernel_cpu_schedule_requested(cpu);
+#if BOAROS_MAX_CPUS == 1
+    if (resched & SCHED_REAP_ON_RETURN) {
+        __atomic_fetch_and(&cpu->need_resched, ~SCHED_REAP_ON_RETURN, __ATOMIC_RELAXED);
+        struct kernel_thread_completion unused;
+        /* The claim cleanup ran before this point, including on a partial
+         * resource failure. Hand retries and any new work to the worker. */
+        if (reap_one(&unused, 1) != KERNEL_SCHEDULER_STATUS_EMPTY ||
+            kernel_scheduler_reap_pending())
+            kernel_scheduler_notify_cleanup();
+        resched = kernel_cpu_schedule_requested(cpu);
+    }
+#endif
     if (resched == KERNEL_CPU_RESCHED_TIMER)
         resched = kernel_cpu_consume_timer(cpu);
     if (resched & KERNEL_CPU_RESCHED_SCHEDULE) {

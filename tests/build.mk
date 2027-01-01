@@ -2137,10 +2137,14 @@ test-pipe-concurrency-host:
 .PHONY: test-scheduler-stack-slots-host
 test-scheduler-stack-slots-host:
 	@mkdir -p build/host
-	@set -e; for shift in 12 14; do \
-		cc -std=gnu11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -DBOAROS_PAGE_SHIFT=$$shift -Itests/host/sync -idirafter include tests/host/kernel_stack_slots.c kernel/credentials.c kernel/cpu.c kernel/raw_lock.c kernel/sched/park.c -Wl,--gc-sections -o build/host/kernel-stack-slots-$$shift; \
-		build/host/kernel-stack-slots-$$shift; \
-	done
+	@set -e; for shift in 12 14; do for cores in 1 4; do \
+		out=build/host/kernel-stack-slots-$$shift-$$cores; \
+		cc -std=gnu11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+			-DBOAROS_PAGE_SHIFT=$$shift -DBOAROS_MAX_CPUS=$$cores -DBOAROS_USER_SMP=$$((cores>1)) \
+			-Itests/host/sync -idirafter include tests/host/kernel_stack_slots.c kernel/credentials.c \
+			kernel/cpu.c kernel/raw_lock.c tests/host/sync/notifications.c kernel/sched/park.c -Wl,--gc-sections -o $$out; \
+		$$out; \
+	done; done
 
 .PHONY: test-scheduler-handoff-host
 test-scheduler-handoff-host: test-scheduler-stack-slots-host

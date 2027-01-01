@@ -7,7 +7,7 @@
 
 static struct kernel_task owner;
 static struct kernel_task_io_buffer scratch;
-static unsigned expected, seen;
+static unsigned expected, seen, retries;
 
 static void consumed(unsigned bit)
 {
@@ -41,6 +41,20 @@ void kernel_futex_abort(struct kernel_task *task)
 { assert(task == &owner && !task->futex_request); }
 void kernel_posix_cpu_sleep_abort(struct kernel_task *task) { assert(task == &owner); }
 void kernel_mqueue_abort(struct kernel_task *task) { assert(task == &owner); }
+void kernel_random_erase(void *buffer, size_t size)
+{
+    assert(buffer == owner.io_scratch_data && size == 32U);
+    consumed(16);
+}
+int kernel_io_uring_abort(struct kernel_task *task)
+{
+    assert(task == &owner && (uintptr_t)task->io_uring_call == 11U);
+    assert(!task->io_buffer && seen == (expected & ~512U));
+    if (!retries++) return -KERNEL_EIO;
+    task->io_uring_call = NULL;
+    seen |= 512U;
+    return 0;
+}
 void kernel_page_cache_put_batch(struct kernel_page_cache *cache,
     struct kernel_page_cache_read_page *pages, size_t count)
 { (void)cache; (void)pages; (void)count; __builtin_trap(); }
@@ -50,10 +64,10 @@ enum physical_page_status physical_page_release(struct physical_page_allocator *
 
 int main(void)
 {
-    for (expected = 0; expected < 512; expected++) {
+    for (expected = 0; expected < 1024; expected++) {
         owner = (struct kernel_task){0};
         scratch = (struct kernel_task_io_buffer){0};
-        seen = 0;
+        seen = retries = 0;
         if (expected & 1) owner.epoll_wait_request = (void *)(uintptr_t)1;
         if (expected & 2) owner.socket_write_request = (void *)(uintptr_t)2;
         if (expected & 4) owner.socket_read_request = (void *)(uintptr_t)3;
@@ -62,23 +76,28 @@ int main(void)
         if (expected & 64) owner.socket_call = (void *)(uintptr_t)8;
         if (expected & 128) owner.msg_request = (void *)(uintptr_t)9;
         if (expected & 256) owner.fanotify_read = (void *)(uintptr_t)10;
+        if (expected & 512) owner.io_uring_call = (void *)(uintptr_t)11;
         if (expected & 16) {
             owner.io_scratch_data = (void *)(uintptr_t)5;
             owner.io_scratch_physical_address = 4096;
             scratch = (struct kernel_task_io_buffer){.task = &owner,
                 .allocator = (void *)(uintptr_t)6, .retained_scratch = 1,
-                .physical_address = 4096, .data = owner.io_scratch_data};
+                .physical_address = 4096, .data = owner.io_scratch_data, .wipe_bytes = 32};
             owner.io_buffer = &scratch;
         }
-        cleanup_task_io_requests(&owner);
-        assert(seen == (expected & ~16U));
+        if (expected & 512) {
+            assert(cleanup_task_io_requests(&owner) == -KERNEL_EIO);
+            assert(owner.io_uring_call && retries == 1 && !scratch.allocator);
+        }
+        assert(!cleanup_task_io_requests(&owner));
+        assert(seen == expected && !owner.io_uring_call);
         assert(!owner.epoll_wait_request && !owner.socket_write_request &&
                !owner.socket_read_request && !owner.tty_request && !owner.io_buffer &&
                !owner.sem_request && !owner.socket_call && !owner.msg_request && !owner.fanotify_read);
         assert(!scratch.allocator);
-        cleanup_task_io_requests(&owner);
-        assert(seen == (expected & ~16U));
+        assert(!cleanup_task_io_requests(&owner));
+        assert(seen == expected);
     }
-    puts("PASS task request cleanup: 512 handle sets, scratch lifetime, retry");
+    puts("PASS task request cleanup: 1024 handle sets, scratch wipe, io_uring retry");
     return 0;
 }

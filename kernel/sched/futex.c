@@ -900,20 +900,12 @@ int64_t kernel_futex_restart_timed(
 
 static void futex_wake_user(struct kernel_task *task, uint64_t address)
 {
-    struct kernel_futex_key key;
-    struct kernel_lock_guard guards[2] = {0};
-    unsigned resolved[2];
     enum kernel_scheduler_status status = KERNEL_SCHEDULER_STATUS_OK;
     if ((address & 3U) || kernel_user_range_check(address, sizeof(uint32_t)) !=
-        KERNEL_UACCESS_STATUS_OK || futex_prepare(task, &address, 1, 0, 0, 0,
-            &key, 0, &status) || status != KERNEL_SCHEDULER_STATUS_OK) return;
-    futex_lock_buckets(&key, 1, resolved, guards);
-    struct kernel_cpu_notification_batch notifications;
-    kernel_cpu_notification_batch_begin(&notifications);
-    (void)futex_wake(&key, 1, 0, 0, FUTEX_BITSET_MATCH_ANY, 0, resolved[0], 0);
-    futex_unlock_buckets(guards);
-    kernel_cpu_notification_batch_end(&notifications);
-    futex_key_release(&key);
+        KERNEL_UACCESS_STATUS_OK) return;
+    /* Both clear_child_tid and robust cleanup perform a shared FUTEX_WAKE
+     * of one waiter, including the ordinary PI and requeue checks. */
+    (void)futex_wake_word(task, address, 0, 1, FUTEX_BITSET_MATCH_ANY, &status);
 }
 
 uint32_t kernel_futex_release_mm(struct kernel_task *task)

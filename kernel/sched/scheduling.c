@@ -1497,6 +1497,14 @@ struct kernel_task *scheduler_select_next_locked(struct kernel_cpu *cpu,
     struct kernel_task *previous, int ready_allowed)
 {
     KERNEL_RUN_SET(runs);
+#if BOAROS_MAX_CPUS == 1
+    /* The peer blocked before reaching user return. Do not strand its
+     * cleanup work, even when the only other task is the idle task. */
+    if (kernel_cpu_schedule_requested(cpu) & SCHED_REAP_ON_RETURN) {
+        __atomic_fetch_and(&cpu->need_resched, ~SCHED_REAP_ON_RETURN, __ATOMIC_RELAXED);
+        scheduler_wake_local_cleanup_locked();
+    }
+#endif
 #if BOAROS_USER_SMP
     if (previous->state!=KERNEL_THREAD_STATE_RUNNING && previous->state!=KERNEL_THREAD_STATE_READY)
         scheduler_user_reservation_release_locked(previous);
@@ -2083,6 +2091,9 @@ enum kernel_scheduler_status scheduler_reschedule(int rotate_other, int voluntar
         if (status != KERNEL_SCHEDULER_STATUS_OK) return status;
     }
     unsigned request=kernel_cpu_consume_schedule(cpu);
+#if BOAROS_MAX_CPUS == 1
+    if (request & SCHED_REAP_ON_RETURN) scheduler_wake_local_cleanup_locked();
+#endif
     cpu->timer_rearm_ns = 0;
     rotate_other |= cpu->rotate_other;
     cpu->rotate_other = 0;

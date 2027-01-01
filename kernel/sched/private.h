@@ -373,6 +373,14 @@ void kernel_signal_task_exit(struct kernel_task *task);
 void ready_enqueue_locked(struct kernel_task *task, int flags);
 struct kernel_task *ready_best_locked(void);
 void ready_remove_locked(struct kernel_task *task);
+void scheduler_wake_local_cleanup_locked(void);
+#if BOAROS_MAX_CPUS == 1
+/* Local return work. A scheduling decision before that return gives the
+ * work back to the cleanup waiter before choosing a task. */
+#define SCHED_REAP_ON_RETURN 8U
+_Static_assert(!(SCHED_REAP_ON_RETURN & (KERNEL_CPU_RESCHED_SCHEDULE |
+    KERNEL_CPU_RESCHED_TIMER | KERNEL_CPU_RESCHED_READ)), "distinct return work");
+#endif
 /* 调度域固定task与CPU owner；CPU片段数值由本CPU序列发布，快照返回纳秒。 */
 void scheduler_task_cpu_time_locked(const struct kernel_task *, uint64_t *, uint64_t *);
 

@@ -71,13 +71,6 @@ static void notify_identity(struct kernel_pid *id)
     if(cursor.queue)kernel_wait_cursor_wake(&cursor,1);
     observer_put(o);
 }
-struct kernel_pid *kernel_pidfd_exit_identity(struct kernel_task *task)
-{
-    KERNEL_RAW_SCOPE(guard,&kernel_wait_domain);
-    struct kernel_pid *id=process_identity(task,KERNEL_PID_TID);
-    if(id)kernel_pid_get(id);
-    return id;
-}
 struct kernel_pid *kernel_pidfd_pin_observed_locked(struct kernel_task *task)
 {
     struct kernel_pid *id = process_identity(task, KERNEL_PID_TID);
