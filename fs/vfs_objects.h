@@ -285,9 +285,11 @@ struct kernel_vfs_backend {
     /* Owned-name backends accept NULL mode: open imports real inode state. */
     int (*lookup)(struct kernel_vfs_instance *instance, uint64_t parent,
         const char *name, size_t length, uint64_t *inode, uint32_t *mode);
-    /* Optional lookup through the live, namespace-qualified directory. */
+    /* Optional lookup through the live, namespace-qualified directory.
+     * A backend may set *cached on a repeated exact name hit. This is
+     * an admission hint only, never proof of a live inode or its attributes. */
     int (*lookup_node)(struct kernel_vfs_node *parent, const char *name,
-        size_t length, uint64_t *inode, uint32_t *mode);
+        size_t length, uint64_t *inode, uint32_t *mode, bool *cached);
     /* Layered filesystems may acquire the real object while resolving a name. */
     int (*lookup_open)(struct kernel_vfs_node *, const char *, size_t,
         struct kernel_vfs_file *);
@@ -303,6 +305,8 @@ struct kernel_vfs_backend {
      * spellings (VFAT long/short names). They share one canonical path owner. */
     int (*entry_name)(struct kernel_vfs_instance *, uint64_t inode, char *, size_t);
     int (*readlink)(struct kernel_vfs_node *node, char *buffer, size_t size, size_t *count);
+    /* Immutable bytes owned by the live inode. Cannot block or acquire locks. */
+    const char *(*cached_link)(struct kernel_vfs_node *, size_t *);
     int (*readlink_inode)(struct kernel_vfs_instance *, uint64_t inode,
                           char *buffer, size_t size, size_t *count);
     int (*lookup_readlink)(struct kernel_vfs_instance *, uint64_t directory,

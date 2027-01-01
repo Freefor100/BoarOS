@@ -1304,9 +1304,15 @@ static enum kernel_files_status stat_at_to_user(
         path = buf;
         empty = !length && (flags & KERNEL_FILES_AT_EMPTY_PATH);
     }
-    if (!empty && !path_complete && (path[0] == '/' || dirfd == KERNEL_FS_AT_FDCWD)) {
+    bool relative_fd = length && path[0] != '/' && dirfd != KERNEL_FS_AT_FDCWD;
+    if (length && length <= 256U && (!path_complete || relative_fd)) {
+        if (relative_fd) {
+            result = kernel_files_path_start(files, NULL, dirfd, path, &start_owner);
+            if (result) { *linux_result = result; return KERNEL_FILES_STATUS_OK; }
+            start = start_owner;
+        }
         int follow = !(flags & KERNEL_FILES_AT_SYMLINK_NOFOLLOW);
-        int fast = kernel_vfs_statx_fast(fs, dirfd, path, length, follow,
+        int fast = kernel_vfs_statx_fast(fs, start, path, length, follow,
             &stat, extended ? &extra : NULL);
         if (fast != 0) {
             kernel_files_path_buffer_release(&path_buffer);
@@ -1335,7 +1341,7 @@ static enum kernel_files_status stat_at_to_user(
             if (!result && extended) kernel_vfs_statx_extra(&file->file, NULL, &stat, &extra);
         }
     } else {
-        result=kernel_files_borrow_lookup_start(files,&fs_paths,dirfd,path,&start,&start_owner);
+        result=start ? 0 : kernel_files_borrow_lookup_start(files,&fs_paths,dirfd,path,&start,&start_owner);
         int follow=!(flags & KERNEL_FILES_AT_SYMLINK_NOFOLLOW);
         if (!result) result=kernel_vfs_statx_at(start,fs_paths.root,path,length,follow,
             &stat,extended ? &extra : NULL);
@@ -1348,20 +1354,10 @@ static enum kernel_files_status stat_at_to_user(
     return KERNEL_FILES_STATUS_OK;
 }
 
-enum kernel_files_status kernel_files_fstatat(struct kernel_files *files,
-    const struct kernel_fs_context *fs,struct kernel_mm *mm,int64_t dirfd,
-    uint64_t user_path,uint64_t user_buffer,uint64_t flags,int64_t *result)
-{
-    COST_SCOPE(query_cost, FILE_QUERY_TICKS);
-    if (!kernel_files_is_live(files) || !kernel_fs_context_is_live(fs) ||
-        !mm || !result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
-    return stat_at_to_user(files,fs,mm,dirfd,user_path,user_buffer,flags,result,0,0,NULL,0,false);
-}
-
-static __attribute__((noinline)) enum kernel_files_status statx_named(
+static __attribute__((noinline)) enum kernel_files_status stat_named(
     struct kernel_files *files, const struct kernel_fs_context *fs, struct kernel_mm *mm,
     int64_t dirfd, uint64_t user_path, uint64_t flags, uint32_t mask, uint64_t user_buffer,
-    int64_t *result)
+    int64_t *result, bool extended)
 {
     char prefix[256];
     size_t length;
@@ -1373,26 +1369,39 @@ static __attribute__((noinline)) enum kernel_files_status statx_named(
     }
     if (access == KERNEL_UACCESS_STATUS_TOO_LONG)
         return stat_at_to_user(files, fs, mm, dirfd, user_path, user_buffer,
-            flags, result, 1, mask, prefix, length, false);
+            flags, result, extended, mask, prefix, length, false);
     if (access != KERNEL_UACCESS_STATUS_OK) return KERNEL_FILES_STATUS_STATE;
     if (length && (prefix[0] == '/' || dirfd == KERNEL_FS_AT_FDCWD)) {
         struct kernel_vfs_stat stat;
         struct kernel_vfs_statx_extra extra = {.request = mask};
-        int fast = kernel_vfs_statx_fast(fs, dirfd, prefix, length,
-            !(flags & KERNEL_FILES_AT_SYMLINK_NOFOLLOW), &stat, &extra);
+        int fast = kernel_vfs_statx_fast(fs, NULL, prefix, length,
+            !(flags & KERNEL_FILES_AT_SYMLINK_NOFOLLOW), &stat, extended ? &extra : NULL);
         if (fast < 0) {
             *result = fast;
             return KERNEL_FILES_STATUS_OK;
         }
         if (fast) {
-            int copied = copy_stat_to_user(mm, user_buffer, &stat, result, &extra, NULL);
+            int copied = copy_stat_to_user(mm, user_buffer, &stat, result, extended ? &extra : NULL, NULL);
             if (copied < 0) return KERNEL_FILES_STATUS_STATE;
             if (copied > 0) *result = 0;
             return KERNEL_FILES_STATUS_OK;
         }
     }
     return stat_at_to_user(files, fs, mm, dirfd, user_path, user_buffer,
-        flags, result, 1, mask, prefix, length, true);
+        flags, result, extended, mask, prefix, length, true);
+}
+
+enum kernel_files_status kernel_files_fstatat(struct kernel_files *files,
+    const struct kernel_fs_context *fs,struct kernel_mm *mm,int64_t dirfd,
+    uint64_t user_path,uint64_t user_buffer,uint64_t flags,int64_t *result)
+{
+    COST_SCOPE(query_cost, FILE_QUERY_TICKS);
+    if (!kernel_files_is_live(files) || !kernel_fs_context_is_live(fs) ||
+        !mm || !result) return KERNEL_FILES_STATUS_INVALID_ARGUMENT;
+    if (user_path && !(flags & ~FILE_STAT_PATH_FLAGS) &&
+        (!(flags & KERNEL_FILES_AT_EMPTY_PATH) || dirfd < 0))
+        return stat_named(files,fs,mm,dirfd,user_path,flags,0,user_buffer,result,false);
+    return stat_at_to_user(files,fs,mm,dirfd,user_path,user_buffer,flags,result,0,0,NULL,0,false);
 }
 
 static inline int statx_first_byte(struct kernel_mm *mm, uint64_t path)
@@ -1430,7 +1439,7 @@ enum kernel_files_status kernel_files_statx(struct kernel_files *files,
         }
     } else if (!(flags & ~FILE_STAT_PATH_FLAGS) && !(mask & KERNEL_VFS_STATX_DIOALIGN) &&
                user_path) {
-        return statx_named(files, fs, mm, dirfd, user_path, flags, mask, user_buffer, result);
+        return stat_named(files, fs, mm, dirfd, user_path, flags, mask, user_buffer, result, true);
     }
     return stat_at_to_user(files,fs,mm,dirfd,user_path,user_buffer,flags,result,1,mask,NULL,0,false);
 }

@@ -44,9 +44,9 @@ bool kernel_fs_context_borrow_locked(const struct kernel_fs_context *fs,
     struct kernel_vfs_path **root, struct kernel_vfs_path **cwd, uint32_t *umask);
 struct kernel_vfs_stat;
 struct kernel_vfs_statx_extra;
-/* Lock-minimized cached statx/fstatat lookup. Returns 1 on positive hit,
- * -KERNEL_ENOENT on verified negative hit, or 0 to fall back to full resolve. */
-int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
+/* Borrow a pinned dirfd path or use cwd when NULL. Return 1 on success,
+ * a negative error on a conclusive failure, or 0 to request a full walk. */
+int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory_path,
     const char *path, size_t length, int follow_final,
     struct kernel_vfs_stat *stat, struct kernel_vfs_statx_extra *extra);
 /* Cached open of a regular file, or a path-only reference for access 0. Returns 1 on hit,

@@ -5,6 +5,7 @@
 #include <kernel/mm_backend.h>
 #include <kernel/memory_object.h>
 #include <kernel/page_cache.h>
+#include <kernel/posix_acl.h>
 #include <kernel/tmpfs.h>
 #include <kernel/task.h>
 #include <kernel/uaccess.h>
@@ -1851,7 +1852,7 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     assert(!kernel_fs_context_create(&fs,mount,heap));
     assert(!instance->namespace_parallel);
     assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
-    assert(kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL)==-KERNEL_ENOENT);
+    assert(kernel_vfs_statx_fast(&fs,NULL,name,strlen(name),1,&stat,NULL)==-KERNEL_ENOENT);
     assert(kernel_vfs_cached_readlink_error(&fs,name,strlen(name))==-KERNEL_ENOENT);
     assert(kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file)==-KERNEL_ENOENT);
     /* Keep the version-zero miss through the last mutation before wrap. */
@@ -1859,7 +1860,7 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     instance->namespace_seq=UINT32_MAX-1U;
     assert(!kernel_vfs_mkdir(mount,name,0700));
     assert(!instance->namespace_seq);
-    assert(kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL)!=-KERNEL_ENOENT);
+    assert(kernel_vfs_statx_fast(&fs,NULL,name,strlen(name),1,&stat,NULL)!=-KERNEL_ENOENT);
     assert(!kernel_vfs_stat_path(mount,name,1,&stat));
     name="/absent/leaf";
     assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
@@ -1871,7 +1872,7 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
         kernel_vfs_mutation_lock(mount,&outer);
         assert(!kernel_vfs_mkdir(mount,name,0700));
     }
-    assert(kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL)!=-KERNEL_ENOENT);
+    assert(kernel_vfs_statx_fast(&fs,NULL,name,strlen(name),1,&stat,NULL)!=-KERNEL_ENOENT);
     assert(!kernel_vfs_stat_path(mount,name,1,&stat));
     assert(!kernel_vfs_rmdir(mount,name));
     assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_ENOENT);
@@ -1882,15 +1883,33 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     assert(!kernel_vfs_create(mount,probe,0644,&file));
     uint64_t ino=kernel_vfs_file_inode(&file);
     assert(!kernel_vfs_close(&file));
+    const char *second="/stat-other";
+    assert(!kernel_vfs_create(mount,second,0600,&file));
+    uint64_t other_ino=kernel_vfs_file_inode(&file);
+    assert(!kernel_vfs_close(&file));
     kernel_vfs_drop_caches(instance->heap->page_allocator,2);
     assert(!instance->dentry_cache_count);
-    assert(kernel_vfs_statx_fast(&fs,-100,probe,strlen(probe),1,&stat,NULL)==1 &&
+    assert(kernel_vfs_statx_fast(&fs,NULL,probe,strlen(probe),1,&stat,NULL)==1 &&
            stat.ino==ino && (stat.mode&0777)==0644 && !instance->dentry_cache_count);
+    assert(kernel_vfs_statx_fast(&fs,NULL,second,strlen(second),1,&stat,NULL)==1 &&
+           stat.ino==other_ino && !instance->dentry_cache_count);
+    /* Only a repeated backend name hit admits a live inode to the bounded
+     * dentry cache. Two alternating names must both survive that handoff. */
+    for (unsigned i=0;i<2;i++) {
+        assert(kernel_vfs_statx_fast(&fs,NULL,probe,strlen(probe),1,&stat,NULL)==1 && stat.ino==ino);
+        assert(kernel_vfs_statx_fast(&fs,NULL,second,strlen(second),1,&stat,NULL)==1 && stat.ino==other_ino);
+        assert(instance->dentry_cache_count==2);
+    }
+    assert(!kernel_vfs_open(mount,probe,&file) && !kernel_vfs_file_set_mode(&file,0600));
+    assert(!kernel_vfs_ftruncate(&file,123) && !kernel_vfs_close(&file));
+    assert(kernel_vfs_statx_fast(&fs,NULL,probe,strlen(probe),1,&stat,NULL)==1 &&
+           stat.ino==ino && (stat.mode&0777)==0600 && stat.size==123);
+    assert(!kernel_vfs_unlink(mount,second));
     assert(!kernel_vfs_unlink(mount,probe));
-    assert(kernel_vfs_statx_fast(&fs,-100,probe,strlen(probe),1,&stat,NULL)==-KERNEL_ENOENT);
+    assert(kernel_vfs_statx_fast(&fs,NULL,probe,strlen(probe),1,&stat,NULL)==-KERNEL_ENOENT);
     assert(!kernel_vfs_create(mount,probe,0600,&file) && !kernel_vfs_close(&file));
     kernel_vfs_drop_caches(instance->heap->page_allocator,2);
-    assert(kernel_vfs_statx_fast(&fs,-100,probe,strlen(probe),1,&stat,NULL)==1 &&
+    assert(kernel_vfs_statx_fast(&fs,NULL,probe,strlen(probe),1,&stat,NULL)==1 &&
            (stat.mode&0777)==0600 && !instance->dentry_cache_count);
     assert(!kernel_vfs_unlink(mount,probe));
     puts("PASS serial stat-only lookup after reclaim, deletion and recreation");
@@ -1908,7 +1927,7 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     const struct kernel_credentials *saved=kernel_credentials_override(&other);
     assert(!kernel_vfs_open_cached_fast(&fs,NULL,nested,strlen(nested),4,&file));
     assert(kernel_vfs_stat_path(mount,nested,1,&stat)==-KERNEL_EACCES);
-    assert(!kernel_vfs_statx_fast(&fs,-100,name,strlen(name),1,&stat,NULL));
+    assert(!kernel_vfs_statx_fast(&fs,NULL,name,strlen(name),1,&stat,NULL));
     assert(!kernel_vfs_cached_readlink_error(&fs,name,strlen(name)));
     assert(!kernel_vfs_open_cached_fast(&fs,NULL,name,strlen(name),4,&file));
     assert(kernel_vfs_stat_path(mount,name,1,&stat)==-KERNEL_EACCES);
@@ -1950,6 +1969,85 @@ static void negative_lookup_case(struct kernel_heap *heap,struct kernel_vfs_moun
     puts("PASS serial and per-directory negative lookup, mode transition, permissions and rename");
 }
 
+static void cached_stat_mount_case(struct kernel_heap *heap,struct kernel_fs_context *fs)
+{
+    KERNEL_FS_PATHS(paths,fs);
+    const char *name="/stat-view/entry";
+    struct kernel_vfs_path *point=NULL,*view=NULL;
+    struct kernel_vfs_mount *mounted=NULL;
+    struct kernel_vfs_file file={0};
+    struct kernel_vfs_stat st;
+    struct kernel_vfs_statx_extra extra={.request=KERNEL_VFS_STATX_MNT_ID};
+    assert(!kernel_vfs_mkdir_at(paths.root,paths.root,"/stat-view",0755,0));
+    assert(!kernel_vfs_path_resolve(paths.root,paths.root,"/stat-view",1,&point));
+    assert(!kernel_tmpfs_create(heap,0,NULL,&mounted));
+    assert(!kernel_vfs_mount_attach(mounted,point) && !kernel_vfs_path_release(&point));
+    assert(!kernel_vfs_path_resolve(paths.root,paths.root,"/stat-view",1,&view));
+    assert(!kernel_vfs_create_at(view,paths.root,"entry",0600,&file,0));
+    uint64_t ino=kernel_vfs_file_inode(&file);
+    assert(kernel_vfs_statx_fast(fs,NULL,name,strlen(name),1,&st,&extra)==1 &&
+           st.ino==ino && !st.size && extra.mount_id==mounted->id);
+    assert(!kernel_vfs_ftruncate(&file,1234));
+    assert(kernel_vfs_statx_fast(fs,view,"entry",5,1,&st,NULL)==1 && st.size==1234);
+    assert(!kernel_vfs_close(&file));
+
+    assert(!kernel_vfs_symlink(mounted,"entry","/relative"));
+    assert(!kernel_vfs_symlink(mounted,name,"/absolute"));
+    assert(!kernel_vfs_symlink(mounted,"relative","/chain"));
+    assert(!kernel_vfs_stat_at(view,paths.root,"chain",1,&st) && st.ino==ino);
+    assert(!kernel_vfs_stat_at(view,paths.root,"absolute",1,&st) && st.ino==ino);
+    assert(kernel_vfs_statx_fast(fs,view,"absolute",8,1,&st,&extra)==1 &&
+           st.ino==ino && extra.mount_id==mounted->id);
+    assert(kernel_vfs_statx_fast(fs,view,"relative",8,1,&st,NULL)==1 && st.ino==ino);
+    assert(kernel_vfs_statx_fast(fs,view,"relative",8,0,&st,NULL)==1 &&
+           (st.mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFLNK);
+    assert(!kernel_vfs_statx_fast(fs,view,"chain",5,1,&st,NULL));
+    mounted->nosymfollow=1;
+    assert(!kernel_vfs_statx_fast(fs,view,"relative",8,1,&st,NULL));
+    assert(kernel_vfs_stat_at(view,paths.root,"relative",1,&st)==-KERNEL_ELOOP);
+    mounted->nosymfollow=0;
+
+    /* Non-owners can query an unreadable file in a searchable directory.
+     * A named ACL denial overrides matching group and other search bits. */
+    struct kernel_credentials other={.fsuid=70001,.fsgid=70001};
+    const struct kernel_credentials *saved=kernel_credentials_override(&other);
+    assert(!kernel_vfs_stat_at(paths.root,paths.root,name,1,&st));
+    assert(kernel_vfs_statx_fast(fs,NULL,name,strlen(name),1,&st,NULL)==1 && st.ino==ino);
+    assert(kernel_credentials_override(saved)==&other);
+    struct {uint32_t version;struct kernel_acl_entry entries[5];} acl={
+        2,{{1,7,UINT32_MAX},{2,0,70001},{4,5,UINT32_MAX},{16,5,UINT32_MAX},{32,5,UINT32_MAX}}};
+    assert(!kernel_vfs_path_xattr(view,KERNEL_XATTR_SET,KERNEL_ACL_ACCESS,&acl,sizeof(acl),0));
+    saved=kernel_credentials_override(&other);
+    assert(!kernel_vfs_statx_fast(fs,NULL,name,strlen(name),1,&st,NULL));
+    assert(kernel_vfs_stat_at(paths.root,paths.root,name,1,&st)==-KERNEL_EACCES);
+    assert(kernel_credentials_override(saved)==&other);
+    /* Linux acl_permission_check consults the ACL only with nonzero group
+     * bits. With a zero mask this nonmember gets the other search bit. */
+    acl.entries[3].perm=0;
+    assert(!kernel_vfs_path_xattr(view,KERNEL_XATTR_SET,KERNEL_ACL_ACCESS,&acl,sizeof(acl),0));
+    saved=kernel_credentials_override(&other);
+    assert(!kernel_vfs_stat_at(paths.root,paths.root,name,1,&st) && st.ino==ino);
+    assert(kernel_vfs_statx_fast(fs,NULL,name,strlen(name),1,&st,NULL)==1 && st.ino==ino);
+    assert(kernel_credentials_override(saved)==&other);
+    assert(!kernel_vfs_path_xattr(view,KERNEL_XATTR_REMOVE,KERNEL_ACL_ACCESS,NULL,0,0));
+    assert(!kernel_vfs_unlink(mounted,"/entry"));
+    assert(kernel_vfs_stat_at(paths.root,paths.root,name,1,&st)==-KERNEL_ENOENT);
+    assert(kernel_vfs_statx_fast(fs,NULL,name,strlen(name),1,&st,NULL)==-KERNEL_ENOENT);
+    assert(!kernel_vfs_create_at(view,paths.root,"entry",0644,&file,0));
+    assert(kernel_vfs_statx_fast(fs,NULL,name,strlen(name),1,&st,NULL)==1 &&
+           st.ino!=ino && st.ino==kernel_vfs_file_inode(&file));
+    assert(kernel_vfs_statx_fast(fs,view,"relative",8,1,&st,NULL)==1 &&
+           st.ino==kernel_vfs_file_inode(&file));
+    assert(!kernel_vfs_unlink(mounted,"/relative"));
+    assert(!kernel_vfs_unlink(mounted,"/absolute"));
+    assert(!kernel_vfs_unlink(mounted,"/chain"));
+    assert(!kernel_vfs_close(&file));
+    assert(!kernel_vfs_path_release(&view) && !kernel_vfs_mount_prepare_detach(mounted,NULL));
+    assert(!kernel_vfs_mount_detach(mounted,NULL) && !kernel_vfs_unmount(mounted));
+    assert(kernel_vfs_stat_at(paths.root,paths.root,name,1,&st)==-KERNEL_ENOENT);
+    assert(!kernel_vfs_rmdir(paths.root->file.mount,"/stat-view"));
+}
+
 static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mount *mount)
 {
     struct kernel_files local={0};struct kernel_fs_context directory={0};
@@ -1974,6 +2072,9 @@ static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mou
     for (size_t i=offsetof(struct statx, stx_mnt_id)+sizeof(query.stx_mnt_id);i<sizeof(query);i++)
         assert(!((unsigned char *)&query)[i]);
     cached_name_independent_of_mount_state(heap,mount);
+    directory_scratch_fail=1;
+    assert(!kernel_files_fstatat(&local,&directory,&mm,-100,0x100000,0x200000,0,&result) && !result);
+    directory_scratch_fail=0;
     path_snapshot_watch=1;path_snapshot_allocations=0;
     for (unsigned i=0;i<16;i++) {
         assert(!kernel_files_statx(&local,&directory,&mm,-100,0x100000,0,0x7ff,0x200000,&result) && !result);
@@ -2058,6 +2159,7 @@ static void pathname_storage_case(struct kernel_heap *heap,struct kernel_vfs_mou
     assert(!kernel_files_openat(&local,&directory,&mm,-100,0x100000,0,0,&result) && result==-KERNEL_ENOENT);
     assert(!kernel_vfs_rmdir(mount,"/prefix-observation/sub"));
     assert(!kernel_vfs_rmdir(mount,"/prefix-observation"));
+    cached_stat_mount_case(heap,&directory);
     assert(!kernel_files_release(&local) && !kernel_fs_context_release(&directory));
     assert(!kernel_vfs_unlink(mount,"/pathname-storage"));
     mm_test_finish();mm_test_attach(0);mm_test_activate_task();

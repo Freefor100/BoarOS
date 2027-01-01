@@ -185,7 +185,7 @@ static void remove_attribute(struct tmp_mount *m,struct tmp_inode *i,struct tmp_
     while (*link!=attr) {if (!*link) __builtin_trap();link=&(*link)->next;}
     *link=attr->next;
     if (i->capability==attr) i->capability=NULL;
-    if (i->access_acl==attr) i->access_acl=NULL;
+    if (i->access_acl==attr) __atomic_store_n(&i->access_acl,NULL,__ATOMIC_RELEASE);
     if (i->default_acl==attr) i->default_acl=NULL;
     dispose(m,attr);
 }
@@ -245,7 +245,7 @@ static int xattr_inode(struct kernel_vfs_node *n,enum kernel_xattr_operation op,
         if (a) remove_attribute(m,i,a);
         candidate->next=i->xattrs;i->xattrs=candidate;
         if (!strcmp(name,"security.capability")) i->capability=candidate;
-        if (access_acl) i->access_acl=candidate;
+        if (access_acl) __atomic_store_n(&i->access_acl,candidate,__ATOMIC_RELEASE);
         else if (acl) i->default_acl=candidate;
         if (access_acl) i->mode=n->mode=mode;
     } else {
@@ -258,9 +258,10 @@ static int xattr_inode(struct kernel_vfs_node *n,enum kernel_xattr_operation op,
 }
 static bool access_cached(struct kernel_vfs_node *n,const struct kernel_credentials *cred,unsigned access)
 {
-    /* A non-owner may match an ACL entry. Reading the variable-length ACL
-     * itself requires the normal inode guard, even on a cache hit. */
-    if (cred->fsuid != n->uid && (n->mode & 0070U)) return false;
+    /* The namespace sequence covers ACL replacement and its mode update.
+     * Only test presence here. Reading an ACL requires the inode guard. */
+    if (cred->fsuid != n->uid && (n->mode & 0070U) &&
+        __atomic_load_n(&ti(n)->access_acl,__ATOMIC_ACQUIRE)) return false;
     return !kernel_vfs_dac_permission(n->mode,n->uid,n->gid,access,cred);
 }
 
@@ -537,8 +538,8 @@ static int lookup(struct kernel_vfs_instance *instance, uint64_t parent, const c
                    size_t n, uint64_t *id, uint32_t *mode)
 { return lookup_child(inode(tm(instance),parent),name,n,id,mode); }
 static int lookup_node(struct kernel_vfs_node *parent, const char *name,
-                       size_t n, uint64_t *id, uint32_t *mode)
-{ return lookup_child(ti(parent),name,n,id,mode); }
+                       size_t n, uint64_t *id, uint32_t *mode, bool *cached)
+{ (void)cached;return lookup_child(ti(parent),name,n,id,mode); }
 static void bind_inode(struct tmp_inode *i, struct kernel_vfs_node *n)
 {
     n->inode = i->number; n->mode = i->mode; n->uid=i->uid; n->gid=i->gid; n->size = i->size; n->max_size = INT64_MAX;
@@ -663,12 +664,19 @@ static int create_with_handle(struct kernel_vfs_mount *mount, uint64_t parent, c
     }
     return result;
 }
+static const char *cached_link(struct kernel_vfs_node *n, size_t *length)
+{
+    const struct tmp_inode *i = ti(n);
+    *length = i->size;
+    return i->target;
+}
 static int readlink(struct kernel_vfs_node *n, char *buffer, size_t size, size_t *count)
 {
-    struct tmp_inode *i = ti(n);
-    if (!i->target) return -KERNEL_EINVAL;
-    *count = i->size < size ? i->size : size;
-    memcpy(buffer, i->target, *count); return 0;
+    size_t length;
+    const char *target = cached_link(n, &length);
+    if (!target) return -KERNEL_EINVAL;
+    *count = length < size ? length : size;
+    memcpy(buffer, target, *count); return 0;
 }
 static int empty(struct tmp_inode *i) { return RB_EMPTY(&i->names); }
 static void unlink_inode(struct tmp_mount *m, struct tmp_inode *i, struct kernel_vfs_timespec when)
@@ -1201,6 +1209,7 @@ static const struct kernel_vfs_backend tmp_ops = {
     .check_domain=kernel_tmpfs_check_domain,
     .error=error, .root=root, .lookup=lookup, .lookup_node=lookup_node, .open=open_inode, .close_node=close_node,
     .create=create, .tmpfile=tmpfile_inode, .link_tmpfile=link_tmpfile, .mkdir=mkdir, .symlink=symlink, .mknod=mknod_node, .readlink=readlink,
+    .cached_link=cached_link,
     .create_with_handle=create_with_handle,
     .unlink=unlink_file, .rmdir=rmdir, .release_unlinked=release_unlinked, .link=link_inode,
     .rename=rename_inode, .stat=stat_inode, .statfs=statfs, .read_directory=read_directory,

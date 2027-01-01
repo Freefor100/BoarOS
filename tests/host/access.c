@@ -32,7 +32,7 @@ static uint64_t pathless_inode;
 static int pathless_follow_error=-KERNEL_ENOENT;
 static unsigned replace_on_follow;
 static struct kernel_vfs_path *replace_parent,*replace_root;
-static int (*base_lookup)(struct kernel_vfs_node *,const char *,size_t,uint64_t *,uint32_t *);
+static int (*base_lookup)(struct kernel_vfs_node *,const char *,size_t,uint64_t *,uint32_t *,bool *);
 static struct kernel_files files;
 static struct kernel_fs_context fs;
 static struct kernel_mm mm;
@@ -111,10 +111,10 @@ static int reopen_pathless(struct kernel_vfs_node *node,struct kernel_heap *heap
     return kernel_open_file_create_memfd(&files,"pathless",0,owner);
 }
 static int count_lookup(struct kernel_vfs_node *parent,
-    const char *name,size_t length,uint64_t *inode,uint32_t *mode)
+    const char *name,size_t length,uint64_t *inode,uint32_t *mode,bool *cached)
 {
     if (watch_lookups) lookup_calls++;
-    return base_lookup(parent,name,length,inode,mode);
+    return base_lookup(parent,name,length,inode,mode,cached);
 }
 static void missing_stat_case(struct kernel_vfs_path *start,struct kernel_vfs_path *root,
     const char *name,unsigned expected)

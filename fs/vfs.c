@@ -3865,14 +3865,95 @@ static struct kernel_vfs_dentry *cached_path_prefix(struct vfs_path_walk *walk,
     return parent;
 }
 
-int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
+/* The directory qualification spans lookup and publication. The caller
+ * receives a dentry reference, including when another reader won the race. */
+static int publish_lookup_child(struct kernel_vfs_dentry *parent,const char *name,size_t length,
+    uint64_t inode,uint32_t mode,uint32_t miss,struct kernel_vfs_dentry **owner)
+{
+    struct kernel_vfs_node *directory=parent->file.private_data;
+    struct kernel_vfs_instance *instance=directory->instance;
+    struct kernel_vfs_dentry *entry=NULL;
+    enum kernel_heap_status allocation=kernel_heap_allocate_zeroed(instance->heap,1,
+        sizeof(*entry)+length+1,(void **)&entry);
+    if (allocation) return allocation==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
+    entry->heap=instance->heap;entry->references=1;entry->parent=parent;
+    if (dentry_acquire(parent)) __builtin_trap();
+    entry->name=entry->initial_name;
+    memcpy(entry->name,name,length);
+    entry->name[length]=0;
+    int result=instance->ops->lookup_open ?
+        instance->ops->lookup_open(directory,name,length,&entry->file) :
+        vfs_open_inode_raw(&instance->backend_mount,inode,mode,&entry->file);
+    if (result) {dentry_release(&entry->parent);kernel_heap_release(entry->heap,entry);return result;}
+    result=register_path(&entry,length,miss,NULL);
+    if (!result) *owner=entry;
+    return result;
+}
+
+struct cached_open_parent {
+    struct kernel_vfs_path *anchor;
+    struct kernel_vfs_dentry *directory;
+    size_t leaf;
+    uint32_t serial_seq, dir_seq;
+    bool parallel, checked;
+};
+
+static inline int cached_leaf_locked(struct kernel_vfs_path *,struct kernel_vfs_path *,
+    const struct kernel_credentials *,const char *,size_t,size_t,size_t,size_t,unsigned,
+    struct cached_open_parent *,struct kernel_vfs_dentry **);
+
+static inline bool cached_parent_changed(const struct cached_open_parent *parent)
+{
+    struct kernel_vfs_node *dir = parent->directory->file.private_data;
+    struct kernel_vfs_instance *instance = dir->instance;
+    return parent->parallel ? vfs_seq_read_retry(&dir->namespace_seq, parent->dir_seq) :
+        vfs_seq_read_retry(&instance->namespace_seq, parent->serial_seq) || namespace_is_parallel(instance);
+}
+
+/* Follow one immutable terminal link without restarting the walk. Both
+ * lookups run under the same name protection. Neither the borrowed string
+ * nor the temporary relative anchor may escape to backend lookup. */
+static __attribute__((noinline)) int cached_stat_link_locked(struct kernel_vfs_path *root,
+    const struct kernel_credentials *cred, struct cached_open_parent *parent,
+    struct kernel_vfs_dentry **child)
+{
+    struct kernel_vfs_path *anchor = parent->anchor;
+    struct kernel_vfs_mount *mount = anchor->file.mount;
+    struct kernel_vfs_instance *instance = mount->private_data;
+    if (!instance->ops->cached_link || instance->ops->follow_link ||
+        (*child)->mountpoint_seen || *child == root->dentry || *child == mount->root_dentry ||
+        __atomic_load_n(&mount->nosymfollow, __ATOMIC_RELAXED) || cached_parent_changed(parent))
+        return 0;
+    size_t length = 0;
+    const char *target = instance->ops->cached_link((*child)->file.private_data, &length);
+    if (!target || !length || length > 256U) return 0;
+    size_t begin = 0;
+    while (begin < length && target[begin] == '/') begin++;
+    if (begin == length) return 0;
+    size_t end = begin;
+    while (end < length && target[end] != '/') end++;
+    size_t cursor = end;
+    while (cursor < length && target[cursor] == '/') cursor++;
+    struct kernel_vfs_path relative;
+    relative.dentry = parent->directory;
+    relative.file.mount = mount;
+    *child = NULL;
+    int hit = cached_leaf_locked(begin ? root : &relative, root, cred, target, length,
+                                 begin, end, cursor, 0, parent, child);
+    if (hit <= 0) return hit;
+    if (!*child) return 0;
+    if (parent->anchor == &relative) parent->anchor = anchor;
+    clear_mount_expiry(mount);
+    return 1;
+}
+
+int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, struct kernel_vfs_path *directory_path,
     const char *path, size_t length, int follow_final,
     struct kernel_vfs_stat *stat, struct kernel_vfs_statx_extra *extra)
 {
     if (!length || length > 256U || (extra && (extra->request & KERNEL_VFS_STATX_DIOALIGN)))
         return 0;
     bool absolute = path[0] == '/';
-    if (!absolute && dirfd != KERNEL_FS_AT_FDCWD) return 0;
     size_t cursor = 0;
     while (cursor < length && path[cursor] == '/') cursor++;
     if (cursor == length) return 0;
@@ -3882,8 +3963,8 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
     while (cursor < length && path[cursor] == '/') cursor++;
 
     const struct kernel_credentials *cred = kernel_credentials_current();
-    struct kernel_vfs_dentry *miss_parent = NULL;
-    struct kernel_vfs_mount *miss_mount = NULL;
+    struct kernel_vfs_dentry *miss_parent = NULL, *pinned_child = NULL;
+    struct kernel_vfs_mount *pinned_mount = NULL;
     uint32_t miss_published = UINT32_MAX;
     uint32_t saved_seq = 0;
     bool miss_parallel = false;
@@ -3892,82 +3973,76 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
         KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
         struct kernel_vfs_path *root = NULL, *cwd = NULL;
         if (!kernel_fs_context_borrow_locked(fs, &root, &cwd, NULL)) return 0;
-        struct kernel_vfs_path *start = absolute ? root : cwd;
+        struct kernel_vfs_path *start = absolute ? root : directory_path ? directory_path : cwd;
         if (!start || !start->file.mount || !start->file.mount->private_data) return 0;
-        struct kernel_vfs_mount *mount = start->file.mount;
-        struct kernel_vfs_instance *instance = mount->private_data;
-        if (mount->paths_closing ||
-            instance->quiescing || !instance->ops->owns_dentry_names ||
-            !instance->ops->access_cached || !instance->ops->stat_cached ||
-            kernel_vfs_namespace_requires_cpu0(mount) ||
-            (instance->ops->error && instance->ops->error(instance)))
-            return 0;
-
-        bool parallel = namespace_is_parallel(instance);
-        uint32_t serial_seq = 0;
-        if (!parallel) {
-            serial_seq = vfs_seq_read_begin(&instance->namespace_seq);
-            if (serial_seq & 1U) return 0;
-        }
-
-        bool parent_checked = false;
-        uint32_t dir_seq = 0;
-        struct kernel_vfs_dentry *parent = walk_cached_directories_locked(
-            mount, instance, start->dentry, root->dentry, cred, parallel, false,
-            path, length, &begin, &end, &cursor, NULL, NULL,
-            &parent_checked, &dir_seq, NULL);
-        if (!parent || end != length || end <= begin || end - begin > 255U) return 0;
-        leaf_len = end - begin;
-        if (path[begin] == '.' && (leaf_len == 1 || (leaf_len == 2 && path[begin + 1] == '.')))
-            return 0;
-
-        if (!parent_checked &&
-            !cached_directory_search(instance, parent, cred, parallel, &dir_seq))
-            return 0;
+        struct cached_open_parent result;
         struct kernel_vfs_dentry *child = NULL;
-        if (cached_name_missing(instance,parent,parallel,serial_seq,dir_seq,
-                                path+begin,leaf_len,&child)) {
-            clear_mount_expiry(mount);
-            return -KERNEL_ENOENT;
+        int hit = cached_leaf_locked(start,root,cred,path,length,begin,end,cursor,0,&result,&child);
+        if (hit <= 0) return hit;
+        if (child && follow_final && (child->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFLNK) {
+            hit = cached_stat_link_locked(root, cred, &result, &child);
+            if (hit <= 0) return hit;
         }
-        if (!child) {
-            if (instance->ops->stat_inode && instance->ops->lookup_node &&
-                !instance->ops->entry_name &&
-                !(mount->root_path &&
-                  (__atomic_load_n(&mount->root_path->references, __ATOMIC_ACQUIRE) & VFS_PATH_CLOSING)) &&
-                !dentry_acquire(parent)) {
-                if (!kernel_vfs_mount_view_acquire_locked(mount)) {
-                    miss_parent = parent;
-                    miss_mount = mount;
-                    miss_published = parent->names_published;
-                    miss_parallel = parallel;
-                    saved_seq = parallel ? dir_seq : serial_seq;
-                } else if (!dentry_put_nonfinal(parent)) {
-                    __builtin_trap();
-                }
-            }
-            if (!miss_parent) return 0;
-        } else {
+        struct kernel_vfs_mount *mount = result.anchor->file.mount;
+        struct kernel_vfs_instance *instance = mount->private_data;
+        struct kernel_vfs_dentry *parent = result.directory;
+        if (kernel_vfs_namespace_requires_cpu0(mount)) return 0;
+        if (child) {
             if (((child->file.mode & KERNEL_VFS_S_IFMT) == KERNEL_VFS_S_IFLNK && follow_final) ||
-                child == mount->root_dentry || child == root->dentry ||
-                child->mountpoint_seen)
+                child == mount->root_dentry || child == root->dentry || child->mountpoint_seen)
                 return 0;
-
-            struct kernel_vfs_file tmp = child->file;
-            tmp.mount = mount;
-            if (!instance->ops->stat_cached(&tmp, stat)) return 0;
-            if (!parallel && vfs_seq_read_retry(&instance->namespace_seq, serial_seq))
-                return 0;
+            bool snapshot = false;
+            if (instance->ops->stat_cached) {
+                struct kernel_vfs_file tmp = child->file;
+                tmp.mount = mount;
+                snapshot = instance->ops->stat_cached(&tmp, stat);
+            }
+            if (cached_parent_changed(&result)) return 0;
             if (!child->recently_used) child->recently_used = 1;
-            if (extra) statx_mount_info(mount, stat, extra);
-            clear_mount_expiry(mount);
-            return 1;
+            if (snapshot) {
+                if (extra) statx_mount_info(mount, stat, extra);
+                clear_mount_expiry(mount);
+                return 1;
+            }
+        } else {
+            if (!instance->ops->stat_inode || !instance->ops->lookup_node ||
+                instance->ops->entry_name) return 0;
+            begin = result.leaf;
+            leaf_len = length - begin;
+            miss_published = parent->names_published;
+            miss_parallel = result.parallel;
+            saved_seq = result.parallel ? result.dir_seq : result.serial_seq;
+            miss_parent = parent;
         }
+        /* The name may be evicted, renamed or unmounted after dropping state.
+         * Hold its inode through the dentry and retain the selected mount view. */
+        struct kernel_vfs_dentry *pin = child ? child : parent;
+        if ((mount->root_path &&
+             (__atomic_load_n(&mount->root_path->references, __ATOMIC_ACQUIRE) & VFS_PATH_CLOSING)) ||
+            dentry_acquire(pin)) return 0;
+        if (kernel_vfs_mount_view_acquire_locked(mount)) {
+            if (!dentry_put_nonfinal(pin)) __builtin_trap();
+            return 0;
+        }
+        pinned_child = child;
+        pinned_mount = mount;
+    }
+    if (pinned_child) {
+        /* tmpfs takes its inode metadata lock here, outside the global lock.
+         * A backend that declined a lock-free snapshot can also resume here. */
+        struct kernel_vfs_file file = pinned_child->file;
+        file.mount = pinned_mount;
+        int status = kernel_vfs_fstat(&file, stat);
+        if (!status && extra) statx_mount_info(pinned_mount,stat,extra);
+        clear_mount_expiry(pinned_mount);
+        dentry_release(&pinned_child);
+        (void)mount_put(pinned_mount);
+        return status ? status : 1;
     }
 
-    /* Stat-only leaf continuation: keep unrepresented leaves out of the VFS
-     * dentry cache while avoiding fs_context, walk and duplicate state locks. */
-    struct kernel_vfs_instance *instance = miss_mount->private_data;
+    /* Keep one-pass scans out of the dentry cache. A repeated lookup can
+     * reuse the normal name index without caching a snapshot of attributes. */
+    struct kernel_vfs_instance *instance = pinned_mount->private_data;
     struct kernel_vfs_node *directory = miss_parent->file.private_data;
     int fast_result = 0;
     {
@@ -3981,11 +4056,13 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
             namespace_is_parallel(instance) == miss_parallel &&
             !vfs_seq_read_retry(seq, saved_seq)) {
             uint64_t inode = 0;
-            int lookup = instance->ops->lookup_node(directory, path + begin, leaf_len, &inode, NULL);
+            bool cached = false;
+            int lookup = instance->ops->lookup_node(directory, path + begin, leaf_len, &inode,
+                                                    NULL, &cached);
             if (lookup == -KERNEL_ENOENT) {
                 vfs_negative_insert(miss_parent, miss_parallel ? saved_seq : saved_seq | VFS_NEGATIVE_SERIAL,
                                     path + begin, leaf_len);
-                clear_mount_expiry(miss_mount);
+                clear_mount_expiry(pinned_mount);
                 fast_result = -KERNEL_ENOENT;
             } else if (!lookup) {
                 struct kernel_vfs_dentry *existing = NULL;
@@ -3996,7 +4073,7 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
                     KERNEL_TASK_LOCK_SCOPE(state, &kernel_vfs_state_lock);
                     if (!name_still_missing(miss_parent, miss_published))
                         existing = find_path(instance, miss_parent, path + begin, leaf_len);
-                    stat_leaf = !existing && !__atomic_load_n(&miss_mount->paths_closing, __ATOMIC_ACQUIRE);
+                    stat_leaf = !existing && !__atomic_load_n(&pinned_mount->paths_closing, __ATOMIC_ACQUIRE);
                     if (stat_leaf) {
                         stat_node = find_stat_node(instance, inode);
                         node_publications = __atomic_load_n(&instance->node_publications, __ATOMIC_RELAXED);
@@ -4007,13 +4084,21 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
                     }
                 }
                 if (stat_leaf) {
+                    /* An open alias already has a live inode. Otherwise the
+                     * backend name hit warrants one normal dentry. If storage
+                     * is unavailable, the metadata-only read still works. */
+                    struct kernel_vfs_dentry *retained = NULL;
+                    if (cached && !stat_node)
+                        (void)publish_lookup_child(miss_parent,path+begin,leaf_len,inode,0,
+                                                   miss_published,&retained);
                     *stat = (struct kernel_vfs_stat){0};
-                    int sr = instance->ops->stat_inode(miss_mount, directory, inode,
-                        stat_node, node_publications, stat);
-                    release_node_pin(&stat_node);
+                    int sr = instance->ops->stat_inode(pinned_mount, directory, inode,
+                        retained ? retained->file.private_data : stat_node, node_publications, stat);
+                    if (retained) dentry_release(&retained);
+                    else release_node_pin(&stat_node);
                     if (!sr) {
-                        if (extra) statx_mount_info(miss_mount, stat, extra);
-                        clear_mount_expiry(miss_mount);
+                        if (extra) statx_mount_info(pinned_mount, stat, extra);
+                        clear_mount_expiry(pinned_mount);
                         fast_result = 1;
                     } else if (sr != -KERNEL_ENOTSUP) {
                         fast_result = sr;
@@ -4025,17 +4110,9 @@ int kernel_vfs_statx_fast(const struct kernel_fs_context *fs, int64_t dirfd,
         }
     }
     dentry_release(&miss_parent);
-    (void)mount_put(miss_mount);
+    (void)mount_put(pinned_mount);
     return fast_result;
 }
-
-struct cached_open_parent {
-    struct kernel_vfs_path *anchor;
-    struct kernel_vfs_dentry *directory;
-    size_t leaf;
-    uint32_t serial_seq, dir_seq;
-    bool parallel, checked;
-};
 
 /* VFS state protects the cached mount edge and all weak directory names.
  * A read-only walk may check the last directory here. A name mutation
@@ -4125,8 +4202,9 @@ static struct kernel_vfs_path *cached_mutation_parent(struct vfs_path_walk *walk
     return parent;
 }
 
-/* Validate the search permissions and the version of a negative answer
- * together. A positive hit still needs the final directory sequence check. */
+/* A positive return qualifies the parent and reports its child, if cached.
+ * An absent child is conclusive only on a verified negative cache hit.
+ * A positive name still needs the final directory sequence check. */
 static inline int cached_leaf_locked(struct kernel_vfs_path *start,struct kernel_vfs_path *root,
     const struct kernel_credentials *cred,const char *path,size_t length,size_t begin,
     size_t end,size_t cursor,unsigned resolve,struct cached_open_parent *result,
@@ -4145,10 +4223,13 @@ static inline int cached_leaf_locked(struct kernel_vfs_path *start,struct kernel
         return 0;
     if (cached_name_missing(instance,result->directory,result->parallel,result->serial_seq,
                             result->dir_seq,path+result->leaf,length-result->leaf,child)) {
+        struct kernel_vfs_node *parent=result->directory->file.private_data;
+        if (result->parallel && vfs_seq_read_retry(&parent->namespace_seq,result->dir_seq))
+            return 0;
         clear_mount_expiry(mount);
         return -KERNEL_ENOENT;
     }
-    return *child != NULL;
+    return 1;
 }
 
 /* Access and readlink can answer under the name protection alone. Only
@@ -4178,6 +4259,7 @@ static int cached_lookup(const struct kernel_fs_context *fs, struct kernel_vfs_p
     struct kernel_vfs_dentry *child = NULL;
     int hit=cached_leaf_locked(start,root,cred,path,length,begin,end,cursor,0,&result,&child);
     if (hit<=0) return hit;
+    if (!child) return 0;
     struct kernel_vfs_mount *mount=result.anchor->file.mount;
     struct kernel_vfs_instance *instance=mount->private_data;
     struct kernel_vfs_dentry *parent=result.directory;
@@ -4293,7 +4375,8 @@ static int resolve_cached_name(struct kernel_vfs_path *start,struct kernel_vfs_p
         struct cached_open_parent result;
         int hit=cached_leaf_locked(start,root,cred,path,length,begin,end,cursor,
                                    resolve,&result,&child);
-        if (hit<=0) return hit ? hit : -KERNEL_EAGAIN;
+        if (hit<0) return hit;
+        if (!hit || !child) return -KERNEL_EAGAIN;
         mount=result.anchor->file.mount;
         struct kernel_vfs_instance *instance=mount->private_data;
         struct kernel_vfs_node *directory=result.directory->file.private_data;
@@ -4366,7 +4449,7 @@ static int lookup_named_child(struct kernel_vfs_mount *mount,struct kernel_vfs_d
         if (entry) return finish_cached_child(mount,entry,owner,covered,cross_mount,
             walk ? walk->resolve : 0);
     }
-    uint64_t inode;uint32_t mode=0;
+    uint64_t inode=0;uint32_t mode=0;
     struct kernel_vfs_node *stat_node=NULL;
     uint64_t node_publications=0;
     bool stat_leaf=false;
@@ -4376,7 +4459,7 @@ static int lookup_named_child(struct kernel_vfs_mount *mount,struct kernel_vfs_d
     if (!instance->ops->lookup_open) {
         uint32_t *lookup_mode=instance->ops->owns_dentry_names ? NULL : &mode;
         if (instance->ops->lookup_node)
-            result=instance->ops->lookup_node(directory,name,name_length,&inode,lookup_mode);
+            result=instance->ops->lookup_node(directory,name,name_length,&inode,lookup_mode,NULL);
         else result=instance->ops->lookup(instance,directory->inode,name,name_length,&inode,lookup_mode);
         if (result==-KERNEL_ENOENT && walk && walk->create_parent)
             walk->missing_observed=miss;
@@ -4440,18 +4523,8 @@ static int lookup_named_child(struct kernel_vfs_mount *mount,struct kernel_vfs_d
                 return result;
             }
         }
-        enum kernel_heap_status allocation=kernel_heap_allocate_zeroed(instance->heap,1,sizeof(*entry)+name_length+1,(void **)&entry);
-        if (allocation) return allocation==KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM : -KERNEL_EIO;
-        entry->heap=instance->heap;entry->references=1;entry->parent=parent;
-        if (dentry_acquire(entry->parent)) __builtin_trap();
-        entry->name=entry->initial_name;
-        memcpy(entry->name,name,name_length);
-        entry->name[name_length]=0;
-        result=instance->ops->lookup_open ?
-            instance->ops->lookup_open(directory,name,name_length,&entry->file) :
-            vfs_open_inode_raw(&instance->backend_mount,inode,mode,&entry->file);
-        if (result) {dentry_release(&entry->parent);kernel_heap_release(entry->heap,entry);return result;}
-        result=register_path(&entry,name_length,miss,NULL);if (result) return result;
+        result=publish_lookup_child(parent,name,name_length,inode,mode,miss,&entry);
+        if (result) return result;
     }
     result=path_walk_wrap(mount,entry,owner,walk);
     dentry_release(&entry);
@@ -4585,7 +4658,7 @@ static bool cached_directory_exists(struct kernel_vfs_path *start,
     struct cached_open_parent parent;
     struct kernel_vfs_dentry *child=NULL;
     if (cached_leaf_locked(start,root,cred,input,length,begin,end,cursor,0,&parent,&child)!=1 ||
-        !parent.parallel || child->mountpoint_seen || child==root->dentry ||
+        !child || !parent.parallel || child->mountpoint_seen || child==root->dentry ||
         (child->file.mode&KERNEL_VFS_S_IFMT)!=KERNEL_VFS_S_IFDIR)
         return false;
     struct kernel_vfs_node *dir=parent.directory->file.private_data;

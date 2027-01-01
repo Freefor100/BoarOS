@@ -4348,7 +4348,7 @@ static void ext4_directory_mapping_reset(struct lwext4_directory_mapping *mappin
 }
 
 static int ext4_backend_lookup(struct kernel_vfs_node *parent,
-    const char *name, size_t length, uint64_t *inode, uint32_t *mode)
+    const char *name, size_t length, uint64_t *inode, uint32_t *mode, bool *cached)
 {
     struct lwext4_mount_adapter *adapter=lwext4_instance(parent->instance);
     int error = ext4_backend_error(parent->instance);
@@ -4375,7 +4375,11 @@ static int ext4_backend_lookup(struct kernel_vfs_node *parent,
             if (remember) {
                 name_epoch=ext4_name_epoch(names,directory->inode);
                 uint32_t hit=ext4_name_cached(names,directory->inode,name_epoch,hash,name,length);
-                if (hit) { *inode=hit;return 0; }
+                if (hit) {
+                    *inode=hit;
+                    if (cached) *cached=true;
+                    return 0;
+                }
             }
             epoch=live->metadata_epoch;
             mapping=live->directory_mapping;
@@ -4463,13 +4467,20 @@ static int ext4_backend_lookup(struct kernel_vfs_node *parent,
         report_ext4_error(adapter, -error, parent->inode, live->generation);
     return error;
 }
-static int ext4_backend_readlink(struct kernel_vfs_node *node, char *buffer, size_t size, size_t *count)
+static const char *ext4_cached_link(struct kernel_vfs_node *node, size_t *length)
 {
     struct lwext4_node *owner = (struct lwext4_node *)node;
     const char *target = owner->inline_link_length ? owner->inline_link :
         __atomic_load_n(&owner->external_link, __ATOMIC_ACQUIRE);
+    if (target) *length = owner->inline_link_length ? owner->inline_link_length : kernel_vfs_node_size(node);
+    return target;
+}
+static int ext4_backend_readlink(struct kernel_vfs_node *node, char *buffer, size_t size, size_t *count)
+{
+    struct lwext4_node *owner = (struct lwext4_node *)node;
+    size_t length;
+    const char *target = ext4_cached_link(node, &length);
     if (target) {
-        size_t length = owner->inline_link_length ? owner->inline_link_length : kernel_vfs_node_size(node);
         *count = size < length ? size : length;
         if (*count) memcpy(buffer, target, *count);
         return 0;
@@ -4936,6 +4947,7 @@ static void initialize_backend(void)
     ops->root = ext4_backend_root;
     ops->lookup_node = ext4_backend_lookup;
     ops->readlink = ext4_backend_readlink;
+    ops->cached_link = ext4_cached_link;
     ops->check_domain = ext4_check_domain;
     ops->truncate = ext4_backend_truncate;
     ops->truncate_preserves_dirty_prefix = ext4_backend_truncate_preserves_dirty_prefix;
