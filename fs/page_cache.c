@@ -23,7 +23,7 @@
 #include <kernel/block.h>
 #include <kernel/physical_page.h>
 #include <kernel/vfs.h>
-#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(BOAROS_ARCH_AARCH64))
+#if BOAROS_MAX_CPUS == 1 && ARCH_UACCESS_NATIVE
 #include <arch/mmu.h>
 #if defined(__riscv)
 #include <arch/riscv/uaccess.h>
@@ -4825,7 +4825,7 @@ bool kernel_page_cache_try_read_iov_user(const struct kernel_vfs_file *file, uin
 
 #endif
 
-#if (BOAROS_USER_SMP || (BOAROS_MAX_CPUS == 1 && defined(__riscv))) && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+#if (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1) && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
 /* The inode index lock or local interrupt exclusion stabilizes the run.
  * Only the bytes actually copied contribute to the returned prefix. */
 static __attribute__((noinline)) size_t copy_resident_run_locked(
@@ -4834,7 +4834,9 @@ static __attribute__((noinline)) size_t copy_resident_run_locked(
 {
     if (kernel_file_mapping_has_mappings(node)) return 0;
     size_t start = position & BOAROS_PAGE_MASK;
-    enum { max_pages = KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES / BOAROS_PAGE_SIZE + 1U };
+    /* Even a sub-page limit can straddle two pages at an unaligned offset. */
+    enum { max_pages = (KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES + BOAROS_PAGE_MASK) /
+                       BOAROS_PAGE_SIZE + 1U };
     uint64_t first = position >> BOAROS_PAGE_SHIFT;
     unsigned npages = (unsigned)((start + length + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
     struct kernel_page_cache_entry *entries[max_pages];
@@ -4896,7 +4898,7 @@ static inline __attribute__((always_inline)) size_t try_read_resident(const stru
         return 0;
     struct kernel_page_cache *cache = node->instance->page_cache;
     size_t start = position & BOAROS_PAGE_MASK;
-#if (BOAROS_USER_SMP || (BOAROS_MAX_CPUS == 1 && defined(__riscv))) && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
+#if (BOAROS_USER_SMP || BOAROS_MAX_CPUS == 1) && ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
     const size_t max_len = KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES;
     uint64_t bad_arg = (uint64_t)(node->memory != 0) |
                        (uint64_t)(node->hugetlb != 0) |
@@ -4973,7 +4975,7 @@ static inline __attribute__((always_inline)) size_t try_read_resident(const stru
         if (kernel_rwlock_busy_locked(&record->metadata.lock, 1) || !read_cache_open(node) || position >= size)
             return 0;
     }
-#if defined(__riscv) && !BOAROS_COST_DIAGNOSTICS
+#if ARCH_UACCESS_NATIVE && !BOAROS_COST_DIAGNOSTICS
     if (length > BOAROS_PAGE_SIZE - start || length > BOAROS_PAGE_SIZE - (address & BOAROS_PAGE_MASK)) {
         if (worker || !complete || address > ARCH_MMU_USER_LIMIT - length) return 0;
         return copy_resident_run_locked(cache, node, position, mm, address,

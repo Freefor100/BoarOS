@@ -359,13 +359,31 @@ struct vfs_negative_entry {
     uint8_t length;
     char name[VFS_NEGATIVE_NAME_MAX];
 };
+struct vfs_negative_hint {
+    const struct vfs_negative_entry *entry;
+    uint32_t published;
+};
 static struct {
     struct vfs_negative_entry slots[VFS_NEGATIVE_BUCKETS][VFS_NEGATIVE_WAYS];
     uint8_t next_way[VFS_NEGATIVE_BUCKETS];
     uint32_t active;
-    const struct vfs_negative_entry *recent;
-    uint32_t published;
+    struct vfs_negative_hint recent[8];
 } vfs_negative_cache;
+
+/* Alternate missing names can share a directory with a hot positive entry.
+ * Probe one hint, then check its entire key and publication sequence. */
+static inline struct vfs_negative_hint *negative_hint(const char *name,size_t length)
+{
+    unsigned index=(unsigned)length ^ (unsigned char)name[0] ^ (unsigned char)name[length-1];
+    return &vfs_negative_cache.recent[index & 7U];
+}
+
+static void forget_negative_hint(const struct vfs_negative_entry *entry)
+{
+    if (!entry->length) return;
+    struct vfs_negative_hint *hint=negative_hint(entry->name,entry->length);
+    if (hint->entry==entry) hint->entry=NULL;
+}
 
 static inline unsigned vfs_negative_bucket(const struct kernel_vfs_dentry *parent, uint32_t hash)
 {
@@ -414,7 +432,7 @@ static void vfs_negative_insert(struct kernel_vfs_dentry *parent, uint32_t dir_s
         struct vfs_negative_entry *e = &vfs_negative_cache.slots[b][w];
         if (e->parent == parent && e->name_hash == hash &&
             e->length == length && !memcmp(e->name, name, length)) {
-            if (e == vfs_negative_cache.recent) vfs_negative_cache.recent = NULL;
+            forget_negative_hint(e);
             e->dir_seq = dir_seq;
             return;
         }
@@ -422,7 +440,7 @@ static void vfs_negative_insert(struct kernel_vfs_dentry *parent, uint32_t dir_s
     unsigned way = vfs_negative_cache.next_way[b] & (VFS_NEGATIVE_WAYS - 1U);
     vfs_negative_cache.next_way[b] = (uint8_t)(way + 1U);
     struct vfs_negative_entry *slot = &vfs_negative_cache.slots[b][way];
-    if (slot == vfs_negative_cache.recent) vfs_negative_cache.recent = NULL;
+    forget_negative_hint(slot);
     if (!slot->parent) vfs_negative_cache.active++;
     slot->parent = parent;
     slot->dir_seq = dir_seq;
@@ -3211,7 +3229,7 @@ static struct kernel_vfs_dentry *find_child_name_hashed(struct kernel_vfs_dentry
         return NULL;
     }
     struct kernel_vfs_dentry *hint=__atomic_load_n(&parent->lookup_hint,__ATOMIC_RELAXED);
-    if (hint && !strncmp(name,hint->name,length) && !hint->name[length])
+    if (hint && hint->name_length==length && length && !memcmp(name,hint->name,length))
         return hint;
     uint32_t hash=vfs_name_hash(name,length);
     if (hash_out) *hash_out=hash;
@@ -3262,18 +3280,23 @@ static inline bool cached_name_missing(struct kernel_vfs_instance *instance,
     struct kernel_vfs_dentry *parent, bool parallel, uint32_t serial_seq, uint32_t dir_seq,
     const char *name, size_t length, struct kernel_vfs_dentry **child)
 {
+    if (!vfs_negative_cache.active || !length || length>VFS_NEGATIVE_NAME_MAX) {
+        *child=find_child_name(parent,name,length);
+        return false;
+    }
     uint32_t version = parallel ? dir_seq : serial_seq | VFS_NEGATIVE_SERIAL;
-    const struct vfs_negative_entry *entry = vfs_negative_cache.recent;
+    struct vfs_negative_hint *hint=negative_hint(name,length);
+    const struct vfs_negative_entry *entry = hint->entry;
     if (!entry || entry->parent != parent || entry->dir_seq != version ||
-        entry->length != length || !name_still_missing(parent,vfs_negative_cache.published) ||
+        entry->length != length || !name_still_missing(parent,hint->published) ||
         memcmp(name,entry->name,length)) {
         uint32_t hash = 0;
         *child = find_child_name_hashed(parent,name,length,&hash);
         if (*child) return false;
         entry = vfs_negative_lookup_locked(parent,version,name,length,hash);
         if (!entry) return false;
-        vfs_negative_cache.recent = entry;
-        vfs_negative_cache.published = parent->names_published;
+        hint->entry = entry;
+        hint->published = parent->names_published;
     }
     return parallel || (!vfs_seq_read_retry(&instance->namespace_seq,serial_seq) &&
                         !namespace_is_parallel(instance));
@@ -3284,6 +3307,8 @@ static void index_path(struct kernel_vfs_instance *instance,struct kernel_vfs_de
 {
     struct kernel_vfs_dentry *parent=path->parent;
     if (parent) {
+        /* All indexed names, including rename and exchange, are published here. */
+        path->name_length=name_length<=UINT8_MAX ? (uint8_t)name_length : 0;
         path->name_hash=vfs_name_hash(path->name,name_length);
         KERNEL_TASK_LOCK_SCOPE(names,&parent->names_lock);
         parent->children=path_index_insert(parent->children,path);
@@ -6471,20 +6496,64 @@ static void apply_truncated_size(struct kernel_vfs_node *node,
         kernel_page_cache_truncate(node->instance->page_cache, node, size);
 }
 
-#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+#if ARCH_UACCESS_NATIVE
 struct resident_write {
     struct kernel_mm *mm;
     uint64_t user;
+#if BOAROS_MAX_CPUS > 1
+    const unsigned char *pages[2];
+#endif
 };
+
+#if BOAROS_MAX_CPUS > 1
+/* Page preparation can sleep with the object index held. Retain physical
+ * pages, never user pins or an address-space lock, across that operation. */
+static void release_resident_write(struct resident_write *span,struct kernel_heap *heap)
+{
+    for (unsigned i=0;i<2 && span->pages[i];i++) {
+        uint64_t address;
+        if (!heap->physical_address(span->pages[i],&address) ||
+            physical_page_release(heap->page_allocator,address)) __builtin_trap();
+    }
+}
+
+static bool retain_resident_write(struct resident_write *span,struct kernel_heap *heap,size_t length)
+{
+    if (span->mm->allocator!=heap->page_allocator || kernel_user_range_check(span->user,length))
+        return false;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_mte_storage_active() || span->user >> 56) return false;
+#endif
+    span->pages[0]=kernel_mm_retain_ready_read_page(span->mm,span->user);
+    if (!span->pages[0]) return false;
+    size_t first=BOAROS_PAGE_SIZE-(span->user&BOAROS_PAGE_MASK);
+    if (length<=first) return true;
+    span->pages[1]=kernel_mm_retain_ready_read_page(span->mm,span->user+first);
+    if (span->pages[1]) return true;
+    release_resident_write(span,heap);
+    return false;
+}
+#endif
+
 static int copy_resident_write(void *context,void *target,uint64_t physical,size_t length)
 {
     struct resident_write *span=context;
+#if BOAROS_MAX_CPUS > 1
+    (void)physical;
+    size_t start=span->user&BOAROS_PAGE_MASK;
+    size_t first=BOAROS_PAGE_SIZE-start;
+    if (first>length) first=length;
+    memmove(target,span->pages[0]+start,first);
+    if (first<length) memmove((unsigned char *)target+first,span->pages[1],length-first);
+    return 1;
+#else
     return memory_file_copy_ready(span->mm,span->user,target,physical,length,KERNEL_MM_READ);
+#endif
 }
 #endif
 
 static __attribute__((noinline)) int memory_write_source(struct kernel_vfs_node *node,uint64_t offset,
-    struct kernel_vfs_write_source *source,size_t size,size_t *written)
+    struct kernel_vfs_write_source *source,size_t size,size_t *written,struct kernel_lock_guard *io)
 {
     struct physical_page_allocator *allocator=node->instance->heap->page_allocator;
     *written=0;
@@ -6493,24 +6562,33 @@ static __attribute__((noinline)) int memory_write_source(struct kernel_vfs_node 
         size_t start=offset&BOAROS_PAGE_MASK;
         size_t count=BOAROS_PAGE_SIZE-start;
         if (count>size-*written) count=size-*written;
-        KERNEL_LOCK_SCOPE(io);
-        kernel_vfs_node_lock(node,&io,1);
+        /* The initial writer also covers the first page preparation.
+         * Subsequent pages reacquire it after returning the previous page. */
+        if (!io->lock) kernel_vfs_node_lock(node,io,1);
         if ((node->file_seals&KERNEL_SEAL_GROW) &&
             (offset>node->size || count>node->size-offset)) return -KERNEL_EPERM;
         uint64_t address,index=offset>>BOAROS_PAGE_SHIFT; int created;
         enum kernel_memory_object_status status;
-#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+#if ARCH_UACCESS_NATIVE
         struct resident_write span={.mm=source->mm};
         if (span.mm && !source->direct &&
-            kernel_uaccess_iov_contiguous(&source->user,count,&span.user)==count) {
+            kernel_uaccess_iov_contiguous(&source->user,count,&span.user)==count
+#if BOAROS_MAX_CPUS > 1
+            && retain_resident_write(&span,node->instance->heap,count)
+#endif
+            ) {
             struct kernel_memory_page_write write={start,count,copy_resident_write,&span,0};
             status=kernel_memory_object_prepare_write(node->memory,index,&address,&write);
+#if BOAROS_MAX_CPUS > 1
+            release_resident_write(&span,node->instance->heap);
+#endif
             if (!status && write.copied) {
                 kernel_vfs_write_source_advance(source,count);
                 COST_ADD(COPY_FROM_USER,count);
                 COST_IO_ADD(3,count);
                 offset+=count; *written+=count;
                 node->instance->ops->memory_written(node,offset);
+                kernel_lock_release(io);
                 continue;
             }
         } else
@@ -6522,17 +6600,17 @@ static __attribute__((noinline)) int memory_write_source(struct kernel_vfs_node 
         void *page;
         if (physical_page_map_owned(allocator,address,&page)) __builtin_trap();
         unsigned char *target=(unsigned char *)page+start;
-        kernel_lock_release(&io);
+        kernel_lock_release(io);
         if (!kernel_vfs_write_source_prepare(source,count,&view)) {
             kernel_memory_object_finish_page(node->memory,index,address,0);
             return source->staging_error;
         }
         count=view.size;
-        kernel_vfs_node_lock(node,&io,1);
+        kernel_vfs_node_lock(node,io,1);
         kernel_vfs_write_source_copy_view(source,target,&view);
         physical_page_mark_memory_dirty(allocator,address);
         node->instance->ops->memory_written(node,offset+count);
-        kernel_lock_release(&io);
+        kernel_lock_release(io);
         kernel_vfs_write_source_finish(source,&view);
         kernel_memory_object_finish_page(node->memory,index,address,1);
         if (physical_page_release(allocator,address)) __builtin_trap();
@@ -6859,7 +6937,7 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
             written = fast_written;
         }
     }
-    kernel_lock_release(&node_guard);
+    if (!node->memory || source->direct) kernel_lock_release(&node_guard);
     int direct=0;
     if (source->direct && node->instance->ops->direct_write_limit) {
         uint64_t frontier=node->instance->ops->direct_write_limit(node);
@@ -6867,8 +6945,9 @@ static int vfs_write_source_locked(struct kernel_vfs_file *file,uint64_t offset,
     }
     size_t tail_written = 0;
     result = direct ? direct_write_source(file,offset,source,size,&tail_written) : node->memory
-        ? memory_write_source(node,offset,source,size,&tail_written)
+        ? memory_write_source(node,offset,source,size,&tail_written,&node_guard)
         : kernel_page_cache_write_source(node->instance->page_cache,file,offset,source,size,&tail_written,NULL);
+    kernel_lock_scope_release(&node_guard);
     written += tail_written;
     if (written && notify_dirty && !tail_written)
         kernel_page_cache_notify_dirty_node(node->instance->page_cache, node);
@@ -8621,21 +8700,23 @@ LookupNames:
         (target_node->mode & KERNEL_VFS_S_IFMT)==KERNEL_VFS_S_IFDIR)
         result=node_dac_permission(target_node,actor,2U);
     if (result) goto Finish;
+    size_t new_length=strlen(missing);
+    size_t exchange_length=exchange ? strlen(old_component) : 0;
     enum kernel_heap_status allocation = kernel_heap_allocate(source->heap,
-                                  strlen(missing) + 1U, (void **)&new_name);
+                                  new_length + 1U, (void **)&new_name);
     if (allocation != KERNEL_HEAP_STATUS_OK) {
         result = allocation == KERNEL_HEAP_STATUS_EMPTY ? -KERNEL_ENOMEM
                                                         : -KERNEL_EIO;
         goto Finish;
     }
-    memcpy(new_name, missing, strlen(missing) + 1U);
+    memcpy(new_name, missing, new_length + 1U);
     if (exchange) {
-        allocation=kernel_heap_allocate(target->heap,strlen(old_component)+1U,(void **)&exchange_name);
+        allocation=kernel_heap_allocate(target->heap,exchange_length+1U,(void **)&exchange_name);
         if (allocation) {
             result=allocation==KERNEL_HEAP_STATUS_EMPTY?-KERNEL_ENOMEM:-KERNEL_EIO;
             goto Finish;
         }
-        memcpy(exchange_name,old_component,strlen(old_component)+1U);
+        memcpy(exchange_name,old_component,exchange_length+1U);
     }
     /* Parent and moved-directory qualifications span the backend transaction
      * and publication of dentry identity, including device sleeps. */
@@ -8656,8 +8737,8 @@ LookupNames:
             if (from->parent!=parent) path_topology_changed();
             from->name=new_name;
             to->name=exchange_name;
-            index_path(adapter,from,strlen(new_name));
-            index_path(adapter,to,strlen(exchange_name));
+            index_path(adapter,from,new_length);
+            index_path(adapter,to,exchange_length);
         }
         new_name=exchange_name=NULL;
         if (from_name!=from->initial_name) release_path(source->heap,from_name);
@@ -8685,7 +8766,7 @@ LookupNames:
     if (old_parent!=new_parent->dentry) path_topology_changed();
     if (dentry_acquire(new_parent->dentry)) __builtin_trap();
     source->dentry->name = new_name;
-    index_path(adapter,source->dentry,strlen(new_name));
+    index_path(adapter,source->dentry,new_length);
     kernel_task_lock_release(&irq);
     notify_move_pair(adapter,source_parent,new_parent,source,old_component,missing);
     if (target && target!=source)

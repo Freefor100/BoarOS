@@ -13,13 +13,17 @@
 struct kernel_page_cache;
 struct kernel_vfs_file;
 
-#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+#if BOAROS_MAX_CPUS == 1 && ARCH_UACCESS_NATIVE
 /* Resolve both user pages before changing either side. A failed probe
  * leaves the complete span for the ordinary fault and pin path. The caller
  * holds the inode lock and one file page throughout this bounded copy. */
 static inline bool memory_file_copy_ready(struct kernel_mm *mm, uint64_t user,
     unsigned char *file, uint64_t physical, size_t length, unsigned access)
 {
+#if defined(BOAROS_ARCH_AARCH64)
+    /* A kernel alias cannot enforce the user's logical allocation tag. */
+    if (aarch64_mte_storage_active() || user >> 56) return false;
+#endif
     if (kernel_user_range_check(user,length)) return false;
     size_t first = BOAROS_PAGE_SIZE - (user & BOAROS_PAGE_MASK);
     if (first > length) first = length;

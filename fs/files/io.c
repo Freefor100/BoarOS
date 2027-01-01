@@ -381,10 +381,22 @@ static enum kernel_uaccess_status memory_read_secret(struct kernel_mm *mm,
  * remaining read failed. Publish its shared offset only on success or EOF. */
 enum read_position_mode { READ_POSITIONED, READ_ADVANCE, READ_COMMIT_ON_SUCCESS };
 
-#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
+#if ARCH_UACCESS_NATIVE
 static size_t memory_read_ready(struct kernel_mm *mm, struct kernel_vfs_node *node,
     struct kernel_memory_object *object, uint64_t offset, uint64_t user, size_t length)
 {
+#if BOAROS_MAX_CPUS > 1
+    /* Keep the page-table read side bounded. The next page can require
+     * a fault, a COW break, or a writable file-mapping reservation. */
+    size_t room=BOAROS_PAGE_SIZE-(offset&BOAROS_PAGE_MASK);
+    if (length>room) length=room;
+    room=BOAROS_PAGE_SIZE-(user&BOAROS_PAGE_MASK);
+    if (length>room) length=room;
+    if (length>KERNEL_PAGE_CACHE_WORKER_COPY || kernel_user_range_check(user,length)) return 0;
+#if defined(BOAROS_ARCH_AARCH64)
+    if (aarch64_mte_storage_active() || user >> 56) return 0;
+#endif
+#endif
     KERNEL_LOCK_SCOPE(source);
     if (!kernel_vfs_node_try_read(node,&source)) return 0;
     uint64_t size=kernel_vfs_node_size(node);
@@ -398,9 +410,18 @@ static size_t memory_read_ready(struct kernel_mm *mm, struct kernel_vfs_node *no
         return 0;
     void *page;
     if (physical_page_map_owned(mm->allocator,physical,&page)) __builtin_trap();
+#if BOAROS_MAX_CPUS > 1
+    struct kernel_raw_read_guard mapping __attribute__((cleanup(kernel_raw_read_scope_release)))={0};
+    void *to=kernel_mm_borrow_ready_user(mm,user,true,&mapping);
+    if (!to) return 0;
+    memmove(to,(unsigned char *)page+within,length);
+    COST_ADD(USER_RESOLUTIONS,1);
+    return length;
+#else
     bool copied=memory_file_copy_ready(mm,user,(unsigned char *)page+within,
         physical,length,KERNEL_MM_WRITE);
     return copied ? length : 0;
+#endif
 }
 #endif
 
@@ -419,8 +440,10 @@ static enum kernel_files_status memory_read(
     while (total < count) {
         if (offset+total >= kernel_vfs_node_size(node)) break;
         uint64_t destination;
-#if BOAROS_MAX_CPUS == 1 && (defined(__riscv) || defined(__loongarch__))
-        if (object && !output.pin.registration) {
+#if ARCH_UACCESS_NATIVE
+        /* The general path reuses both page references across fragmented
+         * vectors. Do not take an MM read lock for every small fragment. */
+        if (object && !output.pin.registration && (BOAROS_MAX_CPUS == 1 || cursor->count==1)) {
             size_t span=kernel_uaccess_iov_contiguous(cursor,count-total,&destination);
             if (!span) __builtin_trap();
             size_t n=memory_read_ready(mm,node,object,offset+total,destination,span);
@@ -2318,7 +2341,7 @@ enum kernel_files_status kernel_files_pread(
         return KERNEL_FILES_STATUS_OK;
     }
 #if BOAROS_MAX_CPUS == 1 || ARCH_UACCESS_NATIVE || defined(__loongarch__)
-    if (__builtin_expect(count > (BOAROS_MAX_CPUS == 1 ? 512U : 0U) &&
+    if (__builtin_expect(count > 0U &&
             count <= (BOAROS_MAX_CPUS > 1 ? SCALAR_CACHED_READ_MAX : KERNEL_PAGE_CACHE_RESIDENT_READ_BYTES) && offset >= 0 &&
             description->kind == KERNEL_OPEN_FILE_KIND_REGULAR &&
             !description->block && !description->device, 1)) {
@@ -2340,10 +2363,10 @@ enum kernel_files_status kernel_files_pread(
             uint64_t pos = (uint64_t)offset;
             bool complete = true;
             size_t copied = 0;
-#if BOAROS_USER_SMP
             bool tried_resident = false;
-#endif
-            {
+            /* Short positioned reads train the single-CPU header predictor
+             * in read_disk_file. Keep that path and its actual read result. */
+            if (BOAROS_MAX_CPUS > 1 || count > 512U) {
 #if BOAROS_MAX_CPUS == 1
                 KERNEL_IRQ_SCOPE(irq);
 #endif
@@ -2387,9 +2410,7 @@ enum kernel_files_status kernel_files_pread(
                 }
 #endif
                 if (__builtin_expect(allow_fast, 1)) {
-#if BOAROS_USER_SMP
                     tried_resident = true;
-#endif
                     copied = kernel_page_cache_try_read_user(
                         kernel_vfs_data_file(&description->file), pos, mm,
                         kernel_user_buffer_address(user_buffer), (size_t)count, &complete);
@@ -2419,7 +2440,8 @@ enum kernel_files_status kernel_files_pread(
                 return scalar_data_done(files, &description, KERNEL_FILES_STATUS_OK, borrowed);
             }
             if (copied != 0U) {
-                /* Partial read (e.g. mid-page fault): continue tail via pread_iov_pinned. */
+                /* The original range and access were checked before copying.
+                 * Only the untouched suffix can fault or need a storage read. */
                 KERNEL_FILES_NOTE(files, read_chunks,
                     ((pos & BOAROS_PAGE_MASK) + copied + BOAROS_PAGE_MASK) >> BOAROS_PAGE_SHIFT);
                 KERNEL_FILES_NOTE(files, bytes_read, copied);
@@ -2427,24 +2449,21 @@ enum kernel_files_status kernel_files_pread(
                     kernel_user_buffer_address(user_buffer) + copied, count - copied
                 };
                 int64_t tail = 0;
-                status = pread_iov_pinned(files, mm, &description, &tail_iov, 1,
-                    count - copied, (int64_t)(pos + copied), POSITIONED_READ_SCALAR, &tail);
+                status = pread_file_data(files, mm, description, &tail_iov, 1,
+                    count - copied, (int64_t)(pos + copied), kernel_open_file_flags(description),
+                    &tail, true);
                 *linux_result = tail > 0 ? (int64_t)copied + tail : (int64_t)copied;
                 if (!status && description)
                     kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
                 return scalar_data_done(files, &description, status, borrowed);
             }
-#if BOAROS_USER_SMP
-            /* This scalar regular-file request is already qualified. A
-             * skipped or failed resident copy goes straight to the loader. */
+            /* Keep the descriptor and range qualification on a miss. */
             struct kernel_uaccess_iovec iov = {kernel_user_buffer_address(user_buffer), count};
             status = pread_file_data(files, mm, description, &iov, 1, count, offset,
-                kernel_open_file_flags(description), linux_result,
-                tried_resident || count > 4096U);
+                kernel_open_file_flags(description), linux_result, tried_resident);
             if (!status && *linux_result > 0)
                 kernel_vfs_notify_file(&description->file, VFS_NOTIFY_ACCESS);
             return scalar_data_done(files, &description, status, borrowed);
-#endif
         }
     }
 #endif

@@ -2038,6 +2038,22 @@ static void cached_stat_mount_case(struct kernel_heap *heap,struct kernel_fs_con
            st.ino!=ino && st.ino==kernel_vfs_file_inode(&file));
     assert(kernel_vfs_statx_fast(fs,view,"relative",8,1,&st,NULL)==1 &&
            st.ino==kernel_vfs_file_inode(&file));
+    /* An exchange with unequal names must replace both lookup hints. A
+     * previously missing longer name must not match its existing prefix. */
+    uint64_t old_ino=kernel_vfs_file_inode(&file);
+    struct kernel_vfs_file sibling={0};
+    const char *other_name="entry-longer";
+    assert(kernel_vfs_stat_at(view,paths.root,other_name,1,&st)==-KERNEL_ENOENT);
+    assert(kernel_vfs_statx_fast(fs,view,other_name,strlen(other_name),1,&st,NULL)==-KERNEL_ENOENT);
+    assert(!kernel_vfs_create_at(view,paths.root,other_name,0600,&sibling,0));
+    assert(kernel_vfs_statx_fast(fs,view,other_name,strlen(other_name),1,&st,NULL)==1 &&
+           st.ino==kernel_vfs_file_inode(&sibling));
+    assert(!kernel_vfs_rename_at(view,view,paths.root,"entry",other_name,2U));
+    assert(kernel_vfs_statx_fast(fs,view,"entry",5,1,&st,NULL)==1 &&
+           st.ino==kernel_vfs_file_inode(&sibling));
+    assert(kernel_vfs_statx_fast(fs,view,other_name,strlen(other_name),1,&st,NULL)==1 &&
+           st.ino==old_ino);
+    assert(!kernel_vfs_close(&sibling));
     assert(!kernel_vfs_unlink(mounted,"/relative"));
     assert(!kernel_vfs_unlink(mounted,"/absolute"));
     assert(!kernel_vfs_unlink(mounted,"/chain"));

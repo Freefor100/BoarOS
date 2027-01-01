@@ -317,8 +317,39 @@ static void overwrite_runs(int fd)
     pass("overwrite-runs-readback");
 }
 
+/* Exercise a single bounded request with independent file and user page
+ * boundaries. The protected page must leave the previously copied prefix
+ * visible, and a write fault must not replace the rest of the file. */
+static void crossing_file_copy(int fd)
+{
+    size_t page=(size_t)sysconf(_SC_PAGESIZE),size=2*page;
+    unsigned char *p=mmap(NULL,2*size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(p!=MAP_FAILED);
+    unsigned char *input=p+page-137,*output=p+size+page-237;
+    for (size_t i=0;i<4096;i++) input[i]=(unsigned char)(i*17+i/23);
+    memset(output,0x5a,4096);
+    CHECK(pwrite(fd,input,4096,page-73)==4096);
+    CHECK(pread(fd,output,4096,page-73)==4096 && !memcmp(output,input,4096));
+    memset(output,0x5a,4096);
+    CHECK(!mprotect(p+size+page,page,PROT_NONE));
+    CHECK(pread(fd,output,fault_request(237,4096),page-73)==237);
+    CHECK(!memcmp(output,input,237));
+    CHECK(!mprotect(p+size+page,page,PROT_READ|PROT_WRITE) && output[237]==0x5a);
+    memset(input,0xab,137);
+    CHECK(!mprotect(p+page,page,PROT_NONE));
+    CHECK(pwrite(fd,input,fault_request(137,4096),page-73)==137);
+    CHECK(!mprotect(p+page,page,PROT_READ|PROT_WRITE));
+    CHECK(pread(fd,output,4096,page-73)==4096 && !memcmp(output,input,4096));
+    CHECK(!munmap(p,2*size) && !ftruncate(fd,0));
+}
+
 static void local_user_copy(int fd)
 {
+    crossing_file_copy(fd);
+    int memory=memfd_create("crossing",0);
+    CHECK(memory>=0);
+    crossing_file_copy(memory);
+    CHECK(!close(memory));
     size_t page=(size_t)sysconf(_SC_PAGESIZE),size=2*page;
     size_t mapped_length=17*page;
     unsigned char *input=mmap(NULL,mapped_length,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
